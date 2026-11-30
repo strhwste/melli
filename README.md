@@ -2,6 +2,34 @@
   <img src="melli/static/icons/icon-512.png" width="128" alt="Melli">
 </p>
 
+<!-- Added Buy Me A Coffee link -->
+<div align="center">
+    <a href="https://buymeacoffee.com/strhwste" target="_blank"><img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" alt="Buy Me A Coffee" style="height: auto !important;width: auto !important;" ></a>
+</div>
+
+<!-- Added banner image for visual flair, inspired by MD3-Agent -->
+<div align="center">
+    <img src="melli/static/docs/banner.svg" width="100%" alt="Melli - Multi-Endpoint LLM Load Interface">
+</div>
+
+<!-- Key Visual Showcase -->
+<p align="center">
+  <img src="melli/static/docs/screenshots/chats.png" width="250" alt="Chat List View">
+  &nbsp;&nbsp;
+  <img src="melli/static/docs/screenshots/chat-tools.png" width="250" alt="Tools in Chat">
+  &nbsp;&nbsp;
+  <img src="melli/static/docs/screenshots/chat-chart.png" width="250" alt="Chart Visualization">
+</p>
+
+<!-- Key Visual Showcase -->
+<p align="center">
+  <img src="melli/static/docs/screenshots/chats.png" width="250" alt="Chat List View">
+  &nbsp;&nbsp;
+  <img src="melli/static/docs/screenshots/chat-tools.png" width="250" alt="Tools in Chat">
+  &nbsp;&nbsp;
+  <img src="melli/static/docs/screenshots/chat-chart.png" width="250" alt="Chart Visualization">
+</p>
+
 <h1 align="center">Melli</h1>
 
 <p align="center"><b>Routes your LLM requests to whichever machine is awake.</b><br>
@@ -73,6 +101,26 @@ flowchart LR
 
 LiteLLM speaks the client APIs, Melli decides **where** a request goes and keeps LiteLLM's model list in sync with
 what is actually online. Melli never translates API formats itself.
+
+<!-- Agent Visuals -->
+<div align="center">
+    <img src="melli/static/docs/screenshots/agents.png" width="400" alt="Agent List View">
+</div>
+<p align="center">
+  <img src="melli/static/docs/screenshots/editor-assistant.png" width="200" alt="Assistant Editor">
+  &nbsp;&nbsp;
+  <img src="melli/static/docs/screenshots/editor-tutor.png" width="200" alt="Tutor Editor">
+  &nbsp;&nbsp;
+  <img src="melli/static/docs/screenshots/editor-chef.png" width="200" alt="Chef Editor">
+</p>
+
+<!-- Model & UI Visuals -->
+<div align="center">
+    <img src="melli/static/docs/screenshots/models.png" width="350" alt="Model Picker UI">
+</div>
+<p align="center">
+  <img src="melli/static/docs/screenshots/assistant.png" width="200" alt="Assistant Overlay">
+</p>
 
 ## Status
 
