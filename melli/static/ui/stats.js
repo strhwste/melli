@@ -47,6 +47,8 @@ export function Stats({ devices, reload }) {
       const [s, c] = await Promise.all([api('/api/stats?range=' + range), api('/api/calls?' + q)]); setSt(s); setCalls(c);
     } catch (e) { /* login handled globally */ }
   };
+  const [orp, setOrp] = useState(null);       // real OpenRouter prices for the same models: the honest "saved" number (the old one used an example price)
+  useEffect(() => { let on = true; const go = () => api('/api/openrouter?range=' + range).then((d) => on && setOrp(d)).catch(() => on && setOrp(null)); go(); const t = setInterval(go, 60000); return () => { on = false; clearInterval(t); }; }, [range]);
   useEffect(() => { load(); const t = setInterval(load, 8000); return () => clearInterval(t); }, [range, filter.client, filter.model, filter.device]);
   if (!st) return html`<div class="dim">Lade …</div>`;
   const k = st.kpi, cur = st.currency, empty = !k.calls;
@@ -63,7 +65,9 @@ export function Stats({ devices, reload }) {
       <${Kpi} icon="send" label="Anfragen" value=${nf.format(k.calls)} sub=${k.calls ? `${Math.round(100 * k.ok / k.calls)} % erfolgreich` : ''}/>
       <${Kpi} icon="download" label="Tokens rein / raus" value=${html`<span>${compact(k.tin)}</span> <span class="dim">/</span> <span>${compact(k.tout)}</span>`} sub=${k.calls ? `Ø ${nf.format(Math.round(k.tin / Math.max(1, k.ok)))} rein pro Anfrage` : ''}/>
       <${Kpi} icon="gauge" label="Tempo" value=${k.tps ? k.tps.toString().replace('.', ',') + ' tok/s' : '–'} sub=${k.latency_ms ? 'Median, Antwort in ' + dur(k.latency_ms) : ''}/>
-      <${Kpi} icon="scale" label=${`Gespart gegenüber ${st.ref_price.name.split('(')[0].trim()}`} tone="ok" value=${money(k.net_saved, cur)} sub=${`${money(k.saved_ref, cur)} API-Preis − ${money(k.energy_cost, cur)} Strom`}/>
+      ${orp && orp.openrouter_cost != null
+        ? html`<${Kpi} icon="scale" label="Gespart gegenüber OpenRouter" tone="ok" value=${money(orp.openrouter_cost - orp.local_energy_cost, orp.currency || cur)} sub=${`${money(orp.openrouter_cost, orp.currency || cur)} OpenRouter-Preis für dieselben Modelle − ${money(orp.local_energy_cost, orp.currency || cur)} Strom` + (orp.unmatched ? ` · ${orp.unmatched} Modell${orp.unmatched === 1 ? '' : 'e'} ohne Preis, Details im Tab Modelle` : '')}/>`
+        : html`<${Kpi} icon="scale" label=${`Gespart (Beispielpreis: ${st.ref_price.name.split('(')[0].trim()})`} value=${money(k.net_saved, cur)} sub=${`${money(k.saved_ref, cur)} Beispiel-API-Preis − ${money(k.energy_cost, cur)} Strom. Das ist ein frei gewählter Preis, kein echter Vergleich.`}/>`}
       <${Kpi} icon="zap" label="Strom (geschätzt)" value=${k.energy_kwh ? k.energy_kwh.toString().replace('.', ',') + ' kWh' : '–'} sub=${k.energy_complete ? `${money(k.energy_cost, cur)} bei ${st.kwh_price.toString().replace('.', ',')} ${cur}/kWh` : 'unvollständig: Hardware fehlt bei manchen Geräten'}/>
     </div>
 
