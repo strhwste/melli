@@ -101,7 +101,21 @@ Legende: **LIVE** = auf dem Host gegen echte Dienste geprüft · **TEST** = auto
 ## Runde 5 (Auslastung, Absender, Anleitungen)
 
 - `auto` ist auslastungsbewusst (Warteschlange, Ausweichen, einstellbar unter Einstellungen → auto). Verifiziert mit Trockenläufen gegen den echten Pool; ob zwei Rechner mit demselben Modell in der Reihenfolge richtig bedient werden, ist noch nicht gemessen (27B ist nur auf Wohnzimmer geladen).
-- Stau-Warnung und Absender-Namen/Anteile in der Statistik: umgesetzt, Daten stammen aus echten Anfragen. `172.31.0.1` ist der Pool-Host selbst (OpenCode auf HOAS).
+- Stau-Warnung und Absender-Namen/Anteile in der Statistik: umgesetzt, Daten stammen aus echten Anfragen. ~~`172.31.0.1` ist der Pool-Host selbst (OpenCode auf HOAS).~~ **Korrektur (Runde 6):** das war falsch. 172.31.0.1 ist das Gateway des Docker-Netzes von Melli; alles, was über `tailscale serve` (https) kam, sah LiteLLM mit dieser Adresse, also auch Handy, MacBook und Desktop.
 - `apply_limits` (Timeout, max_tokens) ist im Code, wirkt aber erst nach einem LiteLLM-Neustart, der laufende Anfragen abbrechen würde. Noch nicht neu gestartet.
 - Störung beim Ausrollen: `tailscale serve` auf Port 8770 blockiert 0.0.0.0:8770, die Kontrollebene lief in eine Neustartschleife. Behoben: bei belegtem Wildcard bindet Melli alle lokalen Adressen außer Tailscale. Offen: Port-Konflikt bleibt bestehen, wenn Tailscale-Serve auf 8770 gesetzt bleibt (Zugriff über Tailscale-IP:8770 geht dann zu LiteLLM).
 - Windows/macOS-SSH-Anleitungen, Telegram, Home Assistant (Broker lehnt Zugangsdaten ab): ungetestet auf echter Hardware.
+
+
+## Runde 6 (Absender-Korrektur, Modellverwaltung, MCP, Whisper)
+**Live bestätigt**
+- **Absender-IP hinter Tailscale:** der Hook nimmt die weitergeleitete Adresse, wenn die Verbindung vom Docker-Gateway (172.x.0.1) kommt. Testanfrage über `https://hoas…:8770` wird mit `100.107.136.118` gespeichert, direkt im LAN weiter mit der echten LAN-IP. **Mit echtem Handy/MacBook nicht gefahren;** alte Einträge bleiben 172.31.0.1.
+- **MCP-Gateway:** LiteLLM bringt einen MCP-Gateway mit (`/mcp`). Melli verwaltet nur die Liste (Einstellungen → Werkzeuge (MCP), API `/api/mcp`). Live mit einem Wegwerf-Server geprüft: anmelden, "erreichbar", Werkzeug über `/mcp` gelistet, Aufruf `add(2,40)` = 42; Demo danach entfernt. **Home Assistant:** Integration ist auf HOAS aktiv (`/mcp_server/sse` antwortet 401), aber nie mit echtem Token angebunden (USER: langlebigen Token eintragen). Kein Zugriff pro Schlüssel, alle Schlüssel sehen alle Server.
+- **Whisper:** Speaches (CPU) als Test auf HOAS (`melli-whisper`, Port 8001, Modelle `faster-whisper-small` und `-base`). Melli findet ihn im Scan, exportiert `whisper-1` und das Modell an LiteLLM, `/v1/audio/transcriptions` über Port 4000 liefert den Testsatz korrekt. **Langsam:** 30 s (small) bzw. 11–13 s (base) für 3 s Audio auf der HOAS-CPU; für echten Einsatz eine GPU-Maschine nehmen. Streaming (`/v1/realtime`) vorhanden, nicht getestet. Beim Herunterladen von `base` startete der Container einmal neu.
+- Gemma E4B über LM Studio: Audio wird abgelehnt (HTTP 400, nur Text/Bild).
+
+**Gebaut, Tests grün, nicht gegen echte Geräte**
+- Laden/Entladen von Modellen (LM Studio, Ollama) mit Warnung bei laufenden Anfragen (Test mit Attrappe).
+- `auto`: Messwerte je Modell/Gerät (Ausfallquote, typische Dauer) und Begründung je Kandidat; Hook lädt keine Modelle auf beschäftigten Geräten.
+- ComfyUI: Checkpoints werden über `/object_info` gelesen (Form laut Dokumentation, nicht gegen einen echten ComfyUI geprüft; läuft auf keinem Rechner). Bildgenerierung über Melli ist **nicht** gebaut (nur Erkennung).
+- TTS (`/v1/audio/speech`) ist wie Whisper angebunden, aber ohne echten Server nur per Test belegt.

@@ -3,7 +3,8 @@ import asyncio, hashlib, json, logging, os, time
 import httpx
 
 log = logging.getLogger("melli")
-NON_CHAT = {"whisper", "tts", "comfyui"}   # F17 services are discovered but not exported as chat deployments yet
+NON_CHAT = {"whisper", "tts", "comfyui"}   # F17 services are not chat deployments
+AUDIO = {"whisper": ("audio_transcription", "whisper-1"), "tts": ("audio_speech", "tts-1")}   # exported with their own mode; the OpenAI default names point at them
 PREFIX = "melli-"   # local: melli-d-…, external: melli-x-…
 
 
@@ -80,7 +81,16 @@ class Sync:
         rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, d.gpu_stats, e.id eid, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
                        FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                        WHERE d.state='active' AND e.status='online'""")
-        rows = [r for r in rows if r["usage_state"] in ("frei", "pool-modus") and r["server_type"] not in NON_CHAT and fits_memory(r) and not self.e.is_bad(r["display_name"], r["model_id"])]
+        usable = [r for r in rows if r["usage_state"] in ("frei", "pool-modus") and not self.e.is_bad(r["display_name"], r["model_id"])]
+        for r in usable:                          # speech-to-text / text-to-speech servers: /v1/audio/* through the same endpoint
+            if r["server_type"] in AUDIO:
+                mode, default_name = AUDIO[r["server_type"]]
+                for name in dict.fromkeys([r["model_id"], default_name]):
+                    did = deployment_id(r["eid"], name, r["model_id"]); base = r["base_url"].rstrip("/") + "/v1"
+                    want[did] = {"model_name": name, "litellm_params": {"model": "openai/" + r["model_id"], "api_base": base, "api_key": "melli-local", "order": 1},
+                                 "model_info": {"id": did, "melli": True, "device": r["display_name"], "loaded": True, "server": r["server_type"], "mode": mode},
+                                 "sig": json.dumps([name, base, r["model_id"], mode], sort_keys=True)}
+        rows = [r for r in usable if r["server_type"] not in NON_CHAT and fits_memory(r)]
         aliases = db.q("SELECT * FROM aliases")
         exts = [x for x in db.q("SELECT * FROM externals WHERE enabled=1")]
         rules = {x["name"]: x["rule"] for x in exts}

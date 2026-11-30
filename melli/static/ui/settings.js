@@ -171,6 +171,42 @@ function AutoTuning({ s, reload }) {
     <div class="row" style="margin-top:14px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div><//>`;
 }
 
+/* ---------------------------------------------------------------- MCP-Server (Werkzeuge für alle Clients) */
+function McpServers() {
+  const [d, load] = useLoad(() => api('/api/mcp'));
+  const [presets] = useLoad(() => api('/api/mcp/presets'));
+  const blank = { name: '', url: '', transport: 'http', token: '' };
+  const [f, setF] = useState(blank), [open, setOpen] = useState(null), [busy, setBusy] = useState(false);
+  const pick = (p) => setF({ name: p.key === 'eigener' ? '' : p.key, url: p.url, transport: p.transport, token: '', hint: p.hint });
+  const add = async () => {
+    setBusy(true);
+    try { await api('/api/mcp', { method: 'POST', body: { name: f.name, url: f.url, transport: f.transport, token: f.token || undefined } }); toast('Gespeichert'); setF(blank); setTimeout(load, 1500); load(); } catch (e) { errMsg(e); }
+    setBusy(false);
+  };
+  const del = async (sv) => { if (!confirm(`„${sv.name}“ entfernen? Die Werkzeuge verschwinden bei allen Clients.`)) return; try { await api('/api/mcp/' + sv.id, { method: 'DELETE' }); toast('Entfernt'); load(); } catch (e) { errMsg(e); } };
+  const url = d?.gateway?.url || '';
+  const pill = (st) => st === 'healthy' ? html`<span class="pill ok">erreichbar</span>` : st === 'unhealthy' ? html`<span class="pill bad">nicht erreichbar</span>` : html`<span class="pill">unbekannt</span>`;
+  return html`<div class="stack"><${Section} title="Werkzeuge (MCP-Server) an einer Stelle" sub="Du trägst jeden MCP-Server nur einmal hier ein. Deine Tools (OpenCode, Claude Code, Hermes …) verbinden sich mit der einen Adresse unten und sehen alle Werkzeuge. Der Schlüssel bleibt in Melli und wird nirgends mehr angezeigt.">
+      <div class="kv"><span class="dim">Adresse für deine Tools</span><code class="mono" style="overflow-wrap:anywhere">${url}</code><button class="btn sm" onClick=${() => { copy(url); toast('Kopiert'); }}>Kopieren</button></div>
+      <details style="margin-top:10px"><summary class="dim" style="cursor:pointer">So trägst du sie in deinem Tool ein</summary>
+        <p class="dim" style="margin:8px 0 4px">Als Schlüssel dient dein normaler Melli-Schlüssel (Einstellungen → Zugang).</p>
+        <p style="margin:4px 0"><b>Claude Code</b></p><pre class="mono term-out">claude mcp add --transport http melli ${url} --header "Authorization: Bearer DEIN_SCHLÜSSEL"</pre>
+        <p style="margin:4px 0"><b>OpenCode</b> (opencode.json)</p><pre class="mono term-out">${`"mcp": { "melli": { "type": "remote", "url": "${url}", "headers": { "Authorization": "Bearer DEIN_SCHLÜSSEL" } } }`}</pre></details><//>
+    <${Section} title="Angemeldete Server" sub=${d ? `${d.servers.length} Server` : ''}>
+      ${d && !d.servers.length ? html`<div class="dim">Noch keiner. Unten kannst du einen hinzufügen, zum Beispiel Home Assistant.</div>` : ''}
+      ${(d?.servers || []).map((sv) => html`<div key=${sv.id} style="padding:10px 0;border-top:1px solid var(--line)"><div class="row" style="gap:10px;flex-wrap:wrap"><div class="sp" style="min-width:0"><b>${sv.name}</b> ${pill(sv.status)}<div class="dim mono" style="font-size:12.5px;overflow-wrap:anywhere">${sv.url}</div></div>
+        <button class="btn sm" onClick=${() => setOpen(open === sv.id ? null : sv.id)}>${sv.tools.length} Werkzeuge</button><button class="btn sm danger" onClick=${() => del(sv)}>Entfernen</button></div>
+        ${open === sv.id ? html`<ul style="margin:8px 0 0;padding-left:18px">${sv.tools.map((t) => html`<li key=${t.name}><span class="mono">${t.name}</span> <span class="dim">${t.description}</span></li>`)}${!sv.tools.length ? html`<li class="dim">Keine Werkzeuge gelesen${sv.status === 'unhealthy' ? ': Server nicht erreichbar oder Schlüssel falsch' : ''}.</li>` : ''}</ul>` : ''}</div>`)}<//>
+    <${Section} title="Server hinzufügen">
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">${(presets || []).map((p) => html`<button class="btn sm" key=${p.key} onClick=${() => pick(p)}>${p.name}${p.found ? html` <span class="pill ok">gefunden</span>` : ''}</button>`)}</div>
+      ${f.hint ? html`<p class="dim" style="margin:0 0 10px">${f.hint}</p>` : ''}
+      <div class="fgrid"><${Field} label="Name" hint="Kleinbuchstaben, wird Teil der Werkzeugnamen"><input value=${f.name} onInput=${(e) => setF({ ...f, name: e.target.value })} placeholder="z. B. homeassistant"/><//>
+        <${Field} label="Adresse"><input class="mono" value=${f.url} onInput=${(e) => setF({ ...f, url: e.target.value })} placeholder="http://…"/><//>
+        <${Field} label="Art"><select value=${f.transport} onChange=${(e) => setF({ ...f, transport: e.target.value })}><option value="http">HTTP (empfohlen)</option><option value="sse">SSE (älter)</option></select><//>
+        <${Field} label="Schlüssel (optional)" hint="Wird als Bearer-Token mitgeschickt."><input type="password" autocomplete="off" value=${f.token} onInput=${(e) => setF({ ...f, token: e.target.value })}/><//></div>
+      <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//></div>`;
+}
+
 /* ---------------------------------------------------------------- Externe Anbieter */
 function Providers() {
   const [list, load] = useLoad(() => api('/api/externals'));
@@ -220,7 +256,7 @@ function Notify() {
     <h4 style="margin:16px 0 8px">Anderen Kanal hinzufügen</h4>
     <div class="fgrid"><${Field} label="Name"><input value=${f.name} onInput=${(e) => setF({ ...f, name: e.target.value })} placeholder="ntfy"/><//><${Field} label="Apprise-Adresse" hint="z. B. ntfy://ntfy.sh/mein-thema oder tgram://token/chatid"><input value=${f.url} onInput=${(e) => setF({ ...f, url: e.target.value })}/><//></div>
     <div class="row" style="margin:8px 0">${EVENTS.map(([k, l]) => html`<label class="row dim" style="gap:5px" key=${k}><input type="checkbox" checked=${f.events.includes(k)} onChange=${(e) => setF({ ...f, events: e.target.checked ? [...f.events, k] : f.events.filter((x) => x !== k) })}/>${l}</label>`)}</div>
-    <button class="btn pri" onClick=${add}><${Icon} name="plus"/> Hinzufügen</button><//></div>`;
+    <button class="btn pri" onClick=${add}><${Icon} name="save"/> Hinzufügen</button><//></div>`;
 }
 
 /* Telegram: guided setup in three steps. The bot token is used to find the chat and is then stored like any other channel (never shown again). */
@@ -291,13 +327,13 @@ function HomeAssistant() {
 
 /* ---------------------------------------------------------------- shell of the settings area */
 const TABS = [['general', 'Allgemein', 'sliders-horizontal'], ['network', 'Netz', 'radar'], ['access', 'Zugang', 'users'], ['routing', 'Modelle & Routing', 'route'], ['providers', 'Externe Anbieter', 'cloud'],
-  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house']];
+  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house'], ['mcp', 'Werkzeuge (MCP)', 'wrench']];
 
 export function Settings(props) {
   const [tab, setTab] = useState(location.hash.split('/')[1] || 'general');
   const go = (t) => { setTab(t); history.replaceState(null, '', '#settings/' + t); };
   const body = { general: () => html`<${General} ...${props}/>`, network: () => html`<${Network} reload=${props.reload}/>`, access: () => html`<${Access}/>`, routing: () => html`<${Routing} models=${props.models}/>`,
-    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>` }[tab] || (() => null);
+    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>`, mcp: () => html`<${McpServers}/>` }[tab] || (() => null);
   return html`<div><div class="page-h"><h1>Einstellungen</h1></div>
     <div class="settings-grid"><nav class="subnav" aria-label="Einstellungen">${TABS.map(([k, l, i]) => html`<button key=${k} aria-current=${tab === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i} size=${16}/><span>${l}</span></button>`)}</nav>
       <div class="settings-body">${body()}</div></div></div>`;

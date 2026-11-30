@@ -121,6 +121,18 @@ class OpenAICompat(ServerPlugin):
         return r.status_code == 200 and isinstance(r.json().get("data"), list)
 
 
+async def _audio_models(c, base, fallback):
+    """Speaches-style servers list their installed models at /v1/models; others get one generic entry."""
+    try:
+        r = await c.get(f"{base}/v1/models")
+        ids = [m["id"] for m in r.json().get("data", []) if m.get("id")]
+        if ids:
+            return [Model(i, loaded=True) for i in ids]
+    except Exception:
+        pass
+    return [Model(fallback, loaded=True)]
+
+
 class Whisper(ServerPlugin):
     type, default_port = "whisper", 8000
 
@@ -129,7 +141,7 @@ class Whisper(ServerPlugin):
         return r.status_code == 200 and "/v1/audio/transcriptions" in r.json().get("paths", {})
 
     async def list_models(self, c, base):
-        return [Model("whisper", loaded=True)]
+        return await _audio_models(c, base, "whisper")
 
 
 class Kokoro(ServerPlugin):
@@ -140,7 +152,7 @@ class Kokoro(ServerPlugin):
         return r.status_code == 200 and "/v1/audio/speech" in r.json().get("paths", {})
 
     async def list_models(self, c, base):
-        return [Model("tts", loaded=True)]
+        return await _audio_models(c, base, "tts")
 
 
 class ComfyUI(ServerPlugin):
@@ -151,6 +163,15 @@ class ComfyUI(ServerPlugin):
         return r.status_code == 200 and "system" in r.json()
 
     async def list_models(self, c, base):
+        """Installed checkpoints, read from the loader node's input options (shape from the ComfyUI docs, not yet checked against a live server)."""
+        try:
+            r = await c.get(f"{base}/object_info/CheckpointLoaderSimple")
+            opts = r.json()["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"][0]
+            names = [n for n in opts if isinstance(n, str)]
+            if names:
+                return [Model(n, loaded=False) for n in names]
+        except Exception:
+            pass
         return [Model("comfyui", loaded=True)]
 
     async def health(self, c, base):
@@ -159,7 +180,7 @@ class ComfyUI(ServerPlugin):
 
 # order matters: specific before generic
 PLUGINS: list[ServerPlugin] = [Ollama(), LMStudio(), VLLM(), LlamaCpp(), ComfyUI(), Whisper(), Kokoro(), OpenAICompat()]
-DEFAULT_PORTS = {1234: "lmstudio", 11434: "ollama", 8080: "llamacpp", 8000: "vllm", 8880: "tts", 8188: "comfyui", 7997: "openai"}
+DEFAULT_PORTS = {1234: "lmstudio", 11434: "ollama", 8080: "llamacpp", 8000: "vllm", 8880: "tts", 8188: "comfyui", 7997: "openai", 8001: "whisper"}
 
 
 def by_type(t: str) -> ServerPlugin:

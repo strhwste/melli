@@ -184,7 +184,7 @@ class T3(unittest.TestCase):
         db.update("devices", "id", d["id"], state="active", display_name="pc")
         eid = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], "whisper", 8000, "http://x", "online"))
         db.x("INSERT INTO offers(endpoint_id,model_id,loaded) VALUES(?,?,1)", (eid, "whisper"))
-        self.assertEqual(real(Sync(e).desired()), {})
+        self.assertEqual([v for v in real(Sync(e).desired()).values() if not v["model_info"].get("mode")], [])      # only audio-mode deployments, no chat ones
 
     def test_hook_does_not_swallow_503(self):
         import ast
@@ -1325,3 +1325,85 @@ class T40(unittest.TestCase):
         self.assertEqual(self.c.post(f"/api/devices/{self.did}/models/unload", json={"model": "big", "confirm": True}).status_code, 200)
         self.assertFalse(self.loaded["big"])
         self.assertEqual(self.c.post(f"/api/devices/{self.did}/models/frobnicate", json={"model": "big"}).status_code, 404)
+
+
+class T41(unittest.TestCase):
+    """MCP gateway management on top of LiteLLM's /v1/mcp/server API (fake LiteLLM)."""
+    def test_mcp_servers_are_listed_created_with_secret_hidden_and_deleted(self):
+        import httpx, json as _j
+        c, e, db = make(); s = Sync(e)
+        store, seen = {}, []
+        def handler(req):
+            path, body = req.url.path, (_j.loads(req.content) if req.content else {})
+            seen.append((req.method, path, body))
+            if req.method == "POST" and path == "/v1/mcp/server":
+                store["x1"] = {"server_id": "x1", "alias": body["alias"], "server_name": body["server_name"], "url": body["url"], "transport": body["transport"], "auth_type": body["auth_type"], "allowed_tools": body.get("allowed_tools") or []}
+                return httpx.Response(201, json=store["x1"])
+            if req.method == "GET" and path == "/v1/mcp/server": return httpx.Response(200, json=list(store.values()))
+            if path == "/v1/mcp/server/health": return httpx.Response(200, json=[{"server_id": k, "status": "healthy"} for k in store])
+            if path == "/v1/mcp/tools": return httpx.Response(200, json={"tools": [{"name": "homeassistant-turn_on", "description": "Schaltet etwas ein"}, {"name": "other-x", "description": ""}]})
+            if req.method == "DELETE" and path == "/v1/mcp/server/x1": store.pop("x1", None); return httpx.Response(200, json={})
+            return httpx.Response(404, text="nope")
+        s.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        cl = TestClient(create_app(e, s)); self.assertEqual(cl.get("/api/mcp").status_code, 401)
+        cl.post("/api/login", json={"password": "pw-test"})
+        self.assertEqual(cl.post("/api/mcp", json={"name": "Home Assistant!", "url": "ftp://x"}).status_code, 400)          # not an http(s) address
+        r = cl.post("/api/mcp", json={"name": "Home Assistant", "url": "http://ha:8123/api/mcp", "token": "geheim-123"}); self.assertEqual(r.status_code, 200)
+        sent = next(b for m, p, b in seen if m == "POST")
+        self.assertEqual((sent["server_name"], sent["auth_type"], sent["credentials"]), ("home_assistant", "bearer_token", {"auth_value": "geheim-123"}))
+        d = cl.get("/api/mcp", headers={"host": "hoas:8770"}).json()
+        self.assertEqual(d["gateway"]["url"], "http://hoas:4000/mcp"); sv = d["servers"][0]
+        self.assertEqual((sv["name"], sv["status"], [t["name"] for t in sv["tools"]]), ("home_assistant", "healthy", []))        # tools are matched by the server's own prefix
+        self.assertNotIn("geheim-123", _j.dumps(d))                                                                           # the token never comes back
+        self.assertEqual(cl.delete("/api/mcp/x1").status_code, 200); self.assertEqual(cl.get("/api/mcp").json()["servers"], [])
+
+
+class T42(unittest.TestCase):
+    def test_whisper_and_tts_servers_become_audio_deployments(self):
+        c, e, db = make(); s = Sync(e)
+        d, _ = e.device_for("10.0.0.7", "dc:a6:32:aa:bb:07"); db.update("devices", "id", d["id"], state="active", display_name="HOAS")
+        for port, typ, model in ((8000, "whisper", "Systran/faster-whisper-small"), (8880, "tts", "kokoro")):
+            eid = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], typ, port, f"http://10.0.0.7:{port}", "online"))
+            db.x("INSERT INTO offers(endpoint_id,model_id,loaded) VALUES(?,?,1)", (eid, model))
+        want = s.desired()
+        by = {(v["model_name"], v["model_info"].get("mode")) for v in want.values() if v["model_info"].get("mode")}
+        self.assertEqual(by, {("Systran/faster-whisper-small", "audio_transcription"), ("whisper-1", "audio_transcription"), ("kokoro", "audio_speech"), ("tts-1", "audio_speech")})
+        w = next(v for v in want.values() if v["model_name"] == "whisper-1")
+        self.assertEqual((w["litellm_params"]["model"], w["litellm_params"]["api_base"]), ("openai/Systran/faster-whisper-small", "http://10.0.0.7:8000/v1"))
+        self.assertFalse([v for v in want.values() if v["model_name"] in ("whisper", "tts")])       # not listed as chat models
+
+
+def test_openrouter_match_and_compare():
+    from melli import openrouter as o
+    models = [{"id": "qwen/qwen3-30b-a3b", "name": "Qwen3 30B", "in": 0.1, "out": 0.3, "ctx": 1},
+              {"id": "qwen/qwen3-8b", "name": "Qwen3 8B", "in": 0.05, "out": 0.2, "ctx": 1},
+              {"id": "meta-llama/llama-3.1-8b-instruct", "name": "L", "in": 0.02, "out": 0.03, "ctx": 1}]
+    assert o.match("qwen3:30b", models)["id"] == "qwen/qwen3-30b-a3b"
+    assert o.match("qwen3:8b", models)["id"] == "qwen/qwen3-8b"
+    assert o.match("mistral:7b", models) is None
+    assert o.match("foo", models, {"foo": "qwen/qwen3-8b"})["id"] == "qwen/qwen3-8b"
+    r = o.compare([{"model": "qwen3:8b", "tin": 1_000_000, "tout": 1_000_000}, {"model": "x", "tin": 5, "tout": 5}], models, energy_cost=1.0)
+    assert r["openrouter_cost"] == 0.25 and r["cheaper"] == "openrouter" and r["unmatched"] == 1
+
+
+def test_openrouter_params_and_suggest():
+    from melli import openrouter as o
+    assert o.params_b("qwen/qwen3-30b-a3b") == 30 and o.params_b("google/gemma-3-270m") == 0.27 and o.params_b("gpt-4o") is None
+    assert o.local_params_b("mystery", 4.6e9) == 8.1
+    ms = [{"id": "a/x-70b", "params": 70, "ctx": 8000}, {"id": "a/y-8b", "params": 8, "ctx": 8000}, {"id": "a/y-8b-long", "params": 8, "ctx": 128000}, {"id": "a/z", "params": None, "ctx": 1}]
+    assert o.suggest(8, 100000, ms, 2) == ["a/y-8b-long", "a/y-8b"]
+    r = o.compare([{"model": "foo-8b", "tin": 1, "tout": 1}], ms, info={"foo-8b": {"size": None, "ctx": 8000}})
+    assert r["models"][0]["match"] == "none" and r["models"][0]["suggestions"][0] == "a/y-8b"
+
+
+class T43(unittest.TestCase):
+    def test_comfyui_lists_checkpoints_and_falls_back(self):
+        import asyncio, httpx
+        from melli import plugins
+        ok = {"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [["sdxl.safetensors", "flux-dev.safetensors"], {}]}}}}
+        def mk(payload, code=200):
+            return httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(code, json=payload)))
+        got = asyncio.run(plugins.ComfyUI().list_models(mk(ok), "http://c:8188"))
+        self.assertEqual([m.id for m in got], ["sdxl.safetensors", "flux-dev.safetensors"])
+        got = asyncio.run(plugins.ComfyUI().list_models(mk({}, 404), "http://c:8188"))
+        self.assertEqual([m.id for m in got], ["comfyui"])                                   # unknown shape: still a usable entry

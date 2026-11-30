@@ -226,7 +226,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
-    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "app_patterns", "auto_tiers", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
@@ -271,6 +271,23 @@ def create_app(engine, sync: Sync) -> FastAPI:
     def get_stats(range: str = "24h"):
         from . import calllog
         return calllog.stats(engine, range if range in calllog.RANGES else "24h")
+
+    @app.get("/api/openrouter", dependencies=[Depends(authed)])
+    async def openrouter_compare(range: str = "30d"):
+        """What the locally served tokens would have cost on OpenRouter vs. our electricity cost (prices: OpenRouter public catalog)."""
+        from . import calllog, openrouter
+        rng = range if range in calllog.RANGES else "24h"
+        try:
+            models = await openrouter.catalog()
+        except Exception as e:
+            raise HTTPException(502, f"OpenRouter catalog unavailable: {e}")
+        st = calllog.stats(engine, rng)
+        rows = db.q("SELECT model_served model, SUM(prompt_tokens) tin, SUM(completion_tokens) tout FROM calls WHERE ts>=? AND ok=1 AND external=0 GROUP BY model_served", (st["since"],))
+        info = {r["m"]: {"size": r["size"], "ctx": r["ctx"]} for r in db.q("SELECT model_id m, MAX(size_bytes) size, MAX(context_length) ctx FROM offers GROUP BY model_id")}
+        res = openrouter.compare(rows, models, engine.s("openrouter_map") or {}, st["kpi"]["energy_cost"], float(engine.s("usd_rate", 1.0) or 1.0), info)
+        rate = float(engine.s("usd_rate", 1.0) or 1.0)
+        return {**res, "catalog": sorted(({"id": m["id"], "in": round(m["in"] * rate, 4), "out": round(m["out"] * rate, 4), "params": m["params"], "ctx": m["ctx"]} for m in models), key=lambda m: m["id"]), "range": rng, "since": st["since"], "currency": st["currency"], "energy_complete": st["kpi"]["energy_complete"],
+                "note": "OpenRouter prices are USD; set usd_rate to convert."}
 
     @app.get("/api/calls", dependencies=[Depends(authed)])
     def get_calls(limit: int = 100, client: str = "", model: str = "", device: str = ""):
@@ -685,6 +702,94 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if r.status_code >= 300:
             raise HTTPException(502, r.text[:200])
         return {"key": r.json()["key"], "local_only": bool(body.get("local_only"))}
+
+    # ---- MCP gateway (LiteLLM's built-in one; Melli only manages the list) ----
+    import re as _re
+
+    async def _mcp(method: str, path: str, **kw):
+        r = await sync.http.request(method, f"{cfg['litellm_url']}{path}", headers=sync.headers(), timeout=30.0, **kw)
+        if r.status_code >= 300:
+            raise HTTPException(502, f"LiteLLM: {r.text[:200]}")
+        return r.json() if r.content else {}
+
+    MCP_PRESETS = [
+        {"key": "homeassistant", "name": "Home Assistant", "transport": "http", "url": "http://host.docker.internal:8123/api/mcp", "needs_token": True, "detect": "http://127.0.0.1:8123/mcp_server/sse",
+         "hint": "In Home Assistant die Integration „Model Context Protocol Server“ aktivieren. Als Schlüssel einen langlebigen Zugriffstoken (Profil → Sicherheit) eintragen. Ältere Versionen: Adresse …/mcp_server/sse mit Art „sse“."},
+        {"key": "eigener", "name": "Eigener MCP-Server", "transport": "http", "url": "", "needs_token": False, "detect": "",
+         "hint": "Adresse eines MCP-Servers mit HTTP oder SSE. Ein Server, der nur lokal als Programm läuft (stdio), braucht erst einen kleinen HTTP-Wrapper, zum Beispiel in einem Container."}]
+
+    @app.get("/api/mcp", dependencies=[Depends(authed)])
+    async def mcp_list(request: Request):
+        servers = await _mcp("GET", "/v1/mcp/server")
+        try:
+            health = {h["server_id"]: h.get("status") for h in await _mcp("GET", "/v1/mcp/server/health")}
+        except HTTPException:
+            health = {}
+        try:
+            tools = (await _mcp("GET", "/v1/mcp/tools")).get("tools", [])
+        except HTTPException:
+            tools = []
+        out = []
+        for sv in servers:
+            name = sv.get("alias") or sv.get("server_name") or ""
+            mine = [t for t in tools if (t.get("name") or "").startswith(name + "-")]
+            out.append({"id": sv["server_id"], "name": name, "url": sv.get("url") or "", "transport": sv.get("transport"), "auth": sv.get("auth_type") or "none",
+                        "status": health.get(sv["server_id"]) or "unknown", "tools": [{"name": t["name"], "description": (t.get("description") or "")[:140]} for t in mine],
+                        "allowed_tools": sv.get("allowed_tools") or []})
+        host = (request.headers.get("host") or "").rsplit(":", 1)[0] or "localhost"
+        return {"servers": sorted(out, key=lambda x: x["name"]), "gateway": {"url": f"http://{host}:4000/mcp"}}
+
+    @app.get("/api/mcp/presets", dependencies=[Depends(authed)])
+    async def mcp_presets():
+        out = []
+        for p in MCP_PRESETS:
+            found = None
+            if p["detect"]:
+                try:
+                    r = await engine.http.get(p["detect"], timeout=2.0)
+                    found = r.status_code in (200, 401, 403, 405)
+                except Exception:
+                    found = False
+            out.append({**{k: v for k, v in p.items() if k != "detect"}, "found": found})
+        return out
+
+    def _mcp_body(body: dict, create: bool):
+        name = _re.sub(r"[^a-z0-9_]+", "_", str(body.get("name", "")).strip().lower()).strip("_")
+        if create and not name:
+            raise HTTPException(400, "Name fehlt")
+        url = str(body.get("url", "")).strip()
+        if create and not _re.match(r"^https?://", url):
+            raise HTTPException(400, "Adresse muss mit http:// oder https:// beginnen")
+        if body.get("transport", "http") not in ("http", "sse"):
+            raise HTTPException(400, "Art: http oder sse")
+        out = {"transport": body.get("transport", "http"), "allow_all_keys": True}
+        if name: out.update(server_name=name, alias=name)
+        if url: out["url"] = url
+        tok = body.get("token")
+        if tok:
+            out.update(auth_type="bearer_token", credentials={"auth_value": tok})
+        elif create:
+            out["auth_type"] = "none"
+        if body.get("allowed_tools") is not None:
+            out["allowed_tools"] = list(body["allowed_tools"])
+        return out
+
+    @app.post("/api/mcp", dependencies=[Depends(authed)])
+    async def mcp_create(body: dict):
+        sv = await _mcp("POST", "/v1/mcp/server", json=_mcp_body(body, True))
+        db.log(None, "mcp-added", sv.get("alias") or sv.get("server_name") or "")
+        return {"id": sv["server_id"]}
+
+    @app.put("/api/mcp/{sid}", dependencies=[Depends(authed)])
+    async def mcp_update(sid: str, body: dict):
+        await _mcp("PUT", "/v1/mcp/server", json={**_mcp_body(body, False), "server_id": sid})
+        return {"ok": True}
+
+    @app.delete("/api/mcp/{sid}", dependencies=[Depends(authed)])
+    async def mcp_delete(sid: str):
+        await _mcp("DELETE", f"/v1/mcp/server/{sid}")
+        db.log(None, "mcp-removed", sid[:8])
+        return {"ok": True}
 
     # ---- F16 Stinson ----
     from . import stinson as sti
