@@ -30,8 +30,8 @@ GitHub führt dieselben Tests bei jedem Push aus (`.github/workflows/tests.yml`)
 - **`litellm/custom_callbacks.py` wirkt erst nach `docker compose … restart litellm`.** Das bricht laufende Anfragen ab (~45 s Ausfall). Vorher mit `scripts/flow_ids.py` prüfen, dass nichts läuft, oder den Nutzer fragen.
 - Port-Falle: `tailscale serve` hält 8770 auf der Tailscale-Adresse; `melli/main.py` bindet deshalb alle lokalen Adressen einzeln.
 
-### GitHub → HOAS einrichten (einmalig, Nutzer muss einen Schritt tun)
-Das Repo ist privat, HOAS braucht einen Lese-Schlüssel: auf HOAS `ssh-keygen -t ed25519 -f ~/.ssh/melli_deploy -N ""`, den öffentlichen Teil in GitHub unter Settings → Deploy keys eintragen (nur lesen), dann in `~/melli`: `git init -b main && git remote add origin git@github.com:strhwste/melli.git && GIT_SSH_COMMAND="ssh -i ~/.ssh/melli_deploy" git fetch && git reset --hard origin/main` (`.env`/`data/` sind ignoriert und bleiben). Danach `git config core.sshCommand "ssh -i ~/.ssh/melli_deploy"`. Automatisch alle 10 min: `deploy/melli-update.{service,timer}` nach `/etc/systemd/system/` (braucht sudo).
+### GitHub → HOAS (eingerichtet)
+Das Repo ist **öffentlich** (`github.com/strhwste/melli`), HOAS zieht ohne Schlüssel: `~/melli` ist ein Git-Checkout (`.env`, `data/` sind ignoriert), ein Cron-Eintrag des Nutzers `severin` führt alle 10 Minuten `deploy/update.sh` aus (Log: `~/melli/data/update.log`). Ein Push auf `main` ist also nach spätestens 10 Minuten live (nur `control`; Hook-Änderungen brauchen den LiteLLM-Neustart, siehe oben). Deshalb: **nichts Privates committen** (Passwörter, Tokens, Tailnet-Namen), `main` nur mit grünen Tests pushen. Der alte Stand vor der Umstellung liegt in `~/melli-pre-git-backup.tgz`.
 
 ## Regeln, die sich bewährt haben
 - Statusmeldungen ehrlich: LIVE nur, wenn gegen echte Geräte gemessen. Fehler zugeben und in `ABNAHME.md` korrigieren (z. B. 172.31.0.1 war nicht HOAS selbst, sondern der Tailscale-Weg).
