@@ -14,20 +14,19 @@
 
 <!-- Key Visual Showcase -->
 <p align="center">
-  <img src="melli/static/docs/screenshots/chats.png" width="250" alt="Chat List View">
+  <img src="melli/static/docs/screenshots/overview.jpg" width="250" alt="Live overview: who asks, Melli routes, who answers">
   &nbsp;&nbsp;
-  <img src="melli/static/docs/screenshots/chat-tools.png" width="250" alt="Tools in Chat">
+  <img src="melli/static/docs/screenshots/devices.jpg" width="250" alt="The pool: every machine with its GPU and loaded models">
   &nbsp;&nbsp;
-  <img src="melli/static/docs/screenshots/chat-chart.png" width="250" alt="Chart Visualization">
+  <img src="melli/static/docs/screenshots/models.jpg" width="250" alt="Model picker: every model in the pool and which machine serves it">
 </p>
 
-<!-- Key Visual Showcase -->
 <p align="center">
-  <img src="melli/static/docs/screenshots/chats.png" width="250" alt="Chat List View">
-  &nbsp;&nbsp;
-  <img src="melli/static/docs/screenshots/chat-tools.png" width="250" alt="Tools in Chat">
-  &nbsp;&nbsp;
-  <img src="melli/static/docs/screenshots/chat-chart.png" width="250" alt="Chart Visualization">
+  <img src="melli/static/docs/screenshots/terminal.jpg" width="400" alt="SSH terminal into any machine of the pool">
+</p>
+
+<p align="center">
+  <img src="melli/static/docs/screenshots/stats.jpg" width="400" alt="Statistics: tokens, speed and savings over time">
 </p>
 
 <h1 align="center">Melli</h1>
@@ -41,14 +40,38 @@
 
 You have a gaming PC with a big GPU, a laptop, a Mac, maybe a Raspberry Pi. They are on and off all day.
 Melli turns them into **one inference pool with one URL**. It finds the machines running LM Studio, Ollama,
-llama.cpp or vLLM, notices when they go to sleep, and sends each request to a machine that can answer it right now.
+llama.cpp or vLLM, notices when they go to sleep, and sends each request to the machine that can answer it best *right now*.
+Built for people who want it to just work: German web console, phone-friendly, no YAML.
 
-- **Finds machines by itself.** Smart scanning that doesn't poke your smart bulbs: it reads the ARP table and only checks hosts that just appeared.
-- **One endpoint, both APIs.** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) via [LiteLLM](https://github.com/BerriAI/litellm), streamed.
-- **Knows what is loaded.** Prefers a machine that already has the model in memory, then your priority, then whoever is least busy.
-- **Honest errors.** "Modell qwen liegt nur auf pc-3090, und der ist aus." instead of a timeout.
-- **Stays out of your way.** A machine that is gaming, rendering or on battery leaves the pool by itself (Melli agent).
-- **Web console.** Live view of requests, a terminal into every machine, one-click setup, install it as an app on your phone.
+## What you get
+
+| | |
+| --- | --- |
+| **Finds machines by itself** | Smart scanning that doesn't poke your smart bulbs: it reads the ARP table and only checks hosts that just appeared. Wake-on-LAN for sleeping ones. |
+| **One endpoint, both APIs** | OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) via [LiteLLM](https://github.com/BerriAI/litellm), streamed. |
+| **`auto` picks the model** | Say `model: "auto"` and Melli classifies the task (small / medium / hard), looks at what is loaded and how busy each machine is, and picks. Every choice comes with a plain-language reason. |
+| **Doesn't jam your GPU** | Never asks a busy machine to load another model (that stalls what already runs), moves on when a machine has too many running requests, and drops models that keep failing or crawl. |
+| **Knows who is asking** | Per sender (phone, MacBook, desktop, OpenCode, Hermes …), also when one device comes in over Tailscale and at home. Tokens, shares and a monthly overview in the statistics. |
+| **Stats without guessing** | Tokens in/out, speed per model and machine, context sizes, saved money versus a reference price, estimated power draw from your hardware (no smart plug needed). |
+| **Model management** | Load and unload models on every machine by hand (LM Studio, Ollama), with size and a warning when the machine is busy. |
+| **Honest errors** | "Modell qwen liegt nur auf pc-3090, und der ist aus." instead of a timeout. |
+| **Stays out of your way** | A machine that is gaming, rendering or on battery leaves the pool by itself (Melli agent). |
+| **Web console and phone app** | Live flow of requests, a terminal into every machine, one-click setup with Ansible, QR sign-in, installable as an app. |
+| **Home Assistant, Stinson** | MQTT sensors for Home Assistant; Stinson links two Melli instances (e.g. yours and a friend's) with signed requests. |
+
+## How `auto` decides
+
+Every request gets a short, readable explanation (statistics → click a request). Example:
+
+```
+Aufgabe eingestuft als „mittel“ (82 % sicher, ~15000 Token, Werkzeuge)
+· gewählt: qwen3.5-9b auf DESKTOP: Größenklasse mittel (passt), typisch 8 s
+· nicht gewählt: qwen3.8-27b auf Wohnzimmer: Größenklasse groß (größer als nötig), 2 laufen auf Wohnzimmer (voll)
+· übergangen: inkling-2-mini fällt oft aus (80 % Fehler)
+```
+
+Size class, running requests per machine, loaded context and measured speed all count; the thresholds are
+settings (*Settings → Load and protection*), not constants.
 
 ## Quickstart
 
@@ -102,25 +125,11 @@ flowchart LR
 LiteLLM speaks the client APIs, Melli decides **where** a request goes and keeps LiteLLM's model list in sync with
 what is actually online. Melli never translates API formats itself.
 
-<!-- Agent Visuals -->
-<div align="center">
-    <img src="melli/static/docs/screenshots/agents.png" width="400" alt="Agent List View">
-</div>
-<p align="center">
-  <img src="melli/static/docs/screenshots/editor-assistant.png" width="200" alt="Assistant Editor">
-  &nbsp;&nbsp;
-  <img src="melli/static/docs/screenshots/editor-tutor.png" width="200" alt="Tutor Editor">
-  &nbsp;&nbsp;
-  <img src="melli/static/docs/screenshots/editor-chef.png" width="200" alt="Chef Editor">
-</p>
+## Not built yet
 
-<!-- Model & UI Visuals -->
-<div align="center">
-    <img src="melli/static/docs/screenshots/models.png" width="350" alt="Model Picker UI">
-</div>
-<p align="center">
-  <img src="melli/static/docs/screenshots/assistant.png" width="200" alt="Assistant Overlay">
-</p>
+Planned, in this order: speech-to-text (Whisper, incl. streaming), image generation (ComfyUI) and speech synthesis as
+pool services, so Melli can route them like models. Today Melli routes **text models only**. Gemma E2B/E4B accept audio in
+theory, but LM Studio's API currently rejects audio input (tested), so a dedicated Whisper server is the way.
 
 ## Status
 

@@ -126,7 +126,7 @@ def opts(engine) -> dict:
     return {**OPTS, **(engine.s("auto_opts") or {})}
 
 
-def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | None = None):
+def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | None = None, trace: list | None = None):
     """Pick a model for a size class WITH the current load in mind. cost = fit to the task + queue on the machine(s) holding it.
     Too small a model costs more than too big a one; beyond `max_queue` running requests a machine gets a big penalty, so `auto` moves on.
     -> (model, note)   note explains an evasion ('Wohnzimmer ausgelastet ...') or ''."""
@@ -144,6 +144,7 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
     explicit = [m for m in ((tiers or {}).get(category) or []) if m in models]
     pool = [m for m in models if (m in explicit)] if explicit else list(models)
     perf_note = ""
+    perf = {}
     if o["perf_aware"]:
         from . import calllog
         perf = calllog.model_perf(engine, o["perf_hours"])
@@ -160,6 +161,8 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
         if bad and len(bad) < len(pool):          # never leave nothing to choose from
             pool = [m for m in pool if m not in bad]
             perf_note = "übergangen: " + "; ".join(bad.values())
+            if trace is not None:
+                trace.extend(bad.values())
     table = []
     for m in pool:
         devs = [r for r in rows if r["m"] == m]
@@ -174,6 +177,17 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
         return None, ""
     table.sort()
     chosen = table[0]
+    if trace is not None:
+        size_name = {0: "klein", 1: "mittel", 2: "groß"}
+        for cost, _p, q, m, base, dn in table:
+            gap = tier_idx[m] - cat_idx
+            bits = [f"Größenklasse {size_name[tier_idx[m]]}" + (" (passt)" if gap == 0 else " (zu klein für diese Aufgabe)" if gap < 0 else " (größer als nötig)")]
+            if q:
+                bits.append(f"{q} laufen auf {dn}" + (" (voll)" if o["overflow"] and q >= o["max_queue"] else ""))
+            st = perf.get((dn, m)) if perf else None
+            if st and st["n"] >= o["min_calls"] and st["p50_s"]:
+                bits.append(f"typisch {st['p50_s']:.0f} s")
+            trace.append(f"{'gewählt' if m == chosen[3] else 'nicht gewählt'}: {m} auf {dn}: " + ", ".join(bits))
     ideal = min(table, key=lambda t: (t[4], t[1]))          # what would win if nobody were busy
     note = ""
     if ideal[3] != chosen[3]:
@@ -220,6 +234,7 @@ def rule_choice(f: dict, avail: list[dict]) -> tuple[str | None, str]:
 
 async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: bool = False, candidates: list[str] | None = None) -> dict:
     t0 = time.time()
+    detail = ""
     rows_all = available_rows(engine)
     if candidates:
         rows_all = [a for a in rows_all if a["m"] in candidates]  # an alias with strategy "auto": only its own models are in the race
@@ -242,9 +257,11 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         try:
             http = http or httpx.AsyncClient(timeout=float(engine.s("decision_timeout", 1.5)))
             cat, score = await classify(http, emb, f["head"])
-            m, note = load_aware(engine, ready_rows, cat, f, engine.s("auto_tiers"))
+            trace: list[str] = []
+            m, note = load_aware(engine, ready_rows, cat, f, engine.s("auto_tiers"), trace)
             if m:
-                choice, reason = m, f"Klassifikator: {cat} ({score:.2f})" + (f" · {note}" if note else "")
+                choice, reason = m, f"Aufgabe eingestuft als „{cat}“ ({round(score * 100)} % sicher, ~{f['tokens']} Token{', Code' if f['code'] else ''}{', Werkzeuge' if f['tools'] else ''}{', Bild' if f['image'] else ''})" + (f" · {note}" if note else "")
+                detail = " | ".join(trace)
         except Exception as ex:
             reason = f"Klassifikator nicht erreichbar ({type(ex).__name__}), Strategie"
     dm = engine.s("decision_model")                                     # {"model": "...", "base_url": "http://host:1234/v1"}
@@ -265,11 +282,13 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         except Exception as ex:
             reason = f"Entscheidungsmodell nicht erreichbar ({type(ex).__name__}), Regeln/Strategie"
     if not choice and names:                                             # no classifier: still respect the load
-        m, note = load_aware(engine, ready_rows, "mittel", f, engine.s("auto_tiers"))
+        trace = []
+        m, note = load_aware(engine, ready_rows, "mittel", f, engine.s("auto_tiers"), trace)
         if m:
             choice, reason = m, (reason or "Strategie Schnell: geladen vor Prioritaet") + (f" · {note}" if note else "")
+            detail = " | ".join(trace)
     if choice and not dry:                                   # a dry run must not remember anything
         STICKY[key] = (choice, time.time())
     # second choices: other ready models, so a failure of the first does not end the request
     others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -a["priority"])) if a["m"] != choice]
-    return {"model": choice, "reason": reason, "fallbacks": others[:2], "ms": int((time.time() - t0) * 1000)}
+    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others[:2], "ms": int((time.time() - t0) * 1000)}

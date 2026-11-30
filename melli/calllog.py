@@ -109,7 +109,7 @@ def record(engine, req: dict, end: dict, now=None):
          (req["id"], t0, now, ip, app, req.get("tag", ""), ua[:200], req.get("key_alias", ""), req.get("model", ""),
           end.get("model") or req.get("served") or req.get("model", ""), req.get("device") or "", (dev or {}).get("hardware", ""), int(bool(req.get("loaded"))),
           reason, int(bool(req.get("stream"))), int(bool(req.get("tools"))), int(req.get("max_tokens") or 0), int(end.get("prompt_tokens") or 0), ct,
-          loaded_ctx, dur, ttft, tps, int(bool(end.get("ok"))), int(bool(req.get("external"))), (end.get("error") or "")[:300], (req.get("why") or "")[:400]))
+          loaded_ctx, dur, ttft, tps, int(bool(end.get("ok"))), int(bool(req.get("external"))), (end.get("error") or "")[:300], (req.get("why") or "")[:1200]))
 
 
 # ---------------------------------------------------------------- aggregation

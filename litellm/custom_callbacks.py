@@ -3,6 +3,7 @@ If the Melli control plane is unreachable, requests pass through to LiteLLM's ow
 import json
 import os
 import random
+import re
 import time as _time
 import uuid
 import asyncio
@@ -71,7 +72,12 @@ def client_identity(data, user_api_key_dict):
     md = data.get("metadata") or {}
     psr = data.get("proxy_server_request") or {}
     hd = {k.lower(): v for k, v in (psr.get("headers") or {}).items()}
-    ip = md.get("requester_ip_address") or (hd.get("x-forwarded-for") or "").split(",")[0].strip() or hd.get("x-real-ip") or ""
+    ip = md.get("requester_ip_address") or ""
+    fwd = (hd.get("x-forwarded-for") or "").split(",")[0].strip() or hd.get("x-real-ip") or ""
+    # Behind Docker's port proxy or `tailscale serve` the TCP peer is the host's bridge gateway (172.x.0.1) or loopback, which says nothing
+    # about the real sender. Then the forwarded address (set by tailscale serve: the sender's tailnet IP) is the better answer.
+    if fwd and (not ip or ip.startswith("127.") or ip == "::1" or re.match(r"^172\.(1[6-9]|2\d|3[01])\.\d+\.1$", ip)):
+        ip = fwd
     return {"ip": ip, "ua": hd.get("user-agent", ""), "tag": hd.get("x-melli-client", ""),
             "key_alias": getattr(user_api_key_dict, "key_alias", None) or getattr(user_api_key_dict, "user_id", None) or "",
             "tools": bool(data.get("tools")), "max_tokens": data.get("max_tokens") or data.get("max_completion_tokens") or 0,
@@ -157,7 +163,7 @@ class MelliHandler(CustomLogger):
             asyncio.create_task(post_flow({"kind": "dispatch", "id": cid, "device": info.get("device") or info.get("partner") or ("extern" if info.get("external") else ""),
                                            "loaded": bool(info.get("loaded")), "deployment": did, "served": kwargs.get("model", ""), "external": bool(info.get("external")),
                                            "reason": "Modell geladen" if info.get("loaded") else "Modell verfuegbar",
-                                           "decision": md.get("melli_reason", ""), "why": WHY.pop(did, "")}))
+                                           "decision": md.get("melli_reason", ""), "why": WHY.pop(did, "") + (" · Auswahl: " + md["melli_detail"] if md.get("melli_detail") else "")}))
         except Exception as ex:
             print(f"[melli-hook] dispatch failed: {type(ex).__name__}: {ex}", flush=True)
 
@@ -249,7 +255,7 @@ class MelliHandler(CustomLogger):
                     data["model"] = model = d["model"]
                     if d.get("fallbacks"):
                         data["fallbacks"] = list(d["fallbacks"])          # LiteLLM tries these next if the chosen model fails
-                    data.setdefault("metadata", {})["melli_reason"] = d.get("reason", "")
+                    data.setdefault("metadata", {})["melli_reason"] = d.get("reason", ""); data["metadata"]["melli_detail"] = d.get("detail", "")
                 else:
                     raise HTTPException(status_code=503, detail="auto: kein Modell im Pool verfuegbar.")
             except HTTPException:
@@ -268,7 +274,7 @@ class MelliHandler(CustomLogger):
                     dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
                     if dd.get("model"):
                         data["model"] = dd["model"]
-                        data.setdefault("metadata", {})["melli_reason"] = dd.get("reason", "")
+                        data.setdefault("metadata", {})["melli_reason"] = dd.get("reason", ""); data["metadata"]["melli_detail"] = dd.get("detail", "")
                         if dd.get("fallbacks"):
                             data["fallbacks"] = list(dd["fallbacks"])
                         return data

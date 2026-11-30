@@ -65,3 +65,31 @@ export function DeviceSetup({ d }) {
       <button class="btn danger" disabled=${busy || !d.ssh_user} onClick=${() => run({ check: false, remove: true })}>Entfernen</button></div>
     ${out ? html`<pre class="mono term-out">${out}</pre>` : ''}</div>`;
 }
+
+/* Load / unload models by hand. Busy machines warn first, because loading stalls what already runs there. */
+export function DeviceModels({ d }) {
+  const [data, setData] = useState(null), [busy, setBusy] = useState(''), [err, setErr] = useState('');
+  const load = async () => { try { setData(await api(`/api/devices/${d.id}/models`)); setErr(''); } catch (e) { setErr(e.message); } };
+  useEffect(() => { load(); const t = setInterval(load, 20000); return () => clearInterval(t); }, [d.id]);
+  const act = async (srv, m, action) => {
+    const key = srv.endpoint_id + m.id; setBusy(key);
+    const body = { endpoint_id: srv.endpoint_id, model: m.id };
+    for (;;) {
+      try { await api(`/api/devices/${d.id}/models/${action}`, { method: 'POST', body }); toast(action === 'load' ? `${m.name} geladen` : `${m.name} entladen`); break; }
+      catch (e) { if (/Trotzdem fortfahren/.test(e.message) && !body.confirm && confirm(e.message)) { body.confirm = true; continue; } if (!/Trotzdem fortfahren/.test(e.message)) toast(e.message); break; }
+    }
+    setBusy(''); load();
+  };
+  const loadedGb = data ? data.servers.flatMap((s) => s.models).filter((m) => m.loaded).reduce((a, m) => a + m.size_gb, 0) : 0;
+  return html`<div class="card sec"><div class="row"><div class="sp"><h3>Modelle auf dieser Maschine</h3><p class="dim" style="margin:2px 0 0">Laden und Entladen von Hand. Melli lädt nie von selbst Modelle auf deinen Rechnern.</p></div></div>
+    ${err ? html`<div class="dim" style="margin-top:8px">${err}</div>` : ''}
+    ${data && data.running ? html`<div class="pill warn" style="margin-top:10px">Gerade laufen ${data.running} Anfragen. Laden oder Entladen bremst sie aus.</div>` : ''}
+    ${data ? html`<p class="dim" style="margin:10px 0 0">Geladen: <b>${Math.round(loadedGb * 10) / 10} GB</b> Modellgewicht. Der Grafikspeicher (VRAM) kommt noch dazu für den Kontext. Ein weiteres großes Modell passt nur, wenn Platz bleibt, sonst entlädt LM Studio selbst oder meldet einen Fehler.</p>` : ''}
+    ${(data?.servers || []).map((srv) => html`<div key=${srv.endpoint_id} style="margin-top:12px"><div class="dim" style="margin-bottom:4px">${srv.server_type === 'lmstudio' ? 'LM Studio' : srv.server_type === 'ollama' ? 'Ollama' : srv.server_type}</div>
+      ${srv.error ? html`<div class="dim">${srv.error}</div>` : ''}
+      ${srv.models.filter((m) => m.kind !== 'embedding' || m.loaded).concat(srv.models.filter((m) => m.kind === 'embedding' && !m.loaded)).map((m) => html`<div class="row" style="gap:10px;padding:8px 0;border-top:1px solid var(--line);flex-wrap:wrap" key=${m.id}>
+        <div class="sp" style="min-width:0"><div style="overflow-wrap:anywhere">${m.name}</div><div class="dim" style="font-size:12.5px">${m.size_gb} GB${m.kind === 'embedding' ? ' · Embedding' : ''}${m.loaded && m.ctx_loaded ? ` · Kontext ${m.ctx_loaded.toLocaleString('de-DE')}` : ''}</div></div>
+        ${m.loaded ? html`<span class="pill ok">geladen</span><button class="btn sm" disabled=${busy === srv.endpoint_id + m.id} onClick=${() => act(srv, m, 'unload')}>${busy === srv.endpoint_id + m.id ? '…' : 'Entladen'}</button>`
+          : html`<button class="btn sm" disabled=${busy === srv.endpoint_id + m.id} onClick=${() => act(srv, m, 'load')}>${busy === srv.endpoint_id + m.id ? 'Lädt …' : 'Laden'}</button>`}</div>`)}</div>`)}
+    ${!data && !err ? html`<div class="dim" style="margin-top:10px">Lese …</div>` : ''}</div>`;
+}

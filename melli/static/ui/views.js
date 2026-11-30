@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, Icon, api, toast, copy, shortModel, clientLabel, deviceKind, deviceState, fmtTime } from './core.js';
 import { Flow } from './flow.js';
-import { DeviceHardware, DeviceInventory, DeviceSetup } from './device.js';
+import { DeviceHardware, DeviceInventory, DeviceSetup, DeviceModels } from './device.js';
 import { SshGuide } from './access.js';
 
 const nfx = (n) => new Intl.NumberFormat('de-DE').format(n || 0);
@@ -195,8 +195,8 @@ export function DeviceDetail({ device: d, actions, back, reload }) {
     <details class="card" style="margin-bottom:12px"><summary style="cursor:pointer"><b>SSH einrichten</b> <span class="dim">· Anleitung für macOS, Windows und Linux</span></summary><div style="margin-top:12px"><${SshGuide} device=${d}/></div></details>
     <div class="row" style="margin-bottom:10px"><button class="btn pri" onClick=${openTerm} disabled=${!d.ssh_user}><${Icon} name="terminal"/> Terminal öffnen</button>${!d.ssh_user ? html`<span class="dim">Erst oben einen SSH-Nutzer eintragen.</span>` : ''}</div>
     <div id="term" ref=${box}></div>
-    <h2>Einrichtung und Inventur</h2>
-    <div class="stack"><${DeviceSetup} d=${d}/><${DeviceInventory} d=${d} onPick=${(g) => patch({ hardware: g })}/></div>
+    <h2>Modelle, Einrichtung und Inventur</h2>
+    <div class="stack"><${DeviceModels} d=${d}/><${DeviceSetup} d=${d}/><${DeviceInventory} d=${d} onPick=${(g) => patch({ hardware: g })}/></div>
   </div>`;
 }
 

@@ -504,6 +504,64 @@ def create_app(engine, sync: Sync) -> FastAPI:
             asyncio.create_task(rescan_later(d))      # F14.4: check afterwards like F1.7
         return StreamingResponse(stream(), media_type="text/plain")
 
+    def _model_endpoint(did: int, eid: int | None):
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d:
+            raise HTTPException(404, "device not found")
+        es = db.q("SELECT * FROM endpoints WHERE device_id=? AND status='online'", (did,))
+        e = next((x for x in es if x["id"] == eid), None) if eid else (es[0] if len(es) == 1 else None)
+        if not e:
+            raise HTTPException(400, "Server der Maschine wählen (oder die Maschine ist aus)")
+        return d, e
+
+    @app.get("/api/devices/{did}/models", dependencies=[Depends(authed)])
+    async def device_models(did: int):
+        """What is installed on this machine, what is loaded, how big it is. Read only."""
+        from . import modelctl
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d:
+            raise HTTPException(404, "device not found")
+        out = []
+        for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND status='online'", (did,)):
+            try:
+                ms = await modelctl.list_models(engine.http, e["server_type"], e["base_url"])
+            except Exception as ex:
+                out.append({"endpoint_id": e["id"], "server_type": e["server_type"], "error": f"{type(ex).__name__}: {ex}", "models": []}); continue
+            out.append({"endpoint_id": e["id"], "server_type": e["server_type"], "models": ms})
+        return {"device": d["display_name"], "running": engine.flow.inflight().get(d["display_name"], 0), "servers": out}
+
+    @app.post("/api/devices/{did}/models/{action}", dependencies=[Depends(authed)])
+    async def device_model_action(did: int, action: str, body: dict):
+        """Load or unload one model by hand. A machine that is busy gets a warning first: loading stalls what runs there (409 until confirm=true)."""
+        from . import modelctl
+        if action not in ("load", "unload"):
+            raise HTTPException(404, "unknown action")
+        d, e = _model_endpoint(did, body.get("endpoint_id"))
+        model = body.get("model") or ""
+        if not model:
+            raise HTTPException(400, "model fehlt")
+        busy = engine.flow.inflight().get(d["display_name"], 0)
+        if busy and not body.get("confirm"):
+            verb = "Laden bremst" if action == "load" else "Entladen bricht"
+            raise HTTPException(409, f"Auf {d['display_name']} laufen gerade {busy} Anfragen. {verb} sie aus oder ab. Trotzdem fortfahren?")
+        try:
+            if action == "load":
+                await modelctl.load(engine.http, e["server_type"], e["base_url"], model, body.get("context_length"))
+                n = 1
+            else:
+                n = await modelctl.unload(engine.http, e["server_type"], e["base_url"], model)
+        except ValueError as ex:
+            raise HTTPException(400, str(ex))
+        except Exception as ex:
+            raise HTTPException(502, f"{d['display_name']}: {ex}")
+        db.log(did, f"model_{action}", model)
+        try:                                                     # pick up the new loaded state right away
+            if await engine.check_endpoint({**e, "dname": d["display_name"]}):
+                engine.changed()
+        except Exception:
+            pass
+        return {"ok": True, "model": model, "action": action, "count": n}
+
     @app.post("/api/devices/{did}/inventory", dependencies=[Depends(authed)])
     async def inventory(did: int):
         from . import inventory as inv

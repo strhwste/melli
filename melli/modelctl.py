@@ -1,0 +1,67 @@
+"""Manual model management on a machine: list what is installed, load a model into memory, unload it again.
+LM Studio (REST /api/v1/models[/load|/unload]) and Ollama (keep_alive) are supported. Melli never loads anything by itself (F9 stays the user's call)."""
+import httpx
+
+SLOW = httpx.Timeout(300.0, connect=3.0)          # loading a 27B model from disk takes a while
+
+
+async def list_models(c: httpx.AsyncClient, server_type: str, base: str) -> list[dict]:
+    """-> [{id, name, size_gb, loaded, ctx_loaded, ctx_max, kind, vision, instance_ids}]"""
+    base = base.rstrip("/")
+    if server_type == "lmstudio":
+        r = await c.get(base + "/api/v1/models", timeout=8.0)
+        out = []
+        for m in r.json().get("models", []):
+            inst = m.get("loaded_instances") or []
+            out.append({"id": m["key"], "name": m.get("display_name") or m["key"], "size_gb": round((m.get("size_bytes") or 0) / 1e9, 1), "loaded": bool(inst),
+                        "ctx_loaded": max([(i.get("config") or {}).get("context_length") or 0 for i in inst] or [0]) or None, "ctx_max": m.get("max_context_length"),
+                        "kind": m.get("type") or "llm", "vision": bool(((m.get("capabilities") or {}).get("vision"))), "instance_ids": [i["id"] for i in inst]})
+        return out
+    if server_type == "ollama":
+        tags = (await c.get(base + "/api/tags", timeout=8.0)).json().get("models", [])
+        ps = {m.get("name"): m for m in (await c.get(base + "/api/ps", timeout=8.0)).json().get("models", [])}
+        return [{"id": m["name"], "name": m["name"], "size_gb": round((m.get("size") or 0) / 1e9, 1), "loaded": m["name"] in ps,
+                 "ctx_loaded": (ps.get(m["name"]) or {}).get("context_length"), "ctx_max": None, "kind": "llm", "vision": False, "instance_ids": [m["name"]] if m["name"] in ps else []}
+                for m in tags]
+    raise ValueError(f"{server_type}: Laden und Entladen wird für diesen Servertyp nicht unterstützt")
+
+
+async def load(c: httpx.AsyncClient, server_type: str, base: str, model: str, context: int | None = None) -> None:
+    base = base.rstrip("/")
+    if server_type == "lmstudio":
+        body = {"model": model, **({"context_length": int(context)} if context else {})}
+        r = await c.post(base + "/api/v1/models/load", json=body, timeout=SLOW)
+    elif server_type == "ollama":
+        r = await c.post(base + "/api/generate", json={"model": model, "prompt": "", "keep_alive": -1, **({"options": {"num_ctx": int(context)}} if context else {})}, timeout=SLOW)
+    else:
+        raise ValueError(f"{server_type}: Laden wird für diesen Servertyp nicht unterstützt")
+    if r.status_code >= 300:
+        raise RuntimeError(_msg(r))
+
+
+async def unload(c: httpx.AsyncClient, server_type: str, base: str, model: str) -> int:
+    """-> number of instances unloaded"""
+    base = base.rstrip("/")
+    if server_type == "lmstudio":
+        ms = {m["id"]: m for m in await list_models(c, server_type, base)}
+        ids = (ms.get(model) or {}).get("instance_ids") or []
+        for i in ids:
+            r = await c.post(base + "/api/v1/models/unload", json={"instance_id": i}, timeout=60.0)
+            if r.status_code >= 300:
+                raise RuntimeError(_msg(r))
+        return len(ids)
+    if server_type == "ollama":
+        r = await c.post(base + "/api/generate", json={"model": model, "keep_alive": 0}, timeout=60.0)
+        if r.status_code >= 300:
+            raise RuntimeError(_msg(r))
+        return 1
+    raise ValueError(f"{server_type}: Entladen wird für diesen Servertyp nicht unterstützt")
+
+
+def _msg(r: httpx.Response) -> str:
+    try:
+        j = r.json()
+        e = j.get("error")
+        return (e.get("message") if isinstance(e, dict) else e) or r.text[:200]
+    except Exception:
+        return r.text[:200] or f"HTTP {r.status_code}"

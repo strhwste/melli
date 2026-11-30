@@ -1284,3 +1284,44 @@ class T39(unittest.TestCase):
         d = m.apply_limits({"max_tokens": 100}, {"limits": {"max_tokens_cap": 4096}}); self.assertEqual(d["max_tokens"], 100)   # a smaller request is respected
         d = m.apply_limits({"max_tokens": 99999}, {"limits": {"max_tokens_cap": 4096}}); self.assertEqual(d["max_tokens"], 4096)
         d = m.apply_limits({"messages": []}, {"limits": {}}); self.assertNotIn("timeout", d); self.assertNotIn("max_tokens", d)          # off by default
+
+
+class T40(unittest.TestCase):
+    """Manual model management (load / unload) against a fake LM Studio."""
+    def setUp(self):
+        import httpx
+        self.c, self.e, self.db = make()
+        self.c.post("/api/login", json={"password": "pw-test"})
+        d, _ = self.e.device_for("10.0.0.5", "dc:a6:32:aa:bb:cc"); self.db.update("devices", "id", d["id"], state="active", display_name="Wohnzimmer")
+        self.did = d["id"]
+        self.eid = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], "lmstudio", 1234, "http://lm", "online"))
+        self.calls, self.loaded = [], {"big": True}
+        def handler(req):
+            self.calls.append((req.method, req.url.path, req.content.decode()))
+            if req.url.path == "/api/v1/models" and req.method == "GET":
+                ms = [{"key": k, "display_name": k, "size_bytes": 10_000_000_000, "type": "llm", "max_context_length": 8000, "capabilities": {},
+                       "loaded_instances": [{"id": k, "config": {"context_length": 4096}}] if self.loaded.get(k) else []} for k in ("big", "small")]
+                return httpx.Response(200, json={"models": ms})
+            if req.url.path == "/api/v0/models":
+                return httpx.Response(200, json={"data": [{"id": k, "state": "loaded" if v else "not-loaded", "type": "llm"} for k, v in self.loaded.items()]})
+            if req.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": k} for k, v in self.loaded.items() if v]})
+            if req.url.path == "/api/v1/models/load":
+                import json; self.loaded[json.loads(req.content)["model"]] = True; return httpx.Response(200, json={})
+            if req.url.path == "/api/v1/models/unload":
+                import json; self.loaded[json.loads(req.content)["instance_id"]] = False; return httpx.Response(200, json={})
+            return httpx.Response(404, json={"error": "x"})
+        self.e.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    def test_list_load_unload_and_busy_warning(self):
+        r = self.c.get(f"/api/devices/{self.did}/models").json()
+        ms = r["servers"][0]["models"]
+        self.assertEqual([(m["id"], m["loaded"], m["size_gb"], m["ctx_loaded"]) for m in ms], [("big", True, 10.0, 4096), ("small", False, 10.0, None)])
+        self.assertEqual(self.c.post(f"/api/devices/{self.did}/models/load", json={"model": "small"}).status_code, 200)
+        self.assertTrue(self.loaded["small"])
+        self.e.flow.event({"kind": "start", "id": "r1", "client": "x", "model": "big"}); self.e.flow.event({"kind": "dispatch", "id": "r1", "device": "Wohnzimmer"})
+        r = self.c.post(f"/api/devices/{self.did}/models/unload", json={"model": "big"})
+        self.assertEqual(r.status_code, 409); self.assertIn("Trotzdem fortfahren", r.json()["detail"]); self.assertTrue(self.loaded["big"])     # busy machine: nothing happens without confirm
+        self.assertEqual(self.c.post(f"/api/devices/{self.did}/models/unload", json={"model": "big", "confirm": True}).status_code, 200)
+        self.assertFalse(self.loaded["big"])
+        self.assertEqual(self.c.post(f"/api/devices/{self.did}/models/frobnicate", json={"model": "big"}).status_code, 404)

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 320">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0B0B0C"/>
+      <stop offset="1" stop-color="#15161e"/>
+    </linearGradient>
+  </defs>
+  <rect width="1600" height="320" fill="url(#bg)"/>
+  <rect x="6" y="6" width="1588" height="308" rx="24" fill="none" stroke="#232327" stroke-width="3"/>
+  <!-- the Rumpler Taube from above, routing to the machines of the pool (same motif as the logo) -->
+  <g transform="translate(80, 68) scale(0.55)">
+    <g fill="none" stroke="#5b6bc4" stroke-width="7" stroke-linecap="round" stroke-dasharray="1 15" opacity=".95">
+      <path d="M256 268 L82 318"/><path d="M256 268 L430 318"/><path d="M256 330 L256 410"/>
+    </g>
+    <g fill="#8B9DFF">
+      <path d="M256 226 C208 212 132 224 60 308 C55 314 60 320 68 317 C136 288 206 274 256 290 Z"/>
+      <path d="M256 226 C304 212 380 224 452 308 C457 314 452 320 444 317 C376 288 306 274 256 290 Z"/>
+      <path d="M256 122 C268 122 270 146 270 172 L270 384 C270 396 264 402 256 402 C248 402 242 396 242 384 L242 172 C242 146 244 122 256 122 Z"/>
+      <path d="M256 364 C232 364 208 374 196 392 C194 397 199 399 204 398 C226 391 242 389 256 392 C270 389 286 391 308 398 C313 399 318 397 316 392 C304 374 280 364 256 364 Z"/>
+    </g>
+    <circle cx="256" cy="262" r="14" fill="#0B0B0C" stroke="#8B9DFF" stroke-width="7"/>
+    <g fill="#0B0B0C" stroke="#3DDC97" stroke-width="10">
+      <circle cx="62" cy="322" r="23"/><circle cx="450" cy="322" r="23"/><circle cx="256" cy="432" r="23"/>
+    </g>
+  </g>
+  <text x="430" y="158" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="104" font-weight="700" fill="#EDEDEF">Melli</text>
+  <text x="434" y="226" font-family="Inter, 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="31" fill="#8B9DFF">Routes your LLM requests to whichever machine is awake.</text>
+</svg>

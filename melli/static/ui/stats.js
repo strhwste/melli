@@ -36,6 +36,9 @@ function Bars({ rows, label, value, fmt = nf.format, color }) {
   return html`<div class="hbars">${rows.map((r, i) => html`<div class="hb" key=${i}><div class="hl" title=${label(r)}>${label(r)}</div><div class="hbar"><i style=${`width:${100 * value(r) / max}%;${color ? 'background:' + color(r) : ''}`}></i></div><div class="hv mono">${fmt(value(r))}</div></div>`)}</div>`;
 }
 
+/* The stored "why" is one string: device choice, then " · Auswahl: " and the per-model verdicts separated by " | ". Show it as short lines. */
+const whyLines = (w) => { const [head, rest] = String(w).split(' · Auswahl: '); return html`<div>${head}</div>${rest ? html`<ul style="margin:6px 0 0;padding-left:18px">${rest.split(' | ').map((x) => html`<li key=${x}>${x}</li>`)}</ul>` : ''}`; };
+
 export function Stats({ devices, reload }) {
   const [range, setRange] = useState('24h'), [st, setSt] = useState(null), [calls, setCalls] = useState([]), [filter, setFilter] = useState({ client: '', model: '', device: '' }), [open, setOpen] = useState(null);
   const load = async () => {
@@ -127,7 +130,7 @@ export function Stats({ devices, reload }) {
           <div><span class="dim">Client-IP</span><div class="mono">${r.client_ip || '–'}</div></div><div><span class="dim">App</span><div>${r.client_app}${r.client_tag ? ' (Header)' : ''}</div></div><div><span class="dim">Schlüssel</span><div class="mono">${r.key_alias || '–'}</div></div>
           <div><span class="dim">angefragtes Modell</span><div class="mono">${r.model_req}</div></div><div><span class="dim">bis 1. Token</span><div class="mono">${dur(r.ttft_ms)}</div></div><div><span class="dim">Kontext (geladen)</span><div class="mono">${r.ctx_loaded ? nf.format(r.ctx_loaded) : '–'}</div></div>
           <div><span class="dim">Kontext genutzt</span><div class="mono">${nf.format(r.prompt_tokens + r.completion_tokens)}${r.ctx_loaded ? ` (${Math.round(100 * (r.prompt_tokens + r.completion_tokens) / r.ctx_loaded)} %)` : ''}</div></div><div><span class="dim">Streaming / Tools</span><div>${r.stream ? 'ja' : 'nein'} / ${r.tools ? 'ja' : 'nein'}</div></div>
-          ${r.error ? html`<div style="grid-column:1/-1"><span class="dim">Fehler</span><div class="mono" style="color:var(--bad)">${r.error}</div></div>` : ''}<div style="grid-column:1/-1"><span class="dim">Begründung</span><div>${r.reason || '–'}</div></div>${r.why ? html`<div style="grid-column:1/-1"><span class="dim">Wer stand zur Wahl</span><div>${r.why}</div></div>` : ''}</div></td></tr>` : ''}`)}
+          ${r.error ? html`<div style="grid-column:1/-1"><span class="dim">Fehler</span><div class="mono" style="color:var(--bad)">${r.error}</div></div>` : ''}<div style="grid-column:1/-1"><span class="dim">Begründung</span><div>${r.reason || '–'}</div></div>${r.why ? html`<div style="grid-column:1/-1"><span class="dim">Wer stand zur Wahl</span><div>${whyLines(r.why)}</div></div>` : ''}</div></td></tr>` : ''}`)}
       ${calls.length ? '' : html`<tr><td colspan="8" class="empty">Keine Anfragen.</td></tr>`}</tbody></table></div>
   </div>`;
 }
