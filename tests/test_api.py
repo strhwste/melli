@@ -1407,3 +1407,36 @@ class T43(unittest.TestCase):
         self.assertEqual([m.id for m in got], ["sdxl.safetensors", "flux-dev.safetensors"])
         got = asyncio.run(plugins.ComfyUI().list_models(mk({}, 404), "http://c:8188"))
         self.assertEqual([m.id for m in got], ["comfyui"])                                   # unknown shape: still a usable entry
+
+
+class T44(unittest.TestCase):
+    def test_mcp_catalog_launch_registers_and_delete_removes_the_container(self):
+        import httpx, json as _j
+        from melli import ssh as sshmod
+        c, e, db = make(); s = Sync(e)
+        d, _ = e.device_for("10.0.0.7", "dc:a6:32:aa:bb:07"); db.update("devices", "id", d["id"], state="active", display_name="HOAS", ssh_user="severin")
+        db.x("UPDATE devices SET last_ip='10.0.0.7' WHERE id=?", (d["id"],))
+        store, cmds = {}, []
+        def handler(req):
+            body = _j.loads(req.content) if req.content else {}
+            if req.method == "POST" and req.url.path == "/v1/mcp/server":
+                store["s1"] = {"server_id": "s1", "alias": body["alias"], "url": body["url"]}; return httpx.Response(201, json=store["s1"])
+            if req.method == "DELETE": store.clear(); return httpx.Response(200, json={})
+            return httpx.Response(200, json=[])
+        s.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        async def fake_run(cfg, dev, command, timeout=30):
+            cmds.append(command); return {"exit": 0, "stdout": "", "stderr": ""}
+        real = sshmod.run; sshmod.run = fake_run
+        try:
+            cl = TestClient(create_app(e, s)); cl.post("/api/login", json={"password": "pw-test"})
+            cat = cl.get("/api/mcp/catalog").json()
+            self.assertEqual([h["name"] for h in cat["hosts"]], ["HOAS"]); self.assertFalse(any(x["running"] for x in cat["entries"]))
+            self.assertEqual(cl.post("/api/mcp/launch", json={"key": "nope", "device_id": d["id"]}).status_code, 404)
+            r = cl.post("/api/mcp/launch", json={"key": "time", "device_id": d["id"]}); self.assertEqual(r.status_code, 200)
+            self.assertIn("--allowed-host 10.0.0.7:9201", cmds[0]); self.assertIn("mcp-server-time", cmds[0])
+            self.assertEqual(store["s1"]["url"], "http://10.0.0.7:9201/mcp")
+            self.assertTrue(next(x for x in cl.get("/api/mcp/catalog").json()["entries"] if x["key"] == "time")["running"])
+            self.assertEqual(cl.post("/api/mcp/launch", json={"key": "time", "device_id": d["id"]}).status_code, 409)       # not twice
+            cl.delete("/api/mcp/s1"); self.assertIn("docker rm -f melli-mcp-time", cmds[-1])
+        finally:
+            sshmod.run = real

@@ -175,6 +175,8 @@ function AutoTuning({ s, reload }) {
 function McpServers() {
   const [d, load] = useLoad(() => api('/api/mcp'));
   const [presets] = useLoad(() => api('/api/mcp/presets'));
+  const [cat, loadCat] = useLoad(() => api('/api/mcp/catalog'));
+  const [host, setHost] = useState(''), [starting, setStarting] = useState('');
   const blank = { name: '', url: '', transport: 'http', token: '' };
   const [f, setF] = useState(blank), [open, setOpen] = useState(null), [busy, setBusy] = useState(false);
   const pick = (p) => setF({ name: p.key === 'eigener' ? '' : p.key, url: p.url, transport: p.transport, token: '', hint: p.hint });
@@ -182,6 +184,12 @@ function McpServers() {
     setBusy(true);
     try { await api('/api/mcp', { method: 'POST', body: { name: f.name, url: f.url, transport: f.transport, token: f.token || undefined } }); toast('Gespeichert'); setF(blank); setTimeout(load, 1500); load(); } catch (e) { errMsg(e); }
     setBusy(false);
+  };
+  const launch = async (key) => {
+    const hid = host || cat?.hosts?.[0]?.id; if (!hid) return toast('Erst bei einer Maschine SSH einrichten');
+    setStarting(key);
+    try { const r = await api('/api/mcp/launch', { method: 'POST', body: { key, device_id: +hid } }); toast(r.note); load(); loadCat(); setTimeout(load, 30000); } catch (e) { errMsg(e); }
+    setStarting('');
   };
   const del = async (sv) => { if (!confirm(`„${sv.name}“ entfernen? Die Werkzeuge verschwinden bei allen Clients.`)) return; try { await api('/api/mcp/' + sv.id, { method: 'DELETE' }); toast('Entfernt'); load(); } catch (e) { errMsg(e); } };
   const url = d?.gateway?.url || '';
@@ -197,6 +205,11 @@ function McpServers() {
       ${(d?.servers || []).map((sv) => html`<div key=${sv.id} style="padding:10px 0;border-top:1px solid var(--line)"><div class="row" style="gap:10px;flex-wrap:wrap"><div class="sp" style="min-width:0"><b>${sv.name}</b> ${pill(sv.status)}<div class="dim mono" style="font-size:12.5px;overflow-wrap:anywhere">${sv.url}</div></div>
         <button class="btn sm" onClick=${() => setOpen(open === sv.id ? null : sv.id)}>${sv.tools.length} Werkzeuge</button><button class="btn sm danger" onClick=${() => del(sv)}>Entfernen</button></div>
         ${open === sv.id ? html`<ul style="margin:8px 0 0;padding-left:18px">${sv.tools.map((t) => html`<li key=${t.name}><span class="mono">${t.name}</span> <span class="dim">${t.description}</span></li>`)}${!sv.tools.length ? html`<li class="dim">Keine Werkzeuge gelesen${sv.status === 'unhealthy' ? ': Server nicht erreichbar oder Schlüssel falsch' : ''}.</li>` : ''}</ul>` : ''}</div>`)}<//>
+    <${Section} title="Fertige Werkzeuge zum Starten" sub="Melli startet sie für dich in einem kleinen Container auf einer Maschine mit Docker und trägt sie hier ein. Beim Entfernen wird der Container wieder gelöscht.">
+      ${cat && !cat.hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → SSH einrichten).</div>` : html`<div class="row" style="gap:8px;margin-bottom:8px"><span class="dim">Starten auf</span><select value=${host} onChange=${(e) => setHost(e.target.value)}>${(cat?.hosts || []).map((h) => html`<option value=${h.id} key=${h.id}>${h.name}</option>`)}</select></div>`}
+      ${(cat?.entries || []).map((c) => html`<div class="row" style="gap:10px;padding:8px 0;border-top:1px solid var(--line);flex-wrap:wrap" key=${c.key}><div class="sp" style="min-width:0"><b>${c.name}</b><div class="dim" style="font-size:13px">${c.text}</div></div>
+        ${c.running ? html`<span class="pill ok">läuft</span>` : html`<button class="btn sm" disabled=${!!starting || !cat.hosts.length} onClick=${() => launch(c.key)}>${starting === c.key ? 'Startet …' : 'Starten'}</button>`}</div>`)}
+      ${(cat?.ideas || []).length ? html`<details style="margin-top:10px"><summary class="dim" style="cursor:pointer">Weitere Ideen</summary>${cat.ideas.map((i) => html`<p style="margin:8px 0" key=${i.name}><b>${i.name}</b> <span class="dim">${i.text}</span></p>`)}</details>` : ''}<//>
     <${Section} title="Server hinzufügen">
       <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">${(presets || []).map((p) => html`<button class="btn sm" key=${p.key} onClick=${() => pick(p)}>${p.name}${p.found ? html` <span class="pill ok">gefunden</span>` : ''}</button>`)}</div>
       ${f.hint ? html`<p class="dim" style="margin:0 0 10px">${f.hint}</p>` : ''}

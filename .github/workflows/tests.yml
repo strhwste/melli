@@ -1,0 +1,17 @@
+name: tests
+on:
+  push: {branches: [main]}
+  pull_request:
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: install
+        run: pip install pytest "fastapi==0.*" "uvicorn[standard]" httpx "asyncssh[bcrypt]" pyyaml argon2-cffi apprise aiomqtt ansible-core
+      - name: tests
+        run: python -m pytest tests -q
+      - name: UI syntax
+        run: for f in melli/static/ui/*.js; do cp "$f" "/tmp/$(basename "$f" .js).mjs"; node --check "/tmp/$(basename "$f" .js).mjs"; done

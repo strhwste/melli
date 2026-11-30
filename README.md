@@ -131,6 +131,12 @@ Planned, in this order: speech-to-text (Whisper, incl. streaming), image generat
 pool services, so Melli can route them like models. Today Melli routes **text models only**. Gemma E2B/E4B accept audio in
 theory, but LM Studio's API currently rejects audio input (tested), so a dedicated Whisper server is the way.
 
+## Updates
+
+Push to GitHub, then `deploy/update.sh` on the pool host pulls it, rebuilds the control plane and checks health
+(optionally every 10 minutes via the systemd timer in `deploy/`). Setup steps and the rules for sessions that continue the work:
+[CLAUDE.md](CLAUDE.md).
+
 ## Status
 
 Melli is under active development. What works, what was verified on real hardware and what is still open is tracked

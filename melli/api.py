@@ -739,6 +739,53 @@ def create_app(engine, sync: Sync) -> FastAPI:
         host = (request.headers.get("host") or "").rsplit(":", 1)[0] or "localhost"
         return {"servers": sorted(out, key=lambda x: x["name"]), "gateway": {"url": f"http://{host}:4000/mcp"}}
 
+    # Ready-made servers Melli can start itself (a Python MCP server wrapped by mcp-proxy in a small container on a machine with Docker + SSH).
+    MCP_CATALOG = [
+        {"key": "time", "name": "Uhrzeit und Zeitzonen", "port": 9201, "pip": "mcp-server-time", "cmd": "mcp-server-time --local-timezone=Europe/Berlin",
+         "text": "Aktuelle Uhrzeit und Umrechnung zwischen Zeitzonen. Modelle wissen sonst nicht, wie spät es ist."},
+        {"key": "fetch", "name": "Webseiten lesen", "port": 9202, "pip": "mcp-server-fetch", "cmd": "mcp-server-fetch",
+         "text": "Holt eine Webseite und gibt den Text an das Modell. Die Anfrage geht von diesem Rechner ins Internet."}]
+
+    def _launched() -> dict:
+        return db.get("mcp_launched", {}) or {}
+
+    @app.get("/api/mcp/catalog", dependencies=[Depends(authed)])
+    async def mcp_catalog():
+        run = _launched()
+        hosts = [{"id": d["id"], "name": d["display_name"]} for d in db.q("SELECT id,display_name FROM devices WHERE state='active' AND ssh_user IS NOT NULL AND ssh_user!=''")]
+        return {"entries": [{**{k: v for k, v in c.items() if k not in ("pip", "cmd")}, "running": next((r for r in run.values() if r.get("key") == c["key"]), None) is not None} for c in MCP_CATALOG],
+                "hosts": hosts, "ideas": [
+                    {"name": "Home Assistant", "text": "Geräte und Szenen steuern: oben unter „Server hinzufügen“ (braucht einen Zugriffstoken)."},
+                    {"name": "SearXNG", "text": "Websuche über deine eigene Suchmaschine. Dafür gibt es MCP-Wrapper aus der Community, die du wie „Eigener MCP-Server“ eintragen kannst."},
+                    {"name": "Context7 (Fremddienst)", "text": "Aktuelle Programmierdokumentation. Läuft bei einem Anbieter im Internet, deine Suchbegriffe verlassen also dein Netz."}]}
+
+    @app.post("/api/mcp/launch", dependencies=[Depends(authed)])
+    async def mcp_launch(body: dict):
+        c = next((x for x in MCP_CATALOG if x["key"] == body.get("key")), None)
+        d = db.one("SELECT * FROM devices WHERE id=?", (body.get("device_id"),))
+        if not c:
+            raise HTTPException(404, "unknown catalog entry")
+        if not d or not d["ssh_user"] or d["state"] != "active":
+            raise HTTPException(400, "Maschine mit SSH-Zugang wählen")
+        if any(r.get("key") == c["key"] for r in _launched().values()):
+            raise HTTPException(409, "läuft schon")
+        name = "melli-mcp-" + c["key"]
+        host = d["last_ip"]
+        cmd = (f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped -p {c['port']}:8080 --memory 300m python:3.12-slim "
+               f"sh -c \"pip install -q mcp-proxy {c['pip']} && exec mcp-proxy --host 0.0.0.0 --port 8080 --allowed-host {host}:{c['port']} --allowed-host {host} -- {c['cmd']}\"")
+        try:
+            res = await ssh.run(cfg, d, cmd, timeout=240)
+        except PermissionError as ex:
+            raise HTTPException(409, str(ex))
+        except Exception as ex:
+            raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
+        if res["exit"] != 0:
+            raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-200:])
+        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": c["key"], "alias": c["key"], "transport": "http", "url": f"http://{host}:{c['port']}/mcp", "auth_type": "none", "allow_all_keys": True, "description": c["text"]})
+        run = _launched(); run[sv["server_id"]] = {"key": c["key"], "device_id": d["id"], "container": name}; db.put("mcp_launched", run)
+        db.log(d["id"], "mcp-started", c["key"])
+        return {"id": sv["server_id"], "note": "Der Server braucht etwa eine halbe Minute zum Starten, dann steht er als erreichbar da."}
+
     @app.get("/api/mcp/presets", dependencies=[Depends(authed)])
     async def mcp_presets():
         out = []
@@ -788,6 +835,14 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.delete("/api/mcp/{sid}", dependencies=[Depends(authed)])
     async def mcp_delete(sid: str):
         await _mcp("DELETE", f"/v1/mcp/server/{sid}")
+        run = _launched(); info = run.pop(sid, None)
+        if info:                                              # started by Melli: stop its container too
+            d = db.one("SELECT * FROM devices WHERE id=?", (info["device_id"],))
+            try:
+                if d: await ssh.run(cfg, d, f"docker rm -f {info['container']}", timeout=60)
+            except Exception:
+                pass
+            db.put("mcp_launched", run)
         db.log(None, "mcp-removed", sid[:8])
         return {"ok": True}
 

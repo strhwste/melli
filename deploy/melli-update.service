@@ -1,0 +1,6 @@
+[Unit]
+Description=Update Melli from GitHub
+[Service]
+Type=oneshot
+User=severin
+ExecStart=/home/severin/melli/deploy/update.sh
