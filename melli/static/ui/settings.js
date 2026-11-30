@@ -177,7 +177,7 @@ function McpServers() {
   const [presets] = useLoad(() => api('/api/mcp/presets'));
   const [cat, loadCat] = useLoad(() => api('/api/mcp/catalog'));
   const [host, setHost] = useState(''), [starting, setStarting] = useState('');
-  const [q, setQ] = useState(''), [res, setRes] = useState(null), [searching, setSearching] = useState(false), [vals, setVals] = useState({});
+  const [online, setOnline] = useState(false), [q, setQ] = useState(''), [res, setRes] = useState(null), [searching, setSearching] = useState(false), [vals, setVals] = useState({});
   const blank = { name: '', url: '', transport: 'http', token: '' };
   const [f, setF] = useState(blank), [open, setOpen] = useState(null), [busy, setBusy] = useState(false);
   const pick = (p) => setF({ name: p.key === 'eigener' ? '' : p.key, url: p.url, transport: p.transport, token: '', hint: p.hint });
@@ -194,7 +194,7 @@ function McpServers() {
   };
   const search = async (cursor) => {
     setSearching(true);
-    try { const r = await api('/api/mcp/registry?q=' + encodeURIComponent(q) + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '')); setRes(cursor && res ? { servers: [...res.servers, ...r.servers], next: r.next } : r); } catch (e) { errMsg(e); }
+    try { const r = await api('/api/mcp/registry?q=' + encodeURIComponent(q) + (online ? '&online=true' : '') + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '')); setRes(cursor && res ? { servers: [...res.servers, ...r.servers], next: r.next } : r); } catch (e) { errMsg(e); }
     setSearching(false);
   };
   const install = async (sv, how, pk, rm) => {
@@ -222,12 +222,13 @@ function McpServers() {
         <button class="btn sm" onClick=${() => setOpen(open === sv.id ? null : sv.id)}>${sv.tools.length} Werkzeuge</button><button class="btn sm danger" onClick=${() => del(sv)}>Entfernen</button></div>
         ${open === sv.id ? html`<ul style="margin:8px 0 0;padding-left:18px">${sv.tools.map((t) => html`<li key=${t.name}><span class="mono">${t.name}</span> <span class="dim">${t.description}</span></li>`)}${!sv.tools.length ? html`<li class="dim">Keine Werkzeuge gelesen${sv.status === 'unhealthy' ? ': Server nicht erreichbar oder Schlüssel falsch' : ''}.</li>` : ''}</ul>` : ''}</div>`)}<//>
     <${Section} title="Fertige Werkzeuge zum Starten" sub="Melli startet sie für dich in einem kleinen Container auf einer Maschine mit Docker und trägt sie hier ein. Beim Entfernen wird der Container wieder gelöscht.">
-      ${cat && !cat.hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → SSH einrichten).</div>` : html`<div class="row" style="gap:8px;margin-bottom:8px"><span class="dim">Starten auf</span><select value=${host} onChange=${(e) => setHost(e.target.value)}>${(cat?.hosts || []).map((h) => html`<option value=${h.id} key=${h.id}>${h.name}</option>`)}</select></div>`}
+      ${cat && !cat.hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → SSH einrichten).</div>` : html`<div class="row" style="gap:8px;margin-bottom:8px"><span class="dim">Starten auf</span><select value=${host} onChange=${(e) => setHost(e.target.value)}>${(cat?.hosts || []).map((h) => html`<option value=${h.id} key=${h.id}>${h.name}${h.pool_host ? ' (Pool-Rechner, empfohlen)' : ''}</option>`)}</select><span class="dim" style="font-size:12.5px">braucht Docker und SSH</span></div>`}
       ${(cat?.entries || []).map((c) => html`<div class="row" style="gap:10px;padding:8px 0;border-top:1px solid var(--line);flex-wrap:wrap" key=${c.key}><div class="sp" style="min-width:0"><b>${c.name}</b><div class="dim" style="font-size:13px">${c.text}</div></div>
         ${c.running ? html`<span class="pill ok">läuft</span>` : html`<button class="btn sm" disabled=${!!starting || !cat.hosts.length} onClick=${() => launch(c.key)}>${starting === c.key ? 'Startet …' : 'Starten'}</button>`}</div>`)}
       ${(cat?.ideas || []).length ? html`<details style="margin-top:10px"><summary class="dim" style="cursor:pointer">Weitere Ideen</summary>${cat.ideas.map((i) => html`<p style="margin:8px 0" key=${i.name}><b>${i.name}</b> <span class="dim">${i.text}</span></p>`)}</details>` : ''}<//>
-    <${Section} title="Im MCP-Verzeichnis suchen" sub="Das offizielle Verzeichnis (registry.modelcontextprotocol.io) kennt tausende Server. Online-Server trägst du mit einem Klick ein, npm- und Python-Pakete startet Melli in einem Container auf der oben gewählten Maschine. Die Suche fragt das Verzeichnis im Internet ab.">
+    <${Section} title="Im MCP-Verzeichnis suchen" sub="Das offizielle Verzeichnis (registry.modelcontextprotocol.io) kennt tausende Server. Standardmäßig zeigt Melli nur Server, die bei dir laufen: npm- und Python-Pakete startet Melli in einem Container auf der oben gewählten Maschine. Nur die Suche selbst fragt das Verzeichnis im Internet ab.">
       <div class="row" style="gap:8px"><input class="sp" placeholder="z. B. memory, github, calendar" value=${q} onInput=${(e) => setQ(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && search()}/><button class="btn" disabled=${searching} onClick=${() => search()}>${searching ? 'Suche …' : 'Suchen'}</button></div>
+      <label class="row" style="gap:8px;margin-top:8px"><input type="checkbox" checked=${online} onChange=${(e) => { setOnline(e.target.checked); setRes(null); }}/> <span class="dim">Auch Online-Dienste zeigen (laufen bei einem Anbieter, deine Daten verlassen das Heimnetz)</span></label>
       ${res && !res.servers.length ? html`<div class="dim" style="margin-top:10px">Nichts gefunden.</div>` : ''}
       ${(res?.servers || []).map((sv) => html`<div key=${sv.id} style="padding:10px 0;border-top:1px solid var(--line);margin-top:8px"><b>${sv.title}</b> <span class="dim mono" style="font-size:12px">${sv.id}</span><div class="dim" style="font-size:13px;margin:2px 0 6px">${sv.description}</div>
         ${sv.remotes.slice(0, 1).map((rm) => html`<div key=${rm.url}><div class="dim" style="font-size:12.5px">Online-Server: <span class="mono">${rm.url}</span></div>

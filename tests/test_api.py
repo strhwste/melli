@@ -1465,7 +1465,9 @@ class T45(unittest.TestCase):
         real = sshmod.run; sshmod.run = fake_run
         try:
             cl = TestClient(create_app(e, s)); cl.post("/api/login", json={"password": "pw-test"})
-            r = cl.get("/api/mcp/registry?q=x").json()
+            loc = cl.get("/api/mcp/registry?q=x").json()
+            self.assertEqual([x["id"] for x in loc["servers"]], ["ai.x/pkg"]); self.assertEqual(loc["servers"][0]["remotes"], [])      # default: only what runs locally
+            r = cl.get("/api/mcp/registry?q=x&online=true").json()
             self.assertEqual(len(r["servers"][0]["remotes"]), 1)                                  # the URL with a {tenant} placeholder is not offered
             self.assertEqual([(p["kind"], p["identifier"]) for p in r["servers"][1]["packages"]], [("npm", "pkg-mcp")])   # oci is not installable
             self.assertEqual(r["next"], "n1")
@@ -1476,5 +1478,24 @@ class T45(unittest.TestCase):
             self.assertEqual(cl.post("/api/mcp/install", json=evil).status_code, 200)
             self.assertIn("pkg-mcp@1.2.3", cmds[0]); self.assertIn("node:22-slim", cmds[0]); self.assertIn("'TOKEN=a b'\"'\"'; rm -rf /'", cmds[0])        # env value is shell-quoted
             self.assertEqual(posted[-1]["url"], "http://10.0.0.7:9300/mcp")
+        finally:
+            sshmod.run = real
+
+
+class T46(unittest.TestCase):
+    def test_mcp_launch_explains_an_unreachable_ssh_host(self):
+        import httpx
+        from melli import ssh as sshmod
+        c, e, db = make(); s = Sync(e)
+        d, _ = e.device_for("10.0.0.9", "dc:a6:32:aa:bb:09"); db.update("devices", "id", d["id"], state="active", display_name="Surface", ssh_user="sev")
+        s.http = httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=[])))
+        async def refuse(cfg, dev, command, timeout=30):
+            raise ConnectionRefusedError(111, "Connection refused")
+        real = sshmod.run; sshmod.run = refuse
+        try:
+            cl = TestClient(create_app(e, s)); cl.post("/api/login", json={"password": "pw-test"})
+            r = cl.post("/api/mcp/launch", json={"key": "time", "device_id": d["id"]})
+            self.assertEqual(r.status_code, 502); self.assertIn("Surface: SSH nicht erreichbar", r.json()["detail"])
+            self.assertIn("pool_host", cl.get("/api/mcp/catalog").json()["hosts"][0])
         finally:
             sshmod.run = real

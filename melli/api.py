@@ -713,7 +713,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return r.json() if r.content else {}
 
     MCP_PRESETS = [
-        {"key": "homeassistant", "name": "Home Assistant", "transport": "http", "url": "http://host.docker.internal:8123/api/mcp", "needs_token": True, "detect": "http://127.0.0.1:8123/mcp_server/sse",
+        {"key": "homeassistant", "name": "Home Assistant", "transport": "http", "url": "http://127.0.0.1:8123/api/mcp", "needs_token": True, "detect": "http://127.0.0.1:8123/mcp_server/sse",
          "hint": "In Home Assistant die Integration „Model Context Protocol Server“ aktivieren. Als Schlüssel einen langlebigen Zugriffstoken (Profil → Sicherheit) eintragen. Ältere Versionen: Adresse …/mcp_server/sse mit Art „sse“."},
         {"key": "eigener", "name": "Eigener MCP-Server", "transport": "http", "url": "", "needs_token": False, "detect": "",
          "hint": "Adresse eines MCP-Servers mit HTTP oder SSE. Ein Server, der nur lokal als Programm läuft (stdio), braucht erst einen kleinen HTTP-Wrapper, zum Beispiel in einem Container."}]
@@ -752,7 +752,13 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.get("/api/mcp/catalog", dependencies=[Depends(authed)])
     async def mcp_catalog():
         run = _launched()
-        hosts = [{"id": d["id"], "name": d["display_name"]} for d in db.q("SELECT id,display_name FROM devices WHERE state='active' AND ssh_user IS NOT NULL AND ssh_user!=''")]
+        try:
+            from .main import _local_ipv4
+            mine = set(_local_ipv4())
+        except Exception:
+            mine = set()
+        hosts = [{"id": d["id"], "name": d["display_name"], "pool_host": d["last_ip"] in mine} for d in db.q("SELECT id,display_name,last_ip FROM devices WHERE state='active' AND ssh_user IS NOT NULL AND ssh_user!=''")]
+        hosts.sort(key=lambda h: (not h["pool_host"], h["name"]))      # the machine Melli itself runs on has Docker and SSH, it is the safe default
         return {"entries": [{**{k: v for k, v in c.items() if k not in ("pip", "cmd")}, "running": next((r for r in run.values() if r.get("key") == c["key"]), None) is not None} for c in MCP_CATALOG],
                 "hosts": hosts, "ideas": [
                     {"name": "Home Assistant", "text": "Geräte und Szenen steuern: oben unter „Server hinzufügen“ (braucht einen Zugriffstoken)."},
@@ -777,6 +783,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
             res = await ssh.run(cfg, d, cmd, timeout=240)
         except PermissionError as ex:
             raise HTTPException(409, str(ex))
+        except OSError as ex:
+            raise HTTPException(502, f"{d['display_name']}: SSH nicht erreichbar ({type(ex).__name__}). Dort ist SSH nicht eingerichtet oder der Rechner ist aus. Wähle den Pool-Rechner oder richte SSH ein.")
         except Exception as ex:
             raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
         if res["exit"] != 0:
@@ -793,29 +801,38 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return _re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_")[:40] or "server"
 
     @app.get("/api/mcp/registry", dependencies=[Depends(authed)])
-    async def mcp_registry(q: str = "", cursor: str = ""):
-        """Search the official registry. Remote servers can be added as they are; npm and Python packages can be started in a container."""
-        params = {"limit": 20, **({"search": q} if q else {}), **({"cursor": cursor} if cursor else {})}
-        try:
-            r = await sync.http.get(REGISTRY, params=params, timeout=20.0)
-            r.raise_for_status(); data = r.json()
-        except Exception as ex:
-            raise HTTPException(502, f"Registry nicht erreichbar: {type(ex).__name__}")
-        out = []
-        for item in data.get("servers", []):
-            sv = item.get("server") or {}
-            remotes = [{"url": x["url"], "type": x.get("type"), "headers": [{"name": h["name"], "description": h.get("description", ""), "secret": bool(h.get("isSecret")), "required": bool(h.get("isRequired"))} for h in x.get("headers", [])]}
-                       for x in sv.get("remotes", []) if x.get("type") in ("streamable-http", "sse") and not _re.search(r"\{[a-zA-Z_]+\}", x.get("url", ""))]
-            pkgs = []
-            for pk in sv.get("packages", []):
-                if pk.get("registryType") in ("npm", "pypi") and (pk.get("transport") or {}).get("type") == "stdio":
-                    vals = lambda arr: [a["value"] for a in (arr or []) if a.get("type") == "positional" and a.get("value")]
-                    pkgs.append({"kind": pk["registryType"], "identifier": pk["identifier"], "version": pk.get("version") or "",
-                                 "runtime_args": vals(pk.get("runtimeArguments")), "package_args": vals(pk.get("packageArguments")),
-                                 "env": [{"name": e["name"], "description": e.get("description", ""), "secret": bool(e.get("isSecret")), "required": bool(e.get("isRequired")), "default": e.get("default", "")} for e in pk.get("environmentVariables", [])]})
-            out.append({"id": sv.get("name", ""), "title": sv.get("title") or sv.get("name", ""), "description": sv.get("description", ""), "website": sv.get("websiteUrl") or (sv.get("repository") or {}).get("url", ""),
-                        "remotes": remotes, "packages": pkgs})
-        return {"servers": out, "next": (data.get("metadata") or {}).get("nextCursor", "")}
+    async def mcp_registry(q: str = "", cursor: str = "", online: bool = False):
+        """Search the official registry. By default only servers that run locally (npm / Python packages); online services only on request."""
+        out, nxt, seen = [], cursor, set()
+        for _ in range(6 if not online else 1):                  # local packages are a minority: read a few pages until there are enough
+            params = {"limit": 30, **({"search": q} if q else {}), **({"cursor": nxt} if nxt else {})}
+            try:
+                r = await sync.http.get(REGISTRY, params=params, timeout=20.0)
+                r.raise_for_status(); data = r.json()
+            except Exception as ex:
+                raise HTTPException(502, f"Registry nicht erreichbar: {type(ex).__name__}")
+            for item in data.get("servers", []):
+                sv = item.get("server") or {}
+                if sv.get("name") in seen:
+                    continue
+                seen.add(sv.get("name"))
+                remotes = [] if not online else [{"url": x["url"], "type": x.get("type"), "headers": [{"name": h["name"], "description": h.get("description", ""), "secret": bool(h.get("isSecret")), "required": bool(h.get("isRequired"))} for h in x.get("headers", [])]}
+                                                  for x in sv.get("remotes", []) if x.get("type") in ("streamable-http", "sse") and not _re.search(r"\{[a-zA-Z_]+\}", x.get("url", ""))]
+                pkgs = []
+                for pk in sv.get("packages", []):
+                    if pk.get("registryType") in ("npm", "pypi") and (pk.get("transport") or {}).get("type") == "stdio":
+                        vals = lambda arr: [a["value"] for a in (arr or []) if a.get("type") == "positional" and a.get("value")]
+                        pkgs.append({"kind": pk["registryType"], "identifier": pk["identifier"], "version": pk.get("version") or "",
+                                     "runtime_args": vals(pk.get("runtimeArguments")), "package_args": vals(pk.get("packageArguments")),
+                                     "env": [{"name": e["name"], "description": e.get("description", ""), "secret": bool(e.get("isSecret")), "required": bool(e.get("isRequired")), "default": e.get("default", "")} for e in pk.get("environmentVariables", [])]})
+                if not online and not pkgs:
+                    continue                                    # local-only: skip anything that cannot run here
+                out.append({"id": sv.get("name", ""), "title": sv.get("title") or sv.get("name", ""), "description": sv.get("description", ""), "website": sv.get("websiteUrl") or (sv.get("repository") or {}).get("url", ""),
+                            "remotes": remotes, "packages": pkgs})
+            nxt = (data.get("metadata") or {}).get("nextCursor", "")
+            if len(out) >= 10 or not nxt:
+                break
+        return {"servers": out, "next": nxt}
 
     def _container_cmd(name: str, port: int, host: str, kind: str, tokens: list[str], env: dict) -> str:
         import shlex
@@ -861,6 +878,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
             res = await ssh.run(cfg, d, cmd, timeout=300)
         except PermissionError as ex:
             raise HTTPException(409, str(ex))
+        except OSError as ex:
+            raise HTTPException(502, f"{d['display_name']}: SSH nicht erreichbar ({type(ex).__name__}). Dort ist SSH nicht eingerichtet oder der Rechner ist aus. Wähle den Pool-Rechner oder richte SSH ein.")
         except Exception as ex:
             raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
         if res["exit"] != 0:

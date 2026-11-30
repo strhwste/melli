@@ -12,7 +12,7 @@ import httpx
 from fastapi import HTTPException
 from litellm.integrations.custom_logger import CustomLogger
 
-CP = os.environ.get("MELLI_CONTROL_URL", "http://host.docker.internal:8770")
+CP = os.environ.get("MELLI_CONTROL_URL", "http://127.0.0.1:8770")
 TOKEN = os.environ.get("MELLI_INTERNAL_TOKEN", "")
 H = {"x-melli-internal": TOKEN}
 CALLS = {"completion", "acompletion", "text_completion", "atext_completion", "anthropic_messages", "embeddings", "aembedding", "responses", "aresponses"}
@@ -78,12 +78,17 @@ def client_identity(data, user_api_key_dict):
     # about the real sender. Then the forwarded address (set by tailscale serve: the sender's tailnet IP) is the better answer.
     if fwd and (not ip or ip.startswith("127.") or ip == "::1" or re.match(r"^172\.(1[6-9]|2\d|3[01])\.\d+\.1$", ip)):
         ip = fwd
+    if ip.startswith("172.") and (ip, hd.get("user-agent", "")[:30]) not in SEEN_BRIDGE:      # still a bridge address: show once which headers came with it
+        SEEN_BRIDGE.add((ip, hd.get("user-agent", "")[:30]))
+        print(f"[melli-hook] sender still {ip}; peer={md.get('requester_ip_address')} xff={hd.get('x-forwarded-for')} real-ip={hd.get('x-real-ip')} fwd={hd.get('forwarded')} "
+              f"ts-user={hd.get('tailscale-user-login')} host={hd.get('host')} ua={hd.get('user-agent', '')[:40]} headers={sorted(hd)[:14]}", flush=True)
     return {"ip": ip, "ua": hd.get("user-agent", ""), "tag": hd.get("x-melli-client", ""),
             "key_alias": getattr(user_api_key_dict, "key_alias", None) or getattr(user_api_key_dict, "user_id", None) or "",
             "tools": bool(data.get("tools")), "max_tokens": data.get("max_tokens") or data.get("max_completion_tokens") or 0,
             "msgs": len(data.get("messages") or []), "chars": sum(len(str(m.get("content", ""))) for m in (data.get("messages") or []) if isinstance(m, dict))}
 
 
+SEEN_BRIDGE: set = set()
 DEVOF = {}     # deployment id -> device name, filled whenever a deployment is seen
 
 

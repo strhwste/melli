@@ -6,25 +6,25 @@ services:
     restart: unless-stopped
     environment: {POSTGRES_USER: litellm, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}", POSTGRES_DB: litellm}
     volumes: [pgdata:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:5432:5432"]      # LiteLLM runs on the host network (see below) and reaches the database here, nobody else can
     mem_limit: 256m
     healthcheck: {test: ["CMD-SHELL", "pg_isready -U litellm"], interval: 5s, timeout: 3s, retries: 10}
   litellm:
     image: "${LITELLM_IMAGE}"
     restart: unless-stopped
+    network_mode: host          # a published port hides the real client: Docker's proxy shows every Tailscale/localhost sender as the bridge gateway (172.x.0.1)
     depends_on: {postgres: {condition: service_healthy}}
     command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
     environment:
-      DATABASE_URL: "postgresql://litellm:${POSTGRES_PASSWORD}@postgres:5432/litellm"
+      DATABASE_URL: "postgresql://litellm:${POSTGRES_PASSWORD}@127.0.0.1:5432/litellm"
       LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY}"
       LITELLM_SALT_KEY: "${LITELLM_SALT_KEY}"
       STORE_MODEL_IN_DB: "True"
       MELLI_INTERNAL_TOKEN: "${MELLI_INTERNAL_TOKEN}"
-      MELLI_CONTROL_URL: "http://host.docker.internal:8770"
+      MELLI_CONTROL_URL: "http://127.0.0.1:8770"
     volumes:
       - ./litellm/config.yaml:/app/config.yaml:ro
       - ./litellm/custom_callbacks.py:/app/custom_callbacks.py:ro
-    extra_hosts: ["host.docker.internal:host-gateway"]
-    ports: ["4000:4000"]
     mem_limit: 1500m
   control:
     build: .
