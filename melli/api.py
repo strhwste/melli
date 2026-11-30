@@ -786,6 +786,90 @@ def create_app(engine, sync: Sync) -> FastAPI:
         db.log(d["id"], "mcp-started", c["key"])
         return {"id": sv["server_id"], "note": "Der Server braucht etwa eine halbe Minute zum Starten, dann steht er als erreichbar da."}
 
+    # ---- search the official MCP registry and install from it ----
+    REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
+
+    def _slug(name: str) -> str:
+        return _re.sub(r"[^a-z0-9_]+", "_", name.lower()).strip("_")[:40] or "server"
+
+    @app.get("/api/mcp/registry", dependencies=[Depends(authed)])
+    async def mcp_registry(q: str = "", cursor: str = ""):
+        """Search the official registry. Remote servers can be added as they are; npm and Python packages can be started in a container."""
+        params = {"limit": 20, **({"search": q} if q else {}), **({"cursor": cursor} if cursor else {})}
+        try:
+            r = await sync.http.get(REGISTRY, params=params, timeout=20.0)
+            r.raise_for_status(); data = r.json()
+        except Exception as ex:
+            raise HTTPException(502, f"Registry nicht erreichbar: {type(ex).__name__}")
+        out = []
+        for item in data.get("servers", []):
+            sv = item.get("server") or {}
+            remotes = [{"url": x["url"], "type": x.get("type"), "headers": [{"name": h["name"], "description": h.get("description", ""), "secret": bool(h.get("isSecret")), "required": bool(h.get("isRequired"))} for h in x.get("headers", [])]}
+                       for x in sv.get("remotes", []) if x.get("type") in ("streamable-http", "sse") and not _re.search(r"\{[a-zA-Z_]+\}", x.get("url", ""))]
+            pkgs = []
+            for pk in sv.get("packages", []):
+                if pk.get("registryType") in ("npm", "pypi") and (pk.get("transport") or {}).get("type") == "stdio":
+                    vals = lambda arr: [a["value"] for a in (arr or []) if a.get("type") == "positional" and a.get("value")]
+                    pkgs.append({"kind": pk["registryType"], "identifier": pk["identifier"], "version": pk.get("version") or "",
+                                 "runtime_args": vals(pk.get("runtimeArguments")), "package_args": vals(pk.get("packageArguments")),
+                                 "env": [{"name": e["name"], "description": e.get("description", ""), "secret": bool(e.get("isSecret")), "required": bool(e.get("isRequired")), "default": e.get("default", "")} for e in pk.get("environmentVariables", [])]})
+            out.append({"id": sv.get("name", ""), "title": sv.get("title") or sv.get("name", ""), "description": sv.get("description", ""), "website": sv.get("websiteUrl") or (sv.get("repository") or {}).get("url", ""),
+                        "remotes": remotes, "packages": pkgs})
+        return {"servers": out, "next": (data.get("metadata") or {}).get("nextCursor", "")}
+
+    def _container_cmd(name: str, port: int, host: str, kind: str, tokens: list[str], env: dict) -> str:
+        import shlex
+        envf = " ".join(f"-e {shlex.quote(k + '=' + v)}" for k, v in env.items())
+        if kind == "pypi":
+            image = "python:3.12-slim"
+            inner = (f"pip install -q mcp-proxy uv && exec mcp-proxy --host 0.0.0.0 --port 8080 --allowed-host {host}:{port} --allowed-host {host} -- "
+                     + " ".join(shlex.quote(t) for t in tokens))
+        else:
+            image = "node:22-slim"
+            inner = ("exec npx -y supergateway --stdio " + shlex.quote(" ".join(shlex.quote(t) for t in tokens)) + " --outputTransport streamableHttp --port 8080 --host 0.0.0.0 --stateful")
+        return (f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped -p {port}:8080 --memory 400m {envf} {image} sh -c {shlex.quote(inner)}")
+
+    @app.post("/api/mcp/install", dependencies=[Depends(authed)])
+    async def mcp_install(body: dict):
+        """Install something found in the registry. remote: register the URL. package: run it in a container on the chosen machine and register that."""
+        name = _slug(str(body.get("name", "")))
+        env = {str(k): str(v) for k, v in (body.get("env") or {}).items() if str(v) != ""}
+        if body.get("kind") == "remote":
+            hdrs = {str(k): str(v) for k, v in (body.get("headers") or {}).items() if str(v) != ""}
+            sv = await _mcp("POST", "/v1/mcp/server", json={**_mcp_body({"name": name, "url": body.get("url", ""), "transport": "sse" if body.get("remote_type") == "sse" else "http"}, True), **({"static_headers": hdrs} if hdrs else {})})
+            db.log(None, "mcp-added", name)
+            return {"id": sv["server_id"]}
+        if body.get("kind") not in ("npm", "pypi"):
+            raise HTTPException(400, "unknown kind")
+        d = db.one("SELECT * FROM devices WHERE id=?", (body.get("device_id"),))
+        if not d or not d["ssh_user"] or d["state"] != "active":
+            raise HTTPException(400, "Maschine mit SSH-Zugang wählen")
+        run = _launched()
+        if any(r.get("key") == name for r in run.values()):
+            raise HTTPException(409, "läuft schon")
+        pk = body.get("package") or {}
+        ident = str(pk.get("identifier", ""))
+        if not _re.match(r"^[A-Za-z0-9@/._~=-]+$", ident):
+            raise HTTPException(400, "ungültiger Paketname")
+        spec = ident + (("@" if body["kind"] == "npm" else "==") + str(pk["version"]) if pk.get("version") else "")
+        rt = [str(x) for x in pk.get("runtime_args") or []]; pa = [str(x) for x in pk.get("package_args") or []]
+        tokens = (["npx"] + (rt or ["-y"]) + [spec] + pa) if body["kind"] == "npm" else (["uvx"] + rt + [spec] + pa)
+        port = next(p for p in range(9300, 9400) if p not in {r.get("port") for r in run.values()})
+        cname = "melli-mcp-" + name
+        cmd = _container_cmd(cname, port, d["last_ip"], body["kind"], tokens, env)
+        try:
+            res = await ssh.run(cfg, d, cmd, timeout=300)
+        except PermissionError as ex:
+            raise HTTPException(409, str(ex))
+        except Exception as ex:
+            raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
+        if res["exit"] != 0:
+            raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-200:])
+        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": name, "alias": name, "transport": "http", "url": f"http://{d['last_ip']}:{port}/mcp", "auth_type": "none", "allow_all_keys": True, "description": str(body.get("description", ""))[:300]})
+        run[sv["server_id"]] = {"key": name, "device_id": d["id"], "container": cname, "port": port}; db.put("mcp_launched", run)
+        db.log(d["id"], "mcp-started", name)
+        return {"id": sv["server_id"], "note": "Der Server startet gerade (bis zu 1–2 Minuten beim ersten Mal) und steht dann als erreichbar da."}
+
     @app.get("/api/mcp/presets", dependencies=[Depends(authed)])
     async def mcp_presets():
         out = []

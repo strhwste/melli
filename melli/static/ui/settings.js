@@ -177,6 +177,7 @@ function McpServers() {
   const [presets] = useLoad(() => api('/api/mcp/presets'));
   const [cat, loadCat] = useLoad(() => api('/api/mcp/catalog'));
   const [host, setHost] = useState(''), [starting, setStarting] = useState('');
+  const [q, setQ] = useState(''), [res, setRes] = useState(null), [searching, setSearching] = useState(false), [vals, setVals] = useState({});
   const blank = { name: '', url: '', transport: 'http', token: '' };
   const [f, setF] = useState(blank), [open, setOpen] = useState(null), [busy, setBusy] = useState(false);
   const pick = (p) => setF({ name: p.key === 'eigener' ? '' : p.key, url: p.url, transport: p.transport, token: '', hint: p.hint });
@@ -189,6 +190,21 @@ function McpServers() {
     const hid = host || cat?.hosts?.[0]?.id; if (!hid) return toast('Erst bei einer Maschine SSH einrichten');
     setStarting(key);
     try { const r = await api('/api/mcp/launch', { method: 'POST', body: { key, device_id: +hid } }); toast(r.note); load(); loadCat(); setTimeout(load, 30000); } catch (e) { errMsg(e); }
+    setStarting('');
+  };
+  const search = async (cursor) => {
+    setSearching(true);
+    try { const r = await api('/api/mcp/registry?q=' + encodeURIComponent(q) + (cursor ? '&cursor=' + encodeURIComponent(cursor) : '')); setRes(cursor && res ? { servers: [...res.servers, ...r.servers], next: r.next } : r); } catch (e) { errMsg(e); }
+    setSearching(false);
+  };
+  const install = async (sv, how, pk, rm) => {
+    const body = how === 'remote' ? { kind: 'remote', name: sv.id, url: rm.url, remote_type: rm.type, headers: Object.fromEntries(rm.headers.map((h) => [h.name, vals[sv.id + h.name]]).filter(([, v]) => v)) }
+      : { kind: pk.kind, name: sv.id, device_id: +(host || cat?.hosts?.[0]?.id), package: pk, description: sv.description, env: Object.fromEntries(pk.env.map((e) => [e.name, vals[sv.id + e.name] ?? e.default]).filter(([, v]) => v)) };
+    if (how !== 'remote' && !body.device_id) return toast('Erst bei einer Maschine SSH einrichten');
+    if (how !== 'remote' && !confirm(`„${sv.title}“ ist fremder Code aus dem Internet. Er läuft in einem Container auf ${(cat.hosts.find((h) => String(h.id) === String(body.device_id)) || {}).name || 'der Maschine'} und kann ins Internet. Nur installieren, wenn du dem Anbieter vertraust.`)) return;
+    if (how === 'remote' && !confirm(`„${sv.title}“ läuft bei einem Anbieter im Internet. Alles, was ein Werkzeug dort verarbeitet, verlässt dein Netz. Trotzdem hinzufügen?`)) return;
+    setStarting(sv.id);
+    try { const r = await api('/api/mcp/install', { method: 'POST', body }); toast(r.note || 'Hinzugefügt'); load(); loadCat(); setTimeout(load, 60000); } catch (e) { errMsg(e); }
     setStarting('');
   };
   const del = async (sv) => { if (!confirm(`„${sv.name}“ entfernen? Die Werkzeuge verschwinden bei allen Clients.`)) return; try { await api('/api/mcp/' + sv.id, { method: 'DELETE' }); toast('Entfernt'); load(); } catch (e) { errMsg(e); } };
@@ -210,6 +226,18 @@ function McpServers() {
       ${(cat?.entries || []).map((c) => html`<div class="row" style="gap:10px;padding:8px 0;border-top:1px solid var(--line);flex-wrap:wrap" key=${c.key}><div class="sp" style="min-width:0"><b>${c.name}</b><div class="dim" style="font-size:13px">${c.text}</div></div>
         ${c.running ? html`<span class="pill ok">läuft</span>` : html`<button class="btn sm" disabled=${!!starting || !cat.hosts.length} onClick=${() => launch(c.key)}>${starting === c.key ? 'Startet …' : 'Starten'}</button>`}</div>`)}
       ${(cat?.ideas || []).length ? html`<details style="margin-top:10px"><summary class="dim" style="cursor:pointer">Weitere Ideen</summary>${cat.ideas.map((i) => html`<p style="margin:8px 0" key=${i.name}><b>${i.name}</b> <span class="dim">${i.text}</span></p>`)}</details>` : ''}<//>
+    <${Section} title="Im MCP-Verzeichnis suchen" sub="Das offizielle Verzeichnis (registry.modelcontextprotocol.io) kennt tausende Server. Online-Server trägst du mit einem Klick ein, npm- und Python-Pakete startet Melli in einem Container auf der oben gewählten Maschine. Die Suche fragt das Verzeichnis im Internet ab.">
+      <div class="row" style="gap:8px"><input class="sp" placeholder="z. B. memory, github, calendar" value=${q} onInput=${(e) => setQ(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && search()}/><button class="btn" disabled=${searching} onClick=${() => search()}>${searching ? 'Suche …' : 'Suchen'}</button></div>
+      ${res && !res.servers.length ? html`<div class="dim" style="margin-top:10px">Nichts gefunden.</div>` : ''}
+      ${(res?.servers || []).map((sv) => html`<div key=${sv.id} style="padding:10px 0;border-top:1px solid var(--line);margin-top:8px"><b>${sv.title}</b> <span class="dim mono" style="font-size:12px">${sv.id}</span><div class="dim" style="font-size:13px;margin:2px 0 6px">${sv.description}</div>
+        ${sv.remotes.slice(0, 1).map((rm) => html`<div key=${rm.url}><div class="dim" style="font-size:12.5px">Online-Server: <span class="mono">${rm.url}</span></div>
+          ${rm.headers.map((h) => html`<input type=${h.secret ? 'password' : 'text'} autocomplete="off" placeholder=${h.name + (h.required ? ' (nötig)' : '')} title=${h.description} value=${vals[sv.id + h.name] || ''} onInput=${(e) => setVals({ ...vals, [sv.id + h.name]: e.target.value })} style="margin:4px 6px 4px 0"/>`)}
+          <button class="btn sm" disabled=${starting === sv.id} onClick=${() => install(sv, 'remote', null, rm)}>${starting === sv.id ? '…' : 'Hinzufügen'}</button></div>`)}
+        ${!sv.remotes.length ? sv.packages.slice(0, 1).map((pk) => html`<div key=${pk.identifier}><div class="dim" style="font-size:12.5px">${pk.kind === 'npm' ? 'npm-Paket' : 'Python-Paket'} <span class="mono">${pk.identifier}</span></div>
+          ${pk.env.map((e) => html`<input type=${e.secret ? 'password' : 'text'} autocomplete="off" placeholder=${e.name + (e.required ? ' (nötig)' : '')} title=${e.description} value=${vals[sv.id + e.name] ?? e.default ?? ''} onInput=${(ev) => setVals({ ...vals, [sv.id + e.name]: ev.target.value })} style="margin:4px 6px 4px 0"/>`)}
+          <button class="btn sm" disabled=${starting === sv.id || !cat?.hosts?.length} onClick=${() => install(sv, 'package', pk)}>${starting === sv.id ? 'Startet …' : 'Starten'}</button></div>`) : ''}
+        ${!sv.remotes.length && !sv.packages.length ? html`<div class="dim" style="font-size:12.5px">Lässt sich nicht automatisch installieren (zum Beispiel ein Docker-Image). Adresse oder Anleitung: ${sv.website || 'siehe Verzeichnis'}</div>` : ''}</div>`)}
+      ${res?.next ? html`<div style="margin-top:10px"><button class="btn sm" disabled=${searching} onClick=${() => search(res.next)}>Mehr laden</button></div>` : ''}<//>
     <${Section} title="Server hinzufügen">
       <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:12px">${(presets || []).map((p) => html`<button class="btn sm" key=${p.key} onClick=${() => pick(p)}>${p.name}${p.found ? html` <span class="pill ok">gefunden</span>` : ''}</button>`)}</div>
       ${f.hint ? html`<p class="dim" style="margin:0 0 10px">${f.hint}</p>` : ''}

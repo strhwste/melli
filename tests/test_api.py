@@ -1440,3 +1440,41 @@ class T44(unittest.TestCase):
             cl.delete("/api/mcp/s1"); self.assertIn("docker rm -f melli-mcp-time", cmds[-1])
         finally:
             sshmod.run = real
+
+
+class T45(unittest.TestCase):
+    def test_registry_search_simplifies_entries_and_install_builds_a_safe_container_command(self):
+        import httpx, json as _j
+        from melli import ssh as sshmod
+        c, e, db = make(); s = Sync(e)
+        d, _ = e.device_for("10.0.0.7", "dc:a6:32:aa:bb:07"); db.update("devices", "id", d["id"], state="active", display_name="HOAS", ssh_user="severin")
+        db.x("UPDATE devices SET last_ip='10.0.0.7' WHERE id=?", (d["id"],))
+        reg = {"servers": [
+            {"server": {"name": "ai.x/remote", "title": "Remote", "description": "r", "remotes": [{"type": "streamable-http", "url": "https://x.test/mcp", "headers": [{"name": "X-Key", "isSecret": True}]}, {"type": "sse", "url": "https://{tenant}.x.test/sse"}]}},
+            {"server": {"name": "ai.x/pkg", "description": "p", "packages": [{"registryType": "npm", "identifier": "pkg-mcp", "version": "1.2.3", "transport": {"type": "stdio"}, "environmentVariables": [{"name": "TOKEN", "isSecret": True, "isRequired": True}]},
+                                                                   {"registryType": "oci", "identifier": "img", "transport": {"type": "stdio"}}]}}], "metadata": {"nextCursor": "n1"}}
+        store, cmds, posted = {}, [], []
+        def handler(req):
+            if req.url.host == "registry.modelcontextprotocol.io": return httpx.Response(200, json=reg)
+            if req.method == "POST" and req.url.path == "/v1/mcp/server":
+                b = _j.loads(req.content); posted.append(b); store["s1"] = {"server_id": "s1", **b}; return httpx.Response(201, json=store["s1"])
+            return httpx.Response(200, json=[])
+        s.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        async def fake_run(cfg, dev, command, timeout=30):
+            cmds.append(command); return {"exit": 0, "stdout": "", "stderr": ""}
+        real = sshmod.run; sshmod.run = fake_run
+        try:
+            cl = TestClient(create_app(e, s)); cl.post("/api/login", json={"password": "pw-test"})
+            r = cl.get("/api/mcp/registry?q=x").json()
+            self.assertEqual(len(r["servers"][0]["remotes"]), 1)                                  # the URL with a {tenant} placeholder is not offered
+            self.assertEqual([(p["kind"], p["identifier"]) for p in r["servers"][1]["packages"]], [("npm", "pkg-mcp")])   # oci is not installable
+            self.assertEqual(r["next"], "n1")
+            cl.post("/api/mcp/install", json={"kind": "remote", "name": "ai.x/remote", "url": "https://x.test/mcp", "headers": {"X-Key": "abc"}})
+            self.assertEqual((posted[-1]["server_name"], posted[-1]["static_headers"]), ("ai_x_remote", {"X-Key": "abc"}))
+            evil = {"kind": "npm", "name": "ai.x/pkg", "device_id": d["id"], "env": {"TOKEN": "a b'; rm -rf /"}, "package": {"identifier": "pkg-mcp", "version": "1.2.3", "runtime_args": ["-y"], "package_args": ["--flag", "x y"]}}
+            self.assertEqual(cl.post("/api/mcp/install", json={**evil, "package": {**evil["package"], "identifier": "x; rm -rf /"}}).status_code, 400)       # package name is validated
+            self.assertEqual(cl.post("/api/mcp/install", json=evil).status_code, 200)
+            self.assertIn("pkg-mcp@1.2.3", cmds[0]); self.assertIn("node:22-slim", cmds[0]); self.assertIn("'TOKEN=a b'\"'\"'; rm -rf /'", cmds[0])        # env value is shell-quoted
+            self.assertEqual(posted[-1]["url"], "http://10.0.0.7:9300/mcp")
+        finally:
+            sshmod.run = real
