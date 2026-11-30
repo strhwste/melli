@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#0B0B0C"/>
+  <rect x="8" y="8" width="496" height="496" rx="104" fill="none" stroke="#232327" stroke-width="4"/>
+  <!-- routes from the aircraft to the three machines -->
+  <g fill="none" stroke="#5b6bc4" stroke-width="7" stroke-linecap="round" stroke-dasharray="1 15" opacity=".95">
+    <path d="M256 268 L82 318"/><path d="M256 268 L430 318"/><path d="M256 330 L256 410"/>
+  </g>
+  <!-- Rumpler Taube from above: the aircraft Melli Beese flew. Swept, bird-like wings, slim fuselage, tail plane -->
+  <g fill="#8B9DFF">
+    <path d="M256 226 C208 212 132 224 60 308 C55 314 60 320 68 317 C136 288 206 274 256 290 Z"/>
+    <path d="M256 226 C304 212 380 224 452 308 C457 314 452 320 444 317 C376 288 306 274 256 290 Z"/>
+    <path d="M256 122 C268 122 270 146 270 172 L270 384 C270 396 264 402 256 402 C248 402 242 396 242 384 L242 172 C242 146 244 122 256 122 Z"/>
+    <path d="M256 364 C232 364 208 374 196 392 C194 397 199 399 204 398 C226 391 242 389 256 392 C270 389 286 391 308 398 C313 399 318 397 316 392 C304 374 280 364 256 364 Z"/>
+  </g>
+  <circle cx="256" cy="262" r="14" fill="#0B0B0C" stroke="#8B9DFF" stroke-width="7"/>
+  <!-- the three machines -->
+  <g fill="#0B0B0C" stroke="#3DDC97" stroke-width="10">
+    <circle cx="62" cy="322" r="23"/><circle cx="450" cy="322" r="23"/><circle cx="256" cy="432" r="23"/>
+  </g>
+</svg>

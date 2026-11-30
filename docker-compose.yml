@@ -1,0 +1,47 @@
+# One command: docker compose -p melli --env-file .env up -d
+name: melli
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment: {POSTGRES_USER: litellm, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}", POSTGRES_DB: litellm}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    mem_limit: 256m
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U litellm"], interval: 5s, timeout: 3s, retries: 10}
+  litellm:
+    image: "${LITELLM_IMAGE}"
+    restart: unless-stopped
+    depends_on: {postgres: {condition: service_healthy}}
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
+    environment:
+      DATABASE_URL: "postgresql://litellm:${POSTGRES_PASSWORD}@postgres:5432/litellm"
+      LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY}"
+      LITELLM_SALT_KEY: "${LITELLM_SALT_KEY}"
+      STORE_MODEL_IN_DB: "True"
+      MELLI_INTERNAL_TOKEN: "${MELLI_INTERNAL_TOKEN}"
+      MELLI_CONTROL_URL: "http://host.docker.internal:8770"
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+      - ./litellm/custom_callbacks.py:/app/custom_callbacks.py:ro
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    ports: ["4000:4000"]
+    mem_limit: 1500m
+  control:
+    build: .
+    image: melli-control:0.1.0
+    restart: unless-stopped
+    network_mode: host          # ARP table + Wake-on-LAN broadcasts need the host network (N7)
+    environment:
+      MELLI_DATA: /data
+      LITELLM_URL: http://127.0.0.1:4000
+      LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY}"
+      MELLI_INTERNAL_TOKEN: "${MELLI_INTERNAL_TOKEN}"
+      MELLI_ADMIN_PASSWORD: "${MELLI_ADMIN_PASSWORD}"
+      MELLI_SSH_PASSPHRASE: "${MELLI_SSH_PASSPHRASE}"
+      MELLI_PORT: "8770"
+      MELLI_SUBNET: "${MELLI_SUBNET}"
+      MELLI_ENDPOINT_URL: "${MELLI_ENDPOINT_URL}"
+    volumes: ["./data:/data", "/var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock"]
+    mem_limit: 400m
+    healthcheck: {test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8770/api/health')"], interval: 15s, timeout: 5s, retries: 3}
+volumes: {pgdata: {}}

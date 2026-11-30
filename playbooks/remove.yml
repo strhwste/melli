@@ -1,0 +1,24 @@
+# Reverts what setup.yml did. Downloaded models and packages are not touched (F14.6).
+- hosts: all
+  gather_facts: false
+  tasks:
+    - name: remove Melli OpenCode provider file
+      tags: [opencode_config]
+      ansible.builtin.file: {path: "{{ ansible_env.HOME | default('~') }}/.config/opencode/melli-provider.json", state: absent}
+    - name: remove Ollama LAN override (the Ollama package and downloaded models stay)
+      tags: [ollama]
+      become: true
+      ansible.builtin.file: {path: /etc/systemd/system/ollama.service.d/melli.conf, state: absent}
+    - name: remove Wake-on-LAN unit
+      tags: [wol]
+      become: true
+      ansible.builtin.file: {path: /etc/systemd/system/melli-wol.service, state: absent}
+    - name: remove sudo rule
+      tags: [sleep_sudo]
+      become: true
+      ansible.builtin.file: {path: /etc/sudoers.d/melli-sleep, state: absent}
+    - name: remove firewall rules for the pool host
+      tags: [firewall]
+      become: true
+      community.general.ufw: {rule: allow, from_ip: "{{ pool_host }}", port: "{{ item }}", proto: tcp, delete: true}
+      loop: [1234, 11434]

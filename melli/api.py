@@ -1,0 +1,996 @@
+"""REST API + SSE + terminal WebSocket for the web UI (spec: Datenmodell und interne REST-API)."""
+import asyncio, json, logging, os, re, secrets, time
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+
+class AppStatic(StaticFiles):
+    """App code revalidates on every load (no stale UI after an update); fonts and icons may be cached for a day."""
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        r = super().file_response(full_path, stat_result, scope, status_code)
+        p = str(full_path)
+        r.headers["Cache-Control"] = "public, max-age=86400" if ("/fonts/" in p or "/icons/" in p) else "no-cache"
+        return r
+
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+from pydantic import BaseModel
+from . import net, ssh
+from .litellm_sync import Sync, save_secret
+from . import usage, tailscale as ts
+
+log = logging.getLogger("melli")
+ph = PasswordHasher()
+SESSION_TTL = 12 * 3600
+PATCHABLE = {"display_name", "priority", "state", "wol_enabled", "auto_wake", "ssh_user", "ssh_port", "mac", "scan_policy",
+             "device_class", "sleep_after_min", "usage_state", "ha_power_entity", "hardware", "watts_idle", "watts_load"}
+
+
+class Login(BaseModel):
+    password: str
+
+
+def create_app(engine, sync: Sync) -> FastAPI:
+    cfg, db = engine.cfg, engine.db
+    from .notify import Notifier, EVENTS as notifier_events
+    notifier = engine.notifier or Notifier(db)
+    engine.notifier = notifier
+    app = FastAPI(title="Melli", version="0.1.0")
+    import hashlib
+
+    class Sessions:
+        """token -> expiry, persisted as sha256 hashes so a restart does not log the admin out (N9)."""
+        def _h(self, t): return hashlib.sha256((t or "").encode()).hexdigest()
+        def _all(self):
+            now = time.time()
+            d = {k: v for k, v in (db.get("sessions", {}) or {}).items() if v > now}
+            return d
+        def get(self, tok, default=0): return self._all().get(self._h(tok), default)
+        def __setitem__(self, tok, exp):
+            d = self._all(); d[self._h(tok)] = exp; db.put("sessions", d)
+        def pop(self, tok, default=None):
+            d = self._all(); d.pop(self._h(tok), None); db.put("sessions", d)
+
+    sessions = Sessions()
+    fails: dict[str, list[float]] = {}
+
+    if not db.get("admin_hash"):
+        pw = cfg.get("admin_password")
+        if pw:
+            db.put("admin_hash", ph.hash(pw))
+
+    def authed(request: Request):
+        tok = request.cookies.get("melli_session")
+        exp = sessions.get(tok or "")
+        if not exp or exp < time.time():
+            raise HTTPException(401, "login required")
+        return True
+
+    def internal(request: Request):
+        t = cfg.get("internal_token")
+        if not t or request.headers.get("x-melli-internal") != t:
+            raise HTTPException(401, "internal token required")
+
+    # ---- auth (N2) ----
+    @app.post("/api/login")
+    def login(body: Login, request: Request, response: Response):
+        ip = request.client.host if request.client else "?"
+        recent = [t for t in fails.get(ip, []) if t > time.time() - 300]
+        if len(recent) >= 5:
+            raise HTTPException(429, "too many attempts")
+        h = db.get("admin_hash")
+        try:
+            if not h:
+                raise VerifyMismatchError()
+            ph.verify(h, body.password)
+        except Exception:
+            fails[ip] = recent + [time.time()]
+            raise HTTPException(401, "wrong password")
+        tok = secrets.token_urlsafe(32)
+        sessions[tok] = time.time() + SESSION_TTL
+        response.set_cookie("melli_session", tok, httponly=True, samesite="strict", max_age=SESSION_TTL)
+        return {"ok": True}
+
+    @app.post("/api/logout")
+    def logout(request: Request, response: Response):
+        sessions.pop(request.cookies.get("melli_session", ""), None)
+        response.delete_cookie("melli_session")
+        return {"ok": True}
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "version": "0.1.0", "scan": engine.scan_stats,
+                "litellm": {"last_ok": sync.last_ok, "error": sync.last_error}}
+
+    # ---- devices / proposals ----
+    def public(d):
+        d = dict(d)
+        d.pop("ssh_host_key", None)
+        d["req_per_min"] = db.one("SELECT COUNT(*) n FROM requests WHERE device=? AND ts>?", (d["display_name"], time.time() - 60))["n"]
+        if d.get("gpu_stats"):
+            try:
+                d["gpu_stats"] = json.loads(d["gpu_stats"])
+            except Exception:
+                pass
+        d["ssh_trusted"] = bool(db.one("SELECT ssh_host_key k FROM devices WHERE id=?", (d["id"],))["k"])
+        return d
+
+    @app.get("/api/devices", dependencies=[Depends(authed)])
+    def devices():
+        return [public(d) for d in engine.devices_view() if d["state"] != "proposed" or True]
+
+    @app.patch("/api/devices/{did}", dependencies=[Depends(authed)])
+    def patch_device(did: int, body: dict):
+        bad = set(body) - PATCHABLE
+        if bad:
+            raise HTTPException(400, f"not patchable: {sorted(bad)}")
+        if "state" in body and body["state"] not in ("active", "paused", "ignored", "proposed", "seen"):
+            raise HTTPException(400, "bad state")
+        if "scan_policy" in body and body["scan_policy"] not in ("auto", "immer", "nie"):
+            raise HTTPException(400, "bad scan_policy")
+        if "priority" in body:
+            body["priority"] = max(1, min(10, int(body["priority"])))
+        for k in ("wol_enabled", "auto_wake"):
+            if k in body:
+                body[k] = int(bool(body[k]))
+        db.update("devices", "id", did, **body)
+        engine.changed(); engine.bus.publish("devices")
+        return public(db.one("SELECT * FROM devices WHERE id=?", (did,)))
+
+    @app.post("/api/devices", dependencies=[Depends(authed)])
+    async def add_device(body: dict):
+        """Manual add (e.g. an SSH-only machine or the pool host itself). Explicit admin action, so it is active right away."""
+        import ipaddress
+        ip = str(ipaddress.ip_address(body["ip"]))
+        mac = (body.get("mac") or "").lower() or None
+        did = db.x("INSERT INTO devices(mac,hostname,display_name,last_ip,state,device_class,ssh_user,ssh_port,last_seen,present) VALUES(?,?,?,?,?,?,?,?,?,1)",
+                   (mac, body.get("name", ""), body.get("name") or ip, ip, "active", body.get("device_class", "rechner"),
+                    body.get("ssh_user", ""), int(body.get("ssh_port", 22)), time.time()))
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        await engine.probe_device(d)
+        engine.changed(); engine.bus.publish("devices")
+        return public(db.one("SELECT * FROM devices WHERE id=?", (did,)))
+
+    @app.get("/api/proposals", dependencies=[Depends(authed)])
+    def proposals():
+        out = []
+        for d in engine.devices_view():
+            if d["state"] == "proposed" and d["endpoints"]:
+                kinds = ", ".join(sorted({e["server_type"] for e in d["endpoints"]}))
+                n = sum(len(e["models"]) for e in d["endpoints"])
+                out.append({"device_id": d["id"], "name": d["display_name"], "ip": d["last_ip"], "server_type": kinds, "models": n,
+                            "text": f"{kinds} auf {d['display_name']} ({d['last_ip']}) gefunden, {n} Modelle. In den Pool aufnehmen?"})
+        return out
+
+    @app.post("/api/proposals/{did}/accept", dependencies=[Depends(authed)])
+    def p_accept(did: int):
+        engine.accept(did); return {"ok": True}
+
+    @app.post("/api/proposals/{did}/ignore", dependencies=[Depends(authed)])
+    def p_ignore(did: int):
+        engine.ignore(did, False); return {"ok": True}
+
+    @app.post("/api/proposals/{did}/ignore-forever", dependencies=[Depends(authed)])
+    def p_ignore_forever(did: int):
+        engine.ignore(did, True); return {"ok": True}
+
+    @app.post("/api/devices/{did}/wake", dependencies=[Depends(authed)])
+    def wake(did: int):
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d or not d["mac"]:
+            raise HTTPException(400, "no MAC")
+        if d["device_class"] == "mobil":
+            raise HTTPException(400, "phones are never woken (F1.13)")
+        net.wake_on_lan(d["mac"], cfg.get("broadcast", "255.255.255.255"))
+        db.log(did, "wake")
+        return {"ok": True, "sent_to": d["mac"]}
+
+    @app.post("/api/devices/{did}/scan", dependencies=[Depends(authed)])
+    async def scan_one(did: int):
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        found = await engine.probe_device(d)
+        engine.bus.publish("devices")
+        return {"found": [{"port": p, "type": f.server_type, "models": len(f.models)} for p, f in found]}
+
+    @app.post("/api/scan", dependencies=[Depends(authed)])
+    async def scan_all():
+        await engine.presence_round(force_all=True)
+        return {"ok": True}
+
+    # ---- models / aliases ----
+    @app.get("/api/models", dependencies=[Depends(authed)])
+    def models():
+        return engine.models_view()
+
+    @app.get("/api/aliases", dependencies=[Depends(authed)])
+    def get_aliases():
+        return [{**a, "models": json.loads(a["models"])} for a in db.q("SELECT * FROM aliases ORDER BY name")]
+
+    @app.put("/api/aliases", dependencies=[Depends(authed)])
+    def put_aliases(body: list[dict]):
+        names = set()
+        for a in body:
+            n = str(a.get("name", "")).strip()
+            if not n or "/" in n and False:
+                raise HTTPException(400, "alias needs a name")
+            names.add(n)
+            if a.get("strategy", "schnell") not in ("schnell", "sparsam", "qualitaet", "fest", "last", "auto"):
+                raise HTTPException(400, "unknown strategy")
+            db.x("INSERT INTO aliases(name,models,strategy,external_rule) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET models=excluded.models, strategy=excluded.strategy, external_rule=excluded.external_rule",
+                 (n, json.dumps(a.get("models", [])), a.get("strategy", "schnell"), a.get("external_rule", "lokal")))
+        for a in db.q("SELECT name FROM aliases"):
+            if a["name"] not in names:
+                db.x("DELETE FROM aliases WHERE name=?", (a["name"],))
+        engine.changed()
+        return {"ok": True}
+
+    # ---- settings ----
+    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "app_patterns", "auto_tiers", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+
+    @app.get("/api/settings", dependencies=[Depends(authed)])
+    def get_settings():
+        from . import calllog
+        out = {k: engine.s(k) for k in sorted(SETTABLE)} | {"endpoint_url": cfg.get("endpoint_url") or ""}
+        if not out.get("app_patterns"):
+            out["app_patterns"] = calllog.DEFAULT_APP_PATTERNS          # show the defaults so they can be read and edited
+        return out
+
+    @app.put("/api/settings", dependencies=[Depends(authed)])
+    def put_settings(body: dict):
+        for k, v in body.items():
+            if k not in SETTABLE:
+                raise HTTPException(400, f"unknown setting {k}")
+            db.put(k, v)
+        return get_settings()
+
+    @app.put("/api/secrets/mqtt", dependencies=[Depends(authed)])
+    def put_mqtt_secret(body: dict):
+        save_secret(cfg, "mqtt", body["password"]); return {"ok": True}
+
+    @app.get("/api/client-info", dependencies=[Depends(authed)])
+    def client_info(request: Request):
+        host = request.headers.get("host", "").split(":")[0]
+        url = cfg.get("endpoint_url") or f"http://{host}:4000"
+        return {"openai_base_url": url + "/v1", "anthropic_base_url": url, "api_key": db.get("client_key", ""),
+                "opencode_hint": f"Anbieter OpenAI-kompatibel: {url}/v1", "claude_code_hint": f"ANTHROPIC_BASE_URL={url}"}
+
+    # ---- history / stats (F8) ----
+    @app.get("/api/history", dependencies=[Depends(authed)])
+    def history():
+        return db.q("SELECT h.ts, h.kind, h.detail, d.display_name device FROM history h LEFT JOIN devices d ON d.id=h.device_id WHERE h.ts>? ORDER BY h.ts DESC LIMIT 500", (time.time() - 7 * 86400,))
+
+    @app.get("/api/requests", dependencies=[Depends(authed)])
+    def requests_log():
+        from . import calllog
+        return [{"id": r["id"], "ts": r["ts"], "model": r["model_served"], "device": r["device"], "reason": r["reason"], "external": r["external"], "client": r["client"],
+                 "tokens_in": r["prompt_tokens"], "tokens_out": r["completion_tokens"], "tps": r["tps"], "ok": r["ok"]} for r in calllog.recent(engine, 40)]
+
+    # ---- stats (who asked, how much, how fast, why, what it saved) ----
+    @app.get("/api/stats", dependencies=[Depends(authed)])
+    def get_stats(range: str = "24h"):
+        from . import calllog
+        return calllog.stats(engine, range if range in calllog.RANGES else "24h")
+
+    @app.get("/api/calls", dependencies=[Depends(authed)])
+    def get_calls(limit: int = 100, client: str = "", model: str = "", device: str = ""):
+        from . import calllog
+        return calllog.recent(engine, min(limit, 500), client, model, device)
+
+    @app.get("/api/hardware/presets", dependencies=[Depends(authed)])
+    def hw_presets():
+        from . import calllog
+        return {k: {"idle_w": v[0], "load_w": v[1]} for k, v in calllog.PRESETS.items()}
+
+    @app.get("/api/strategies/preview", dependencies=[Depends(authed)])
+    def strategy_preview(strategy: str = "schnell", models: str = ""):
+        """What would this strategy pick RIGHT NOW with the machines that are online? Same ordering rules the router uses."""
+        from . import auto, strategies
+        ms = [m.strip() for m in models.split(",") if m.strip()]
+        return strategies.preview(engine, strategy, ms)
+
+    # ---- clients: name an IP once, every request from it carries that name ----
+    @app.get("/api/clients", dependencies=[Depends(authed)])
+    def get_clients():
+        from . import calllog
+        seen = {}
+        for r in db.q("SELECT client_ip ip, client_app app, client_tag tag, ua, COUNT(*) n, MAX(ts) last FROM calls GROUP BY client_ip, client_app"):
+            c = seen.setdefault(r["ip"], {"ip": r["ip"], "apps": [], "calls": 0, "last": 0, "ua": r["ua"]})
+            c["apps"].append(r["app"]); c["calls"] += r["n"]; c["last"] = max(c["last"], r["last"])
+        names = {c["ip"]: c for c in db.q("SELECT ip, name, note FROM clients")}
+        for ip, c in names.items():
+            seen.setdefault(ip, {"ip": ip, "apps": [], "calls": 0, "last": 0, "ua": ""})
+        return sorted(({**c, "name": names.get(ip, {}).get("name", ""), "note": names.get(ip, {}).get("note", ""), "auto_name": calllog.resolve_name(db, ip) if not names.get(ip, {}).get("name") else ""} for ip, c in seen.items()), key=lambda c: -c["last"])
+
+    @app.put("/api/clients/{ip}", dependencies=[Depends(authed)])
+    def put_client(ip: str, body: dict):
+        db.x("INSERT INTO clients(ip,name,note) VALUES(?,?,?) ON CONFLICT(ip) DO UPDATE SET name=excluded.name, note=excluded.note", (ip, str(body.get("name", ""))[:60], str(body.get("note", ""))[:200]))
+        return {"ok": True}
+
+    @app.delete("/api/clients/{ip}", dependencies=[Depends(authed)])
+    def del_client(ip: str):
+        db.x("DELETE FROM clients WHERE ip=?", (ip,)); return {"ok": True}
+
+    # ---- SSE (F6.3) ----
+    @app.get("/api/events", dependencies=[Depends(authed)])
+    async def events(request: Request):
+        q = engine.bus.subscribe()
+
+        async def gen():
+            try:
+                yield "retry: 2000\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        ev = await asyncio.wait_for(q.get(), 15)
+                        yield f"event: {ev['kind']}\ndata: {json.dumps(ev['data'])}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                engine.bus.unsubscribe(q)
+        return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    # ---- SSH: trust, quick actions, terminal (F7) ----
+    @app.post("/api/devices/{did}/ssh/trust", dependencies=[Depends(authed)])
+    async def ssh_trust(did: int, body: dict):
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        _, fp = await ssh.host_fingerprint(d["last_ip"], int(d["ssh_port"] or 22))
+        if body.get("fingerprint") != fp:
+            raise HTTPException(409, f"fingerprint mismatch, host presents {fp}")
+        db.update("devices", "id", did, ssh_host_key=fp)
+        return {"ok": True, "fingerprint": fp}
+
+    @app.get("/api/devices/{did}/ssh/fingerprint", dependencies=[Depends(authed)])
+    async def ssh_fp(did: int):
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        try:
+            _, fp = await ssh.host_fingerprint(d["last_ip"], int(d["ssh_port"] or 22))
+        except Exception as ex:
+            raise HTTPException(502, f"ssh not reachable: {ex}")
+        return {"fingerprint": fp, "trusted": d["ssh_host_key"] == fp, "stored": d["ssh_host_key"]}
+
+    def actions():
+        rows = db.q("SELECT * FROM quick_actions")
+        if not rows:
+            for n, c in ssh.DEFAULT_ACTIONS.items():
+                db.x("INSERT INTO quick_actions(name,command,device_ids) VALUES(?,?,?)", (n, c, "[]"))
+            rows = db.q("SELECT * FROM quick_actions")
+        return rows
+
+    @app.get("/api/actions", dependencies=[Depends(authed)])
+    def list_actions():
+        return actions()
+
+    @app.post("/api/devices/{did}/actions/{action}", dependencies=[Depends(authed)])
+    async def run_action(did: int, action: str, body: dict | None = None):
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        a = next((x for x in actions() if x["name"] == action), None)
+        if not d or not a:
+            raise HTTPException(404, "unknown device or action")
+        if not d["ssh_user"]:
+            raise HTTPException(400, "no SSH user configured")
+        try:
+            host = (cfg.get("endpoint_url") or f"http://{net.local_subnet() and ''}").rstrip("/")
+            cmd = ssh.render(a["command"], endpoint=(cfg.get("endpoint_url") or "http://pool:4000") + "/v1", **{k: v for k, v in (body or {}).items() if k == "model"})
+        except ValueError as ex:
+            raise HTTPException(400, str(ex))
+        try:
+            res = await ssh.run(cfg, d, cmd)
+        except PermissionError as ex:
+            raise HTTPException(409, str(ex))
+        except Exception as ex:
+            raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
+        db.log(did, "action", action)
+        asyncio.create_task(rescan_later(d))   # F1.11: quick actions trigger a probe
+        return res
+
+    async def rescan_later(d):
+        await asyncio.sleep(5)
+        await engine.probe_device(d)
+        engine.bus.publish("devices")
+
+    @app.websocket("/ws/terminal/{did}")
+    async def terminal(ws: WebSocket, did: int):
+        tok = ws.cookies.get("melli_session")
+        if not tok or sessions.get(tok, 0) < time.time():
+            await ws.close(code=4401); return
+        await ws.accept()
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        try:
+            conn = await ssh.connect(cfg, d)
+        except PermissionError as ex:
+            await ws.send_text(f"\r\n[melli] {ex}. Host-Schluessel in der UI bestaetigen.\r\n"); await ws.close(); return
+        except Exception as ex:
+            await ws.send_text(f"\r\n[melli] SSH fehlgeschlagen: {type(ex).__name__}: {ex}\r\n"); await ws.close(); return
+        proc = await conn.create_process(term_type="xterm-256color", term_size=(120, 32), encoding=None)
+        db.log(did, "terminal")
+
+        async def pump_out():
+            try:
+                while True:
+                    data = await proc.stdout.read(4096)
+                    if not data:
+                        break
+                    await ws.send_bytes(data)
+            except Exception:
+                pass
+            finally:
+                try: await ws.close()
+                except Exception: pass
+
+        t = asyncio.create_task(pump_out())
+        try:
+            while True:
+                msg = await ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                if msg.get("bytes") is not None:
+                    proc.stdin.write(msg["bytes"])
+                elif msg.get("text") is not None:
+                    try:
+                        j = json.loads(msg["text"])
+                        if j.get("type") == "resize":
+                            proc.change_terminal_size(int(j["cols"]), int(j["rows"]))
+                            continue
+                    except Exception:
+                        pass
+                    proc.stdin.write(msg["text"].encode())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            t.cancel(); proc.close(); conn.close()
+
+    # ---- internal endpoints for the LiteLLM hook (F4.4, F5.2) ----
+    @app.get("/internal/route-check", dependencies=[Depends(internal)])
+    def route_check(model: str, need: int | None = None):
+        r = engine.route_check(model, need)
+        r["wake"] = [{"id": w["did"], "name": w["name"]} for w in r["wake"]]
+        return r
+
+    @app.post("/internal/wake", dependencies=[Depends(internal)])
+    async def internal_wake(body: dict):
+        model, wait = body["model"], min(int(body.get("wait", 120)), 120)
+        r = engine.route_check(model)
+        for w in r["wake"]:
+            net.wake_on_lan(w["mac"]); db.log(w["did"], "auto-wake", model)
+        if not r["wake"]:
+            return {"woke": False}
+        end = time.time() + wait
+        while time.time() < end:
+            await asyncio.sleep(3)
+            for w in r["wake"]:
+                d = db.one("SELECT * FROM devices WHERE id=?", (w["did"],))
+                await engine.probe_device(d)
+            await engine.health_round()
+            if engine.route_check(model)["online"]:
+                sync.dirty.set(); await asyncio.sleep(2)
+                return {"woke": True}
+        return {"woke": False}
+
+    @app.get("/api/setup/bausteine", dependencies=[Depends(authed)])
+    def bausteine():
+        from . import setup as st
+        return st.BAUSTEINE
+
+    @app.post("/api/devices/{did}/setup", dependencies=[Depends(authed)])
+    async def device_setup(did: int, body: dict):
+        """Dry run (check=true) first; applying needs the device name typed as confirmation (N15). Streams live output (F14.4)."""
+        from . import setup as st
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d or d["state"] not in ("active", "paused") or not d["ssh_user"]:
+            raise HTTPException(400, "device must be in the pool with an SSH user (N15)")
+        check = bool(body.get("check", True))
+        playbook = "remove.yml" if body.get("remove") else "setup.yml"
+        if not check and body.get("confirm") != d["display_name"]:
+            raise HTTPException(400, "type the device name to confirm")
+        tags = body.get("bausteine") or []
+        if not tags:
+            raise HTTPException(400, "choose at least one baustein")
+        endpoint = cfg.get("endpoint_url") or "http://127.0.0.1:4000"
+        db.log(did, "setup-check" if check else "setup-apply", f"{playbook} {','.join(tags)}")
+        gen = st.run(cfg, d, playbook, tags, check, endpoint, body.get("sudo_password"))
+        try:
+            first = await gen.__anext__()
+        except PermissionError as ex:
+            raise HTTPException(409, str(ex))
+        except ValueError as ex:
+            raise HTTPException(400, str(ex))
+
+        async def stream():
+            yield first
+            async for line in gen:
+                yield line
+            asyncio.create_task(rescan_later(d))      # F14.4: check afterwards like F1.7
+        return StreamingResponse(stream(), media_type="text/plain")
+
+    @app.post("/api/devices/{did}/inventory", dependencies=[Depends(authed)])
+    async def inventory(did: int):
+        from . import inventory as inv
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d or not d["ssh_user"] or d["state"] not in ("active", "paused"):
+            raise HTTPException(400, "device must be in the pool with an SSH user (N15)")
+        try:
+            res = await ssh.run(cfg, d, inv.COMMAND, timeout=30)
+            if "OS=" not in res["stdout"]:                           # not a Unix shell: try Windows PowerShell
+                res = await ssh.run(cfg, d, inv.windows_command(), timeout=40)
+        except PermissionError as ex:
+            raise HTTPException(409, str(ex))
+        except Exception as ex:
+            raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
+        db.log(did, "inventory")
+        return inv.parse(res["stdout"])
+
+    # ---- F17 batch jobs ----
+    @app.post("/api/jobs", dependencies=[Depends(authed)])
+    def create_job(body: dict):
+        from . import jobs
+        prompts = body.get("prompts") or []
+        if not body.get("model") or not prompts or len(prompts) > 10000:
+            raise HTTPException(400, "model and 1-10000 prompts required")
+        return {"id": jobs.create(db, body.get("name", "job"), body["model"], [str(p) for p in prompts], int(body.get("max_tokens", 512)))}
+
+    @app.get("/api/jobs", dependencies=[Depends(authed)])
+    def list_jobs():
+        return db.q("SELECT * FROM jobs ORDER BY id DESC LIMIT 50")
+
+    @app.get("/api/jobs/{jid}/results", dependencies=[Depends(authed)])
+    def job_results(jid: int):
+        return db.q("SELECT idx,status,result FROM job_items WHERE job_id=? ORDER BY idx", (jid,))
+
+    @app.post("/api/jobs/{jid}/cancel", dependencies=[Depends(authed)])
+    def cancel_job(jid: int):
+        db.update("jobs", "id", jid, status="cancelled")
+        db.x("UPDATE job_items SET status='cancelled' WHERE job_id=? AND status='pending'", (jid,))
+        return {"ok": True}
+
+    @app.post("/api/auto/evaluate", dependencies=[Depends(authed)])
+    async def auto_evaluate():
+        """Hit rate of the `auto` classifier on the repo's test set (spec T23: >= 80 %)."""
+        from . import auto
+        cfgm = engine.s("decision_embedding")
+        if not cfgm:
+            raise HTTPException(400, "decision_embedding is not configured")
+        import httpx as _hx
+        rows, ok = [], 0
+        async with _hx.AsyncClient(timeout=20) as c:
+            for text, truth in auto.DATA["test"]:
+                t = time.time(); cat, score = await auto.classify(c, cfgm, text); ms = int((time.time() - t) * 1000)
+                ok += cat == truth; rows.append({"text": text[:70], "expected": truth, "got": cat, "ms": ms})
+        ms_sorted = sorted(r["ms"] for r in rows)
+        return {"accuracy": round(ok / len(rows), 3), "n": len(rows), "median_ms": ms_sorted[len(ms_sorted) // 2], "rows": rows}
+
+    @app.post("/internal/decide", dependencies=[Depends(internal)])
+    async def internal_decide(body: dict):
+        from . import auto
+        cands = None
+        if body.get("alias"):
+            a = db.one("SELECT models FROM aliases WHERE name=?", (body["alias"],))
+            cands = json.loads(a["models"]) if a else None
+        return await auto.decide(engine, body, dry=bool(body.get("dry")), candidates=cands)
+
+    @app.post("/internal/flow", dependencies=[Depends(internal)])
+    def internal_flow(body: dict):
+        from . import calllog
+        if body.get("kind") == "start":
+            app_ = calllog.detect_app(body.get("ua", ""), body.get("tag", ""), engine.s("app_patterns", None) or calllog.DEFAULT_APP_PATTERNS)
+            body["client"] = calllog.client_label(db, body.get("ip", ""), app_) if body.get("ip") else (body.get("key_alias") or "client")
+        engine.flow.event(body)
+        if body.get("kind") == "end":
+            engine.report_result(body.get("device", ""), body.get("model", ""), bool(body.get("ok")), body.get("error", ""))
+            r = engine.flow.reqs.get(body["id"])
+            if r:
+                try:
+                    calllog.record(engine, r, body)
+                except Exception:
+                    log.exception("could not record call")
+        engine.bus.publish("flow", engine.flow.snapshot())
+        return {"ok": True}
+
+    @app.get("/api/flow", dependencies=[Depends(authed)])
+    def get_flow():
+        return engine.flow.snapshot()
+
+    @app.post("/internal/log", dependencies=[Depends(internal)])
+    def internal_log(body: dict):
+        db.x("INSERT INTO requests(ts,model,device,reason,external) VALUES(?,?,?,?,?)",
+             (time.time(), body.get("model", ""), body.get("device", ""), body.get("reason", ""), int(bool(body.get("external")))))
+        engine.bus.publish("request", {"model": body.get("model"), "device": body.get("device")})
+        return {"ok": True}
+
+    # ---- F9 external providers (keys are write-only: never returned) ----
+    @app.get("/api/externals", dependencies=[Depends(authed)])
+    def list_externals():
+        return [{**x, "has_key": True} for x in db.q("SELECT * FROM externals")]
+
+    @app.put("/api/externals/{name:path}", dependencies=[Depends(authed)])
+    def put_external(name: str, body: dict):
+        rule = body.get("rule", "lokal-sonst-extern")
+        if rule not in ("lokal", "lokal-sonst-extern", "extern"):
+            raise HTTPException(400, "bad rule")
+        if body.get("api_key"):
+            save_secret(cfg, name, body["api_key"])
+        db.x("INSERT INTO externals(name,litellm_model,api_base,rule,enabled) VALUES(?,?,?,?,1) ON CONFLICT(name) DO UPDATE SET litellm_model=excluded.litellm_model, api_base=excluded.api_base, rule=excluded.rule, enabled=1",
+             (name, body["litellm_model"], body.get("api_base", ""), rule))
+        engine.changed()
+        return {"ok": True}
+
+    @app.delete("/api/externals/{name:path}", dependencies=[Depends(authed)])
+    def del_external(name: str):
+        db.x("DELETE FROM externals WHERE name=?", (name,)); engine.changed(); return {"ok": True}
+
+    @app.post("/api/keys", dependencies=[Depends(authed)])
+    async def make_key(body: dict):
+        """Per-client key (N5); local_only keys never leave the home network (F9.6)."""
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(),
+                                 json={"key_alias": body.get("alias", "client"), "metadata": {"local_only": bool(body.get("local_only"))}})
+        if r.status_code >= 300:
+            raise HTTPException(502, r.text[:200])
+        return {"key": r.json()["key"], "local_only": bool(body.get("local_only"))}
+
+    # ---- F16 Stinson ----
+    from . import stinson as sti
+
+    def signed_post(p, path, payload):
+        body = json.dumps(payload).encode(); ts = str(time.time())
+        return sync.http.post(p["url"].rstrip("/") + path, content=body, headers={"content-type": "application/json", "x-melli-ts": ts, "x-melli-sig": sti.sign(p["secret"], body, ts)})
+
+    async def peer_auth(request: Request):
+        body = await request.body()
+        for pid, p in sti.partners(db).items():
+            if p.get("state") == "active" and p.get("secret") and sti.verify(p["secret"], body, request.headers.get("x-melli-ts", ""), request.headers.get("x-melli-sig", "")):
+                return pid, p
+        raise HTTPException(401, "unknown or invalid partner signature")
+
+    @app.get("/api/stinson/hello")
+    def stinson_hello():
+        me = sti.instance(db)
+        return {"melli": True, "id": me["id"], "name": me["name"], "federation": not me["locked"]}
+
+    @app.put("/api/stinson/settings", dependencies=[Depends(authed)])
+    def stinson_settings(body: dict):
+        if "name" in body: db.put("stinson_name", str(body["name"])[:40])
+        if "locked" in body: db.put("federation_locked", bool(body["locked"]))      # F16.8 "Verbund gesperrt"
+        return sti.instance(db)
+
+    @app.get("/api/stinson/partners", dependencies=[Depends(authed)])
+    def stinson_list():
+        return {"me": sti.instance(db), "partners": [{k: v for k, v in {**p, "id": pid}.items() if k not in ("secret", "nonce", "grant_in")} | {"grant_in_models": (p.get("grant_in") or {}).get("models", [])} for pid, p in sti.partners(db).items()]}
+
+    @app.post("/api/stinson/pair", dependencies=[Depends(authed)])
+    async def stinson_pair(body: dict):
+        me = sti.instance(db)
+        if me["locked"]:
+            raise HTTPException(403, "Verbund gesperrt")
+        url = body["url"].rstrip("/"); nonce = secrets.token_hex(8)
+        r = await sync.http.post(url + "/api/stinson/pair/request", json={"id": me["id"], "name": me["name"], "url": cfg.get("endpoint_url", "").replace(":4000", ":8770") or "", "nonce": nonce})
+        if r.status_code >= 300:
+            raise HTTPException(502, f"partner: {r.text[:120]}")
+        j = r.json(); p = sti.partners(db)
+        p[j["id"]] = {"name": j["name"], "url": url, "state": "pending", "code": sti.pair_code(nonce, j["nonce"]), "local_ok": False, "remote_ok": False, "trust": "fremd", "created": time.time()}
+        sti.save_partners(db, p)
+        return {"id": j["id"], "code": p[j["id"]]["code"]}
+
+    @app.post("/api/stinson/pair/request")
+    async def stinson_pair_request(body: dict, request: Request):
+        me = sti.instance(db)
+        if me["locked"]:
+            raise HTTPException(403, "Verbund gesperrt")
+        if len([1 for x in sti.partners(db).values() if x.get("state") == "pending"]) >= 5:
+            raise HTTPException(429, "zu viele offene Kopplungen")
+        nonce = secrets.token_hex(8); p = sti.partners(db)
+        host = request.client.host if request.client else ""
+        url = body.get("url") or (f"http://{host}:8770" if host else "")
+        p[body["id"]] = {"name": str(body.get("name", ""))[:40], "url": url, "state": "pending", "code": sti.pair_code(body["nonce"], nonce), "local_ok": False, "remote_ok": False, "trust": "fremd", "created": time.time(), "incoming": True}
+        sti.save_partners(db, p)
+        return {"id": me["id"], "name": me["name"], "nonce": nonce}
+
+    @app.post("/api/stinson/partners/{pid}/confirm", dependencies=[Depends(authed)])
+    async def stinson_confirm(pid: str, body: dict):
+        """The admin compared the code on both screens. Whoever confirms second creates the shared secret."""
+        pid = str(pid); p = sti.partners(db); x = p.get(pid)
+        if not x or x["state"] != "pending":
+            raise HTTPException(404, "no pending pairing")
+        if str(body.get("code")) != x["code"]:
+            raise HTTPException(400, "code does not match")
+        x["local_ok"] = True; me = sti.instance(db)
+        if x.get("remote_ok"):
+            x["secret"] = secrets.token_urlsafe(32); x["state"] = "active"
+            sti.save_partners(db, p)
+            r = await sync.http.post(x["url"].rstrip("/") + "/api/stinson/pair/finish", json={"id": me["id"], "secret": x["secret"]})
+            if r.status_code >= 300:
+                x["state"] = "pending"; sti.save_partners(db, p); raise HTTPException(502, "partner did not accept")
+        else:
+            sti.save_partners(db, p)
+            await sync.http.post(x["url"].rstrip("/") + "/api/stinson/pair/confirmed", json={"id": me["id"]})
+        return {"state": x["state"]}
+
+    @app.post("/api/stinson/pair/confirmed")
+    def stinson_remote_confirmed(body: dict):
+        p = sti.partners(db); x = p.get(body["id"])
+        if not x or x["state"] != "pending":
+            raise HTTPException(404, "no pending pairing")
+        x["remote_ok"] = True; sti.save_partners(db, p); return {"ok": True}
+
+    @app.post("/api/stinson/pair/finish")
+    def stinson_finish(body: dict):
+        p = sti.partners(db); x = p.get(body["id"])
+        if not x or x["state"] != "pending" or not x.get("local_ok"):
+            raise HTTPException(409, "confirm the code locally first")   # the call itself proves the partner confirmed
+        x["secret"] = body["secret"]; x["state"] = "active"; sti.save_partners(db, p); return {"ok": True}
+
+    @app.delete("/api/stinson/partners/{pid}", dependencies=[Depends(authed)])
+    def stinson_unpair(pid: str):
+        p = sti.partners(db); p.pop(pid, None); sti.save_partners(db, p); engine.changed(); return {"ok": True}
+
+    @app.put("/api/stinson/partners/{pid}/grant", dependencies=[Depends(authed)])
+    async def stinson_grant(pid: str, body: dict):
+        """What this instance shares with the partner: models, quotas, time window, trust. Creates a limited LiteLLM key and sends it to the partner."""
+        p = sti.partners(db); x = p.get(pid)
+        if not x or x["state"] != "active":
+            raise HTTPException(400, "partner not active")
+        models = [str(m) for m in body.get("models", [])]
+        x["trust"] = body.get("trust", x.get("trust", "fremd"))
+        kb = {"key_alias": f"stinson-{pid}", "models": ["local/" + m for m in models] + models, "rpm_limit": int(body.get("rpm", 10)),
+              "metadata": {"partner": pid, "window": body.get("window")}}
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json=kb)
+        if r.status_code >= 300:
+            raise HTTPException(502, r.text[:150])
+        base = (cfg.get("endpoint_url") or "").rstrip("/")
+        x["grant_out"] = {"models": models, "rpm": kb["rpm_limit"], "window": body.get("window")}
+        sti.save_partners(db, p)
+        rr = await signed_post(x, "/api/stinson/grant/receive", {"id": sti.instance(db)["id"], "models": models, "key": r.json()["key"], "base_url": base})
+        if rr.status_code >= 300:
+            raise HTTPException(502, f"partner rejected grant: {rr.text[:100]}")
+        engine.changed(); return {"ok": True}
+
+    @app.post("/api/stinson/grant/receive")
+    async def stinson_grant_receive(request: Request):
+        pid, x = await peer_auth(request); body = json.loads(await request.body())
+        p = sti.partners(db); p[pid]["grant_in"] = {"models": body["models"], "key": body["key"], "base_url": body["base_url"]}
+        sti.save_partners(db, p); return {"ok": True}
+
+    @app.post("/api/stinson/capacity")
+    async def stinson_capacity(request: Request):
+        """Partner asks what is free. Only per-model free flags, no device details (F16.4)."""
+        pid, x = await peer_auth(request)
+        shared = (x.get("grant_out") or {}).get("models", [])
+        return {"capacity": {m: bool(engine.route_check(m)["online"]) for m in shared}}
+
+    async def poll_partners():
+        ps = sti.partners(db); n = 0
+        for pid, x in ps.items():
+            if x.get("state") != "active" or not x.get("grant_in"):
+                continue
+            try:
+                r = await signed_post(x, "/api/stinson/capacity", {})
+                x["online"] = r.status_code == 200
+                x["capacity"] = r.json().get("capacity", {}) if r.status_code == 200 else {}
+            except Exception:
+                x["online"], x["capacity"] = False, {}
+            n += 1
+        if n:
+            before = json.dumps(sti.partners(db), sort_keys=True); sti.save_partners(db, ps)
+            if before != json.dumps(ps, sort_keys=True):
+                engine.changed()
+        return n
+
+    app.state.stinson_poll = poll_partners
+
+    @app.post("/internal/stinson-poll", dependencies=[Depends(internal)])
+    async def stinson_poll_now():
+        return {"polled": await poll_partners()}
+
+    # ---- API keys: list, delete, rotate the default key ----
+    DEFAULT_ALIAS = "melli-default-client"
+
+    async def litellm_keys():
+        try:
+            r = await sync.http.get(f"{cfg['litellm_url']}/key/list", params={"return_full_object": "true", "size": 100}, headers=sync.headers())
+        except Exception as ex:
+            raise HTTPException(502, "LiteLLM ist nicht erreichbar, Schlüssel können gerade nicht verwaltet werden.")
+        if r.status_code >= 300:
+            raise HTTPException(502, r.text[:150])
+        return r.json().get("keys", [])
+
+    @app.get("/api/keys", dependencies=[Depends(authed)])
+    async def list_keys():
+        out = []
+        for k in await litellm_keys():
+            md = k.get("metadata") or {}
+            out.append({"id": k["token"], "alias": k.get("key_alias") or "", "token": k.get("key_name") or "", "local_only": bool(md.get("local_only")), "partner": bool(md.get("partner")),
+                        "default": k.get("key_alias") == DEFAULT_ALIAS, "created": k.get("created_at"), "spend": k.get("spend") or 0})
+        return sorted(out, key=lambda k: (not k["default"], k["alias"]))
+
+    @app.delete("/api/keys/{token}", dependencies=[Depends(authed)])
+    async def delete_key(token: str):
+        keys = {k["token"]: k for k in await litellm_keys()}
+        k = keys.get(token)
+        if not k:
+            raise HTTPException(404, "unknown key")
+        if k.get("key_alias") == DEFAULT_ALIAS:
+            raise HTTPException(400, "Der Standard-Schlüssel kann nicht gelöscht, aber neu erzeugt werden.")
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/delete", headers=sync.headers(), json={"keys": [token]})
+        if r.status_code >= 300:
+            raise HTTPException(502, r.text[:150])
+        db.log(None, "key-deleted", k.get("key_alias") or token[:8])
+        return {"ok": True}
+
+    @app.post("/api/keys/default/rotate", dependencies=[Depends(authed)])
+    async def rotate_default_key():
+        """New key first, then the old one is removed: there is never a moment without a valid default key."""
+        old = next((k for k in await litellm_keys() if k.get("key_alias") == DEFAULT_ALIAS), None)
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": DEFAULT_ALIAS + "-new", "metadata": {"created_by": "melli"}})
+        if r.status_code >= 300:
+            raise HTTPException(502, r.text[:150])
+        new = r.json()["key"]
+        if old:
+            await sync.http.post(f"{cfg['litellm_url']}/key/delete", headers=sync.headers(), json={"keys": [old["token"]]})
+        u = await sync.http.post(f"{cfg['litellm_url']}/key/update", headers=sync.headers(), json={"key": new, "key_alias": DEFAULT_ALIAS})
+        if u.status_code >= 300:
+            log.warning("could not rename the new default key: %s", u.text[:120])
+        db.put("client_key", new)
+        db.log(None, "key-rotated", "Standard-Schlüssel")
+        return {"ok": True, "key": new}
+
+    @app.post("/api/telegram/discover", dependencies=[Depends(authed)])
+    async def telegram_discover(body: dict):
+        """Telegram setup helper: validate the bot token and find the chats that wrote to the bot. Talks to api.telegram.org ONLY when the admin presses the button."""
+        tok = str(body.get("token", "")).strip()
+        if not re.match(r"^\d{5,}:[A-Za-z0-9_-]{20,}$", tok):
+            raise HTTPException(400, "Das sieht nicht wie ein Bot-Token aus. Er hat die Form 123456789:ABC… und kommt vom @BotFather.")
+        base = f"https://api.telegram.org/bot{tok}"
+        try:
+            me = await sync.http.get(base + "/getMe")
+            if me.status_code != 200 or not me.json().get("ok"):
+                raise HTTPException(400, "Telegram kennt diesen Token nicht. Bitte noch einmal vom @BotFather kopieren.")
+            up = await sync.http.get(base + "/getUpdates", params={"limit": 50})
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(502, "Telegram ist von diesem Rechner aus nicht erreichbar (api.telegram.org).")
+        bot = me.json()["result"]
+        chats = {}
+        for u in (up.json().get("result") or []):
+            m = u.get("message") or u.get("channel_post") or u.get("my_chat_member", {})
+            ch = m.get("chat") if isinstance(m, dict) else None
+            if ch and ch.get("id") is not None:
+                chats[ch["id"]] = {"id": ch["id"], "name": ch.get("title") or " ".join(x for x in (ch.get("first_name"), ch.get("last_name")) if x) or ch.get("username") or str(ch["id"]), "type": ch.get("type", "")}
+        return {"bot": {"username": bot.get("username"), "name": bot.get("first_name")}, "chats": list(chats.values())}
+
+    @app.put("/api/telegram/connect", dependencies=[Depends(authed)])
+    def telegram_connect(body: dict):
+        tok, chat = str(body.get("token", "")).strip(), str(body.get("chat_id", "")).strip()
+        if not re.match(r"^\d{5,}:[A-Za-z0-9_-]{20,}$", tok) or not re.match(r"^-?\d+$", chat):
+            raise HTTPException(400, "Token oder Chat-ID ungültig.")
+        chans = [c for c in notifier.channels() if c["name"] != "Telegram"]
+        chans.append({"name": "Telegram", "url": f"tgram://{tok}/{chat}", "events": body.get("events") or notifier_events})
+        db.put("channels", chans)
+        return {"ok": True}
+
+    # ---- F13 notification channels ----
+    @app.get("/api/channels", dependencies=[Depends(authed)])
+    def get_channels():
+        return [{"name": c["name"], "events": c.get("events"), "url_scheme": c["url"].split(":")[0]} for c in notifier.channels()]
+
+    @app.put("/api/channels", dependencies=[Depends(authed)])
+    def put_channels(body: list[dict]):
+        old = {c["name"]: c for c in notifier.channels()}
+        out = [{"name": c["name"], "url": c.get("url") or old.get(c["name"], {}).get("url", ""), "events": c.get("events", notifier_events)} for c in body]
+        db.put("channels", out); return {"ok": True}
+
+    @app.post("/api/channels/{name}/test", dependencies=[Depends(authed)])
+    async def test_channel(name: str):
+        return {"sent": await notifier.test(name)}
+
+    # ---- F15 agent ----
+    def agent_token():
+        t = db.get("agent_token")
+        if not t:
+            t = secrets.token_urlsafe(24); db.put("agent_token", t)
+        return t
+
+    @app.get("/api/agent/token", dependencies=[Depends(authed)])
+    def get_agent_token():
+        return {"token": agent_token()}
+
+    @app.post("/api/agent/report")
+    def agent_report(body: dict, request: Request):
+        if request.headers.get("x-melli-agent") != agent_token():
+            raise HTTPException(401, "agent token required")
+        res = usage.apply_report(engine, body)
+        if res is None:
+            raise HTTPException(404, "unknown device")
+        return res
+
+    @app.get("/api/tailscale", dependencies=[Depends(authed)])
+    async def tailscale_peers():
+        return await ts.peers()
+
+    # ---- phone access: change the password, sign in by QR link, all addresses at a glance ----
+    link_tokens: dict[str, float] = {}
+
+    @app.post("/api/password", dependencies=[Depends(authed)])
+    def change_password(body: dict):
+        cur, new = str(body.get("current", "")), str(body.get("new", ""))
+        try:
+            ph.verify(db.get("admin_hash") or "", cur)
+        except Exception:
+            raise HTTPException(400, "Das aktuelle Passwort stimmt nicht.")
+        if len(new) < 6:
+            raise HTTPException(400, "Das neue Passwort braucht mindestens 6 Zeichen.")
+        db.put("admin_hash", ph.hash(new))
+        db.log(None, "password-changed", "")
+        return {"ok": True}
+
+    @app.post("/api/login-link", dependencies=[Depends(authed)])
+    def make_login_link():
+        """One-time sign-in link (5 minutes, works once): scan the QR code on the phone instead of typing the password."""
+        now = time.time()
+        for k in [k for k, v in link_tokens.items() if v < now]:
+            link_tokens.pop(k, None)
+        tok = secrets.token_urlsafe(24); link_tokens[tok] = now + 300
+        return {"token": tok, "path": f"/api/login/link/{tok}", "expires_in": 300}
+
+    @app.get("/api/login/link/{tok}")
+    def use_login_link(tok: str, response: Response):
+        exp = link_tokens.pop(tok, 0)                       # pop: a link works exactly once
+        if exp < time.time():
+            return Response("Dieser Anmelde-Link ist abgelaufen oder wurde schon benutzt. Erzeuge am Rechner einen neuen.", status_code=410, media_type="text/plain; charset=utf-8")
+        t = secrets.token_urlsafe(32); sessions[t] = time.time() + SESSION_TTL
+        r = Response(status_code=303, headers={"Location": "/"})
+        r.set_cookie("melli_session", t, httponly=True, samesite="lax", max_age=SESSION_TTL)   # lax: the link is opened from a QR scanner / another app
+        return r
+
+    @app.get("/api/network", dependencies=[Depends(authed)])
+    async def network_info(request: Request):
+        """Every address the UI and the API can be reached under, ready to copy."""
+        host = request.headers.get("host", "").split(":")[0]
+        lan = host if (re.match(r"^\d+\.\d+\.\d+\.\d+$", host) and not host.startswith("127.")) else (cfg.get("endpoint_url") or "").split("//")[-1].split(":")[0] or host
+        me = await ts.self_info()
+        serve = await ts.serve_config()
+        out = {"lan": {"ui": f"http://{lan}:8770", "api": f"http://{lan}:4000", "host": lan}, "tailscale": None, "https": [], "hints": []}
+        if me and (me["dns"] or me["ip"]):
+            name = me["dns"] or me["ip"]
+            out["tailscale"] = {"dns": me["dns"], "ip": me["ip"], "ui": f"http://{name}:8770", "api": f"http://{name}:4000"}
+        for s_ in serve or []:
+            kind = "ui" if "8770" in s_["target"] else "api" if "4000" in s_["target"] else "other"
+            out["https"].append({**s_, "kind": kind})
+        if out["tailscale"] and any(h["kind"] == "ui" for h in out["https"]) and not any(h["kind"] == "api" for h in out["https"]):
+            out["hints"].append("Die Schnittstelle für Tools (Port 4000) ist noch nicht über https erreichbar. Falls gewünscht, auf dem Pool-Rechner: tailscale serve --bg --https=8443 4000")
+        if out["tailscale"] and not any(h["kind"] == "ui" for h in out["https"]):
+            out["hints"].append("Für eine https-Adresse (nötig, um Melli auf dem Handy als App zu installieren) auf dem Pool-Rechner: tailscale serve --bg 8770")
+        return out
+
+    @app.get("/api/ssh/public-key", dependencies=[Depends(authed)])
+    def ssh_public_key():
+        """Melli's SSH public key: add it to ~/.ssh/authorized_keys on a machine so Melli can open terminals and run setup there."""
+        import asyncssh
+        try:
+            k = asyncssh.read_private_key(ssh.key_path(cfg), cfg.get("ssh_passphrase") or None)
+            pub = k.export_public_key("openssh").decode().strip()
+        except Exception as ex:
+            raise HTTPException(500, f"SSH-Schlüssel nicht lesbar: {type(ex).__name__}")
+        return {"public_key": pub + " melli", "fingerprint": k.get_fingerprint()}
+
+    # ---- static UI ----
+    static = os.path.join(os.path.dirname(__file__), "static")
+    if os.path.isdir(static):
+        app.mount("/static", AppStatic(directory=static), name="static")
+
+        @app.get("/manifest.webmanifest")
+        def manifest():
+            return FileResponse(os.path.join(static, "manifest.webmanifest"), media_type="application/manifest+json")
+
+        @app.get("/sw.js")
+        def service_worker():
+            return FileResponse(os.path.join(static, "sw.js"), media_type="application/javascript", headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"})
+
+        @app.get("/classic")
+        def classic():
+            return FileResponse(os.path.join(static, "classic.html"))
+
+        @app.get("/")
+        def index():
+            return FileResponse(os.path.join(static, "index.html"))
+    return app

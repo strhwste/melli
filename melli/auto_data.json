@@ -1,0 +1,84 @@
+{
+ "train": {
+  "klein": [
+   "Wie wird das Wetter morgen?",
+   "Was ist 15 mal 12?",
+   "Sag Hallo",
+   "Wer hat die Gluehbirne erfunden?",
+   "Wie heisst die Hauptstadt von Frankreich?",
+   "Ist ein Wal ein Fisch?",
+   "Wie viele Tage hat ein Jahr?",
+   "Was bedeutet das Wort Ephemer?"
+  ],
+  "gross": [
+   "Debugge diesen Stacktrace aus meinem Java-Server",
+   "Implementiere einen Parser fuer arithmetische Ausdruecke in Python",
+   "Schreibe Unit-Tests fuer diese TypeScript-Klasse",
+   "Erklaere den Fehler in meiner Kubernetes-Konfiguration und behebe ihn",
+   "Optimiere diese Funktion, sie ist O(n^2)",
+   "Entwirf eine Datenbankstruktur fuer ein Buchungssystem",
+   "Refactor this module to use dependency injection",
+   "Find the race condition in this Go code"
+  ],
+  "mittel": [
+   "Fasse den folgenden Text kurz zusammen",
+   "Formuliere diese Nachricht hoeflicher um",
+   "Uebersetze den Satz ins Franzoesische",
+   "Gib mir die Kernpunkte dieses Dokuments",
+   "Schreibe eine kurze Produktbeschreibung",
+   "Korrigiere die Rechtschreibung in diesem Text",
+   "Summarize this meeting transcript",
+   "Rewrite this paragraph in a friendlier tone"
+  ]
+ },
+ "test": [
+  [
+   "Wie spaet ist es in Tokio wenn es hier 12 Uhr ist?",
+   "klein"
+  ],
+  [
+   "hi",
+   "klein"
+  ],
+  [
+   "Was heisst 'Danke' auf Spanisch?",
+   "klein"
+  ],
+  [
+   "Nenne mir die Hauptstadt von Australien.",
+   "klein"
+  ],
+  [
+   "Refactore diese Python-Klasse, sie hat 3 Bugs und keine Tests",
+   "gross"
+  ],
+  [
+   "Schreibe eine Rust-Funktion, die einen LRU-Cache mit Generics implementiert",
+   "gross"
+  ],
+  [
+   "Warum wirft mein Docker-Compose einen Netzwerkfehler und wie debugge ich das systematisch?",
+   "gross"
+  ],
+  [
+   "Analysiere dieses SQL und optimiere die Indizes",
+   "gross"
+  ],
+  [
+   "Fasse diesen Artikel in drei Saetzen zusammen: Die Stadt hat ein neues Radwegenetz eroeffnet",
+   "mittel"
+  ],
+  [
+   "Kuerze diese E-Mail auf das Wesentliche und mach sie freundlicher",
+   "mittel"
+  ],
+  [
+   "Uebersetze diesen Absatz ins Englische und halte den Ton formell",
+   "mittel"
+  ],
+  [
+   "Schreibe eine Zusammenfassung der folgenden Besprechungsnotizen",
+   "mittel"
+  ]
+ ]
+}

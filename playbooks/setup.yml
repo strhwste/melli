@@ -1,0 +1,91 @@
+# Melli device setup (F14). Versioned in the repo, not editable from the UI (N15). Idempotent.
+- hosts: all
+  gather_facts: false
+  vars:
+    melli_endpoint: "{{ pool_endpoint }}"
+  tasks:
+    - name: OpenCode config dir
+      tags: [opencode_config]
+      ansible.builtin.file: {path: "{{ ansible_env.HOME | default('~') }}/.config/opencode", state: directory}   # no mode: never alter an existing directory
+    - name: OpenCode points at the Melli pool (key via env MELLI_API_KEY, never written to disk)
+      tags: [opencode_config]
+      ansible.builtin.copy:
+        dest: "{{ ansible_env.HOME | default('~') }}/.config/opencode/melli-provider.json"
+        mode: "0644"
+        content: |
+          {
+            "_comment": "managed by Melli (melli-provider.json); remove with the Melli remove playbook",
+            "provider": {"melli": {"npm": "@ai-sdk/openai-compatible", "name": "Melli",
+              "options": {"baseURL": "{{ melli_endpoint }}/v1", "apiKey": "{env:MELLI_API_KEY}"}, "models": {}}}
+          }
+    - name: tmux installed (needs administrator rights)
+      tags: [tmux]
+      become: true
+      ansible.builtin.apt: {name: tmux, state: present}
+
+    # ---- administrator tasks (sudo password asked once in the UI, never stored; F14.5) ----
+    - name: Ollama installed (official installer, only if missing)
+      tags: [ollama]
+      become: true
+      ansible.builtin.shell: curl -fsSL https://ollama.com/install.sh | sh
+      args: {creates: /usr/local/bin/ollama}
+    - name: Ollama listens on the LAN
+      tags: [ollama]
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/ollama.service.d/melli.conf
+        mode: "0644"
+        content: |
+          # managed by Melli
+          [Service]
+          Environment="OLLAMA_HOST=0.0.0.0"
+      notify: restart ollama
+    - name: ethtool present (Wake-on-LAN)
+      tags: [wol]
+      become: true
+      ansible.builtin.apt: {name: ethtool, state: present}
+    - name: Wake-on-LAN enabled at boot (systemd oneshot)
+      tags: [wol]
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/melli-wol.service
+        mode: "0644"
+        content: |
+          # managed by Melli
+          [Unit]
+          Description=Enable Wake-on-LAN
+          After=network.target
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/sh -c 'for i in $(ls /sys/class/net | grep -v -E "^(lo|docker|veth|br-)"); do /usr/sbin/ethtool -s $i wol g 2>/dev/null || true; done'
+          [Install]
+          WantedBy=multi-user.target
+      notify: enable wol
+    - name: Firewall - inference ports only for the pool host
+      tags: [firewall]
+      become: true
+      community.general.ufw: {rule: allow, from_ip: "{{ pool_host }}", port: "{{ item }}", proto: tcp}
+      loop: [1234, 11434]
+    - name: Narrow sudo rule - only the suspend command (auto-sleep)
+      tags: [sleep_sudo]
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/melli-sleep
+        mode: "0440"
+        validate: /usr/sbin/visudo -cf %s
+        content: |
+          # managed by Melli: allow suspend without password, nothing else
+          {{ ansible_user }} ALL=(root) NOPASSWD: /usr/bin/systemctl suspend
+    - name: Tailscale installed (official installer, only if missing)
+      tags: [tailscale]
+      become: true
+      ansible.builtin.shell: curl -fsSL https://tailscale.com/install.sh | sh
+      args: {creates: /usr/bin/tailscale}
+  handlers:
+    - name: restart ollama
+      become: true
+      ansible.builtin.systemd: {name: ollama, state: restarted, daemon_reload: true}
+      failed_when: false
+    - name: enable wol
+      become: true
+      ansible.builtin.systemd: {name: melli-wol, enabled: true, state: started, daemon_reload: true}

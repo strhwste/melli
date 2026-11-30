@@ -1,0 +1,17 @@
+{
+  "name": "Melli",
+  "short_name": "Melli",
+  "description": "Routes your LLM requests to whichever machine is awake.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0B0B0C",
+  "theme_color": "#0B0B0C",
+  "orientation": "any",
+  "icons": [
+    {"src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    {"src": "/static/icons/melli.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
+  ]
+}

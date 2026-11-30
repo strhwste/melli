@@ -1,0 +1,180 @@
+"""Server-type plugins (F1.3): probe(), list_models(), health(). New type = new class."""
+from dataclasses import dataclass, field
+import httpx
+
+
+@dataclass
+class Model:
+    id: str
+    loaded: bool = True
+    context_length: int | None = None
+    loaded_context: int | None = None
+    size_bytes: int | None = None
+
+
+@dataclass
+class ProbeResult:
+    server_type: str
+    models: list[Model] = field(default_factory=list)
+
+
+import re
+BITS = {"Q2": 3.0, "Q3": 3.9, "Q4": 4.8, "IQ4": 4.4, "Q5": 5.7, "Q6": 6.6, "Q8": 8.5, "F16": 16, "BF16": 16, "FP8": 8}
+
+
+def estimate_size(model_id: str, quant: str | None) -> int | None:
+    """LM Studio gives no size: parameters from the name (27b) x bits of the quantization. None = unknown -> no filtering."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*b(?![a-z])", model_id.lower())
+    if not m or not quant:
+        return None
+    key = next((k for k in sorted(BITS, key=len, reverse=True) if quant.upper().startswith(k)), None)
+    return int(float(m.group(1)) * 1e9 * BITS[key] / 8) if key else None
+
+
+class ServerPlugin:
+    type = "openai"
+    default_port = 0
+
+    async def probe(self, c: httpx.AsyncClient, base: str) -> bool:
+        raise NotImplementedError
+
+    async def list_models(self, c: httpx.AsyncClient, base: str) -> list[Model]:
+        r = await c.get(f"{base}/v1/models")
+        r.raise_for_status()
+        return [Model(m["id"]) for m in r.json().get("data", [])]
+
+    async def health(self, c: httpx.AsyncClient, base: str) -> bool:
+        r = await c.get(f"{base}/v1/models")
+        return r.status_code == 200
+
+
+class LMStudio(ServerPlugin):
+    type, default_port = "lmstudio", 1234
+
+    async def probe(self, c, base):
+        # native REST API is LM Studio specific
+        r = await c.get(f"{base}/api/v0/models")
+        return r.status_code == 200 and "data" in r.json()
+
+    async def list_models(self, c, base):
+        r = await c.get(f"{base}/api/v0/models")
+        r.raise_for_status()
+        out = []
+        for m in r.json().get("data", []):
+            if m.get("type") in ("embeddings",) and False:
+                continue
+            out.append(Model(m["id"], loaded=m.get("state") == "loaded", size_bytes=estimate_size(m["id"], m.get("quantization")),
+                             context_length=m.get("max_context_length"),
+                             loaded_context=m.get("loaded_context_length")))
+        return out
+
+
+class Ollama(ServerPlugin):
+    type, default_port = "ollama", 11434
+
+    async def probe(self, c, base):
+        r = await c.get(f"{base}/api/version")
+        return r.status_code == 200 and "version" in r.json()
+
+    async def list_models(self, c, base):
+        r = await c.get(f"{base}/api/tags")
+        r.raise_for_status()
+        names = [m["name"] for m in r.json().get("models", [])]
+        loaded = set()
+        try:
+            ps = await c.get(f"{base}/api/ps")
+            loaded = {m["name"] for m in ps.json().get("models", [])}
+        except Exception:
+            pass
+        sizes = {m["name"]: m.get("size") for m in r.json().get("models", [])}
+        return [Model(n, loaded=n in loaded, size_bytes=sizes.get(n)) for n in names]
+
+    async def health(self, c, base):
+        return (await c.get(f"{base}/api/version")).status_code == 200
+
+
+class LlamaCpp(ServerPlugin):
+    type, default_port = "llamacpp", 8080
+
+    async def probe(self, c, base):
+        r = await c.get(f"{base}/health")
+        return r.status_code == 200 and "status" in r.json() and (await c.get(f"{base}/props")).status_code == 200
+
+    async def health(self, c, base):
+        r = await c.get(f"{base}/health")
+        return r.status_code == 200
+
+
+class VLLM(ServerPlugin):
+    type, default_port = "vllm", 8000
+
+    async def probe(self, c, base):
+        r = await c.get(f"{base}/version")
+        return r.status_code == 200 and "version" in r.json() and (await c.get(f"{base}/health")).status_code == 200
+
+
+class OpenAICompat(ServerPlugin):
+    type = "openai"
+
+    async def probe(self, c, base):
+        r = await c.get(f"{base}/v1/models")
+        return r.status_code == 200 and isinstance(r.json().get("data"), list)
+
+
+class Whisper(ServerPlugin):
+    type, default_port = "whisper", 8000
+
+    async def probe(self, c, base):
+        r = await c.get(f"{base}/openapi.json")
+        return r.status_code == 200 and "/v1/audio/transcriptions" in r.json().get("paths", {})
+
+    async def list_models(self, c, base):
+        return [Model("whisper", loaded=True)]
+
+
+class Kokoro(ServerPlugin):
+    type, default_port = "tts", 8880
+
+    async def probe(self, c, base):
+        r = await c.get(f"{base}/openapi.json")
+        return r.status_code == 200 and "/v1/audio/speech" in r.json().get("paths", {})
+
+    async def list_models(self, c, base):
+        return [Model("tts", loaded=True)]
+
+
+class ComfyUI(ServerPlugin):
+    type, default_port = "comfyui", 8188
+
+    async def probe(self, c, base):
+        r = await c.get(f"{base}/system_stats")
+        return r.status_code == 200 and "system" in r.json()
+
+    async def list_models(self, c, base):
+        return [Model("comfyui", loaded=True)]
+
+    async def health(self, c, base):
+        return (await c.get(f"{base}/system_stats")).status_code == 200
+
+
+# order matters: specific before generic
+PLUGINS: list[ServerPlugin] = [Ollama(), LMStudio(), VLLM(), LlamaCpp(), ComfyUI(), Whisper(), Kokoro(), OpenAICompat()]
+DEFAULT_PORTS = {1234: "lmstudio", 11434: "ollama", 8080: "llamacpp", 8000: "vllm", 8880: "tts", 8188: "comfyui", 7997: "openai"}
+
+
+def by_type(t: str) -> ServerPlugin:
+    for p in PLUGINS:
+        if p.type == t:
+            return p
+    return OpenAICompat()
+
+
+async def fingerprint(c: httpx.AsyncClient, host: str, port: int) -> ProbeResult | None:
+    base = f"http://{host}:{port}"
+    for p in PLUGINS:
+        try:
+            if await p.probe(c, base):
+                return ProbeResult(p.type, await p.list_models(c, base))
+        except Exception:
+            continue
+    return None

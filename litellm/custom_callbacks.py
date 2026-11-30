@@ -1,0 +1,309 @@
+"""LiteLLM hook (API-Schicht): clear 503 when no device is online (F4.4), Wake-on-LAN wait (F5.2), request log for the UI.
+If the Melli control plane is unreachable, requests pass through to LiteLLM's own balancing."""
+import json
+import os
+import random
+import time as _time
+import uuid
+import asyncio
+from collections import defaultdict
+import httpx
+from fastapi import HTTPException
+from litellm.integrations.custom_logger import CustomLogger
+
+CP = os.environ.get("MELLI_CONTROL_URL", "http://host.docker.internal:8770")
+TOKEN = os.environ.get("MELLI_INTERNAL_TOKEN", "")
+H = {"x-melli-internal": TOKEN}
+CALLS = {"completion", "acompletion", "text_completion", "atext_completion", "anthropic_messages", "embeddings", "aembedding", "responses", "aresponses"}
+
+
+def estimate_tokens(data) -> int:
+    """~3.5 chars per token over all message text plus max_tokens (F4a step 1; exact tokenizer later)."""
+    n = 0
+    for m in data.get("messages") or []:
+        c = m.get("content")
+        n += len(c) if isinstance(c, str) else sum(len(p.get("text", "")) for p in (c or []) if isinstance(p, dict))
+    n += len(str(data.get("system") or ""))
+    return int(n / 3.5) + int(data.get("max_tokens") or 0)
+
+
+def in_window(window, hour):
+    if not window:
+        return True
+    a, b = window
+    return (a <= hour or hour < b) if a > b else (a <= hour < b)
+
+
+INFLIGHT = defaultdict(int)     # deployment id -> running requests (this proxy runs ONE worker)
+DEBUG_ONCE = {}
+WHY = {}                        # deployment id -> why it was chosen (candidates and ranks), consumed at dispatch
+ACTIVE = {}                     # call id -> (deployment id, t0)
+
+
+async def post_flow(payload):
+    """fire-and-forget: the UI flow must never slow down or break a request"""
+    try:
+        async with httpx.AsyncClient(timeout=2) as c:
+            await c.post(f"{CP}/internal/flow", json=payload, headers=H)
+    except Exception:
+        pass
+
+
+def apply_limits(data, r):
+    """Optional protection against runaway requests (set in the UI): a maximum wait per request and a cap on the answer length."""
+    lim = (r or {}).get("limits") or {}
+    try:
+        if lim.get("timeout_s"):
+            data["timeout"] = float(lim["timeout_s"])
+        cap = int(lim.get("max_tokens_cap") or 0)
+        if cap:
+            mt = data.get("max_tokens") or data.get("max_completion_tokens") or 0
+            if not mt or int(mt) > cap:
+                data["max_tokens"] = cap
+                data.pop("max_completion_tokens", None)
+    except Exception:
+        pass
+    return data
+
+
+def client_identity(data, user_api_key_dict):
+    """Who is asking: real IP (LiteLLM keeps it in metadata), User-Agent and an optional X-Melli-Client header."""
+    md = data.get("metadata") or {}
+    psr = data.get("proxy_server_request") or {}
+    hd = {k.lower(): v for k, v in (psr.get("headers") or {}).items()}
+    ip = md.get("requester_ip_address") or (hd.get("x-forwarded-for") or "").split(",")[0].strip() or hd.get("x-real-ip") or ""
+    return {"ip": ip, "ua": hd.get("user-agent", ""), "tag": hd.get("x-melli-client", ""),
+            "key_alias": getattr(user_api_key_dict, "key_alias", None) or getattr(user_api_key_dict, "user_id", None) or "",
+            "tools": bool(data.get("tools")), "max_tokens": data.get("max_tokens") or data.get("max_completion_tokens") or 0,
+            "msgs": len(data.get("messages") or []), "chars": sum(len(str(m.get("content", ""))) for m in (data.get("messages") or []) if isinstance(m, dict))}
+
+
+DEVOF = {}     # deployment id -> device name, filled whenever a deployment is seen
+
+
+def device_busy(device):
+    """Number of running requests on a device across ALL its models."""
+    return sum(n for did, n in INFLIGHT.items() if n and DEVOF.get(did) == device)
+
+
+def pick(deployments, need=0):
+    """Melli's own choice (the LiteLLM router in this version ignores `order`): best rank wins, ties go to the device with the
+    fewest running requests, then random. Rank comes from Melli (priority, loaded, strategy) via litellm_params.order."""
+    skipped = []
+    if need:
+        fits = [d for d in deployments if not (d.get("model_info") or {}).get("ctx") or (d.get("model_info") or {})["ctx"] >= need]
+        skipped = [d for d in deployments if d not in fits]
+        if fits:                                   # if NOTHING fits, keep everyone: the control plane's 413 message explains it better than a silent failure
+            deployments = fits
+    for d in deployments:
+        mi = d.get("model_info") or {}
+        if mi.get("id") and mi.get("device"):
+            DEVOF[mi["id"]] = mi["device"]
+    # A model that is not loaded yet makes the device load it first, which stalls everything already running there
+    # (a big model loading next to a busy one made the busy one time out). Prefer deployments that need no load.
+    risky = [d for d in deployments if not (d.get("model_info") or {}).get("loaded") and not (d.get("model_info") or {}).get("external")
+             and not (d.get("model_info") or {}).get("partner") and device_busy((d.get("model_info") or {}).get("device", "")) > 0]
+    safe = [d for d in deployments if d not in risky]
+    if risky and safe:
+        deployments = safe
+        skipped_load = [(d.get("model_info") or {}).get("device", "?") for d in risky]
+    else:
+        skipped_load = []
+    if len(deployments) <= 1:
+        if deployments and skipped_load:
+            WHY[(deployments[0].get("model_info") or {}).get("id", "")] = "Laden vermieden: " + ", ".join(skipped_load) + " ist beschäftigt und müsste das Modell erst laden"
+        if deployments and skipped:
+            WHY[(deployments[0].get("model_info") or {}).get("id", "")] = "übersprungen wegen Kontext: " + ", ".join(f"{(d.get('model_info') or {}).get('device', '?')} (Kontext {(d.get('model_info') or {}).get('ctx')} < {need} nötig)" for d in skipped)
+        return list(deployments)
+    def key(d):
+        return ((d.get("litellm_params") or {}).get("order", 999), INFLIGHT[(d.get("model_info") or {}).get("id", "")])
+    best = min(key(d) for d in deployments)
+    # same rank -> least busy; random among still-equal ones so idle devices are used evenly
+    top = [d for d in deployments if key(d) == best]
+    chosen = random.choice(top)
+    label = lambda d: f"{(d.get('model_info') or {}).get('device', '?')} (Rang {(d.get('litellm_params') or {}).get('order', '?')}, {INFLIGHT[(d.get('model_info') or {}).get('id', '')]} laufen)"
+    others = [label(d) for d in deployments if d is not chosen]
+    WHY[(chosen.get("model_info") or {}).get("id", "")] = f"gewählt: {label(chosen)}" + (f" · Alternativen: {', '.join(others[:4])}" if others else " · einzige Möglichkeit") + (" · Gleichstand, zufällig/abwechselnd" if len(top) > 1 else "") \
+        + (" · übersprungen wegen Kontext: " + ", ".join(f"{(d.get('model_info') or {}).get('device', '?')} (Kontext {(d.get('model_info') or {}).get('ctx')} < {need} nötig)" for d in skipped) if skipped else "") \
+        + (" · Laden vermieden: " + ", ".join(skipped_load) + " ist beschäftigt" if skipped_load else "")
+    return [chosen]
+
+
+class MelliHandler(CustomLogger):
+    async def async_filter_deployments(self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None):
+        try:
+            need = estimate_tokens({"messages": messages or [], "max_tokens": (request_kwargs or {}).get("max_tokens") or (request_kwargs or {}).get("max_completion_tokens") or 0})
+            return pick(healthy_deployments, need)
+        except Exception:
+            return healthy_deployments
+
+    def _dispatch(self, kwargs, where):
+        """A device has been chosen for this call: count it as running there and tell the UI. Idempotent per call id."""
+        try:
+            lp = kwargs.get("litellm_params") or {}
+            info = kwargs.get("model_info") or lp.get("model_info") or {}
+            cid = str(kwargs.get("litellm_call_id") or "")
+            if not DEBUG_ONCE.get(where):
+                DEBUG_ONCE[where] = True
+                print(f"[melli-hook] {where}: call_id={cid} keys={sorted(kwargs)[:14]} info_keys={sorted(info)[:8]} lp_keys={sorted(lp)[:8]}", flush=True)
+            did = info.get("id", "")
+            if not cid or not did or cid in ACTIVE:
+                return
+            md = kwargs.get("metadata") or lp.get("metadata") or kwargs.get("litellm_metadata") or {}     # where the metadata sits differs per hook
+            INFLIGHT[did] += 1
+            if info.get("device"):
+                DEVOF[did] = info["device"]
+            ACTIVE[cid] = (did, _time.time())
+            asyncio.create_task(post_flow({"kind": "dispatch", "id": cid, "device": info.get("device") or info.get("partner") or ("extern" if info.get("external") else ""),
+                                           "loaded": bool(info.get("loaded")), "deployment": did, "served": kwargs.get("model", ""), "external": bool(info.get("external")),
+                                           "reason": "Modell geladen" if info.get("loaded") else "Modell verfuegbar",
+                                           "decision": md.get("melli_reason", ""), "why": WHY.pop(did, "")}))
+        except Exception as ex:
+            print(f"[melli-hook] dispatch failed: {type(ex).__name__}: {ex}", flush=True)
+
+    async def async_pre_call_deployment_hook(self, kwargs, call_type):
+        self._dispatch(kwargs, "pre_call_deployment")
+        return None
+
+    async def async_log_pre_api_call(self, model, messages, kwargs):
+        self._dispatch(kwargs, "log_pre_api_call")
+
+    @staticmethod
+    def _usage(resp):
+        u = getattr(resp, "usage", None)
+        if u is None and isinstance(resp, dict):
+            u = resp.get("usage")
+        g = (lambda k: (u.get(k) if isinstance(u, dict) else getattr(u, k, None))) if u is not None else (lambda k: None)
+        pt = g("prompt_tokens") or g("input_tokens") or 0
+        ct = g("completion_tokens") or g("output_tokens") or 0
+        return int(pt or 0), int(ct or 0)
+
+    def _done(self, kwargs, ok, err="", resp=None, t0=None, t1=None):
+        cid = kwargs.get("litellm_call_id") or ""
+        d = ACTIVE.pop(cid, None)
+        if d:
+            INFLIGHT[d[0]] = max(0, INFLIGHT[d[0]] - 1)
+        for k in [k for k, v in ACTIVE.items() if _time.time() - v[1] > 900]:     # leaked entries (client vanished)
+            INFLIGHT[ACTIVE[k][0]] = max(0, INFLIGHT[ACTIVE[k][0]] - 1); ACTIVE.pop(k, None)
+        lp = kwargs.get("litellm_params") or {}
+        rid = cid or ((lp.get("metadata") or {}).get("melli_req")) or ""
+        info = lp.get("model_info") or {}
+        pt, ct = self._usage(resp)
+        dur = ttft = None
+        try:
+            if t0 and t1:
+                dur = int((t1 - t0).total_seconds() * 1000)
+                cs = kwargs.get("completion_start_time")
+                if cs and cs > t0:
+                    ttft = int((cs - t0).total_seconds() * 1000)
+        except Exception:
+            pass
+        md = lp.get("metadata") or {}      # the success/failure event still knows the client even where the start event did not (e.g. /v1/messages)
+        asyncio.create_task(post_flow({"kind": "end", "id": rid, "ok": ok, "error": err, "device": info.get("device", ""), "model": kwargs.get("model", ""),
+                                       "ip": md.get("requester_ip_address", "") or "", "ua": md.get("user_agent", "") or "",
+                                       "prompt_tokens": pt, "completion_tokens": ct, "duration_ms": dur, "ttft_ms": ttft}))
+
+    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self._done(kwargs, False, (str(kwargs.get("exception") or "") + " " + str(response_obj or ""))[:300], None, start_time, end_time)
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        model = data.get("model")
+        if not model or call_type not in {"completion", "acompletion", "text_completion", "atext_completion", "anthropic_messages", "embeddings", "aembedding", "responses", "aresponses"}:
+            return data
+        rid = str(data.get("litellm_call_id") or uuid.uuid4().hex[:10])    # same id LiteLLM hands to the later hooks
+        data.setdefault("metadata", {})["melli_req"] = rid
+        if not DEBUG_ONCE.get("req"):
+            DEBUG_ONCE["req"] = True
+            psr = data.get("proxy_server_request") or {}
+            hd = {k.lower(): v for k, v in (psr.get("headers") or {}).items()}
+            print(f"[melli-hook] request shape: data_keys={sorted(data)[:25]} psr_keys={sorted(psr)} header_keys={sorted(hd)} ua={hd.get('user-agent')!r} xff={hd.get('x-forwarded-for')!r} host={hd.get('host')!r} client={psr.get('client')!r} ip_fields={[ (k, str(v)[:40]) for k, v in data.items() if 'ip' in k.lower() or 'client' in k.lower() ]}", flush=True)
+        if not DEBUG_ONCE.get("start"):
+            DEBUG_ONCE["start"] = True
+            print(f"[melli-hook] ids at start: litellm_call_id={data.get('litellm_call_id')} rid={rid} keys={sorted(k for k in data if 'id' in k.lower())}", flush=True)
+        who = client_identity(data, user_api_key_dict)
+        if not DEBUG_ONCE.get("md"):
+            DEBUG_ONCE["md"] = True
+            print(f"[melli-hook] metadata keys={sorted((data.get('metadata') or {}))[:30]} ip={who['ip']!r} ua={who['ua']!r} tag={who['tag']!r}", flush=True)
+        asyncio.create_task(post_flow({"kind": "start", "id": rid, "model": model, "stream": bool(data.get("stream")), "client": who["key_alias"] or "client", **who}))
+        # F16: requests that arrive from a partner (key metadata) or carry hops are pinned to local devices, never forwarded again
+        import time as _t
+        meta = (getattr(user_api_key_dict, "metadata", None) or {})
+        hdrs = {k.lower(): v for k, v in ((data.get("proxy_server_request") or {}).get("headers") or {}).items()}
+        try:
+            hops = int(hdrs.get("x-melli-hops", 0))
+        except ValueError:
+            hops = 0
+        if meta.get("partner") or hops >= 1:
+            if hops > 1:
+                raise HTTPException(status_code=508, detail="Melli: zu viele Spruenge (Schleife verhindert)")
+            if meta.get("partner") and not in_window(meta.get("window"), _t.localtime().tm_hour):
+                raise HTTPException(status_code=403, detail="Melli: ausserhalb des freigegebenen Zeitfensters")
+            if not model.startswith("local/"):
+                data["model"] = model = "local/" + model
+        if model == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
+            try:
+                payload = {k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}
+                async with httpx.AsyncClient(timeout=5) as c:
+                    d = (await c.post(f"{CP}/internal/decide", content=json.dumps(payload, default=str), headers={**H, "content-type": "application/json"})).json()
+                if d.get("model"):
+                    data["model"] = model = d["model"]
+                    if d.get("fallbacks"):
+                        data["fallbacks"] = list(d["fallbacks"])          # LiteLLM tries these next if the chosen model fails
+                    data.setdefault("metadata", {})["melli_reason"] = d.get("reason", "")
+                else:
+                    raise HTTPException(status_code=503, detail="auto: kein Modell im Pool verfuegbar.")
+            except HTTPException:
+                raise
+            except Exception as ex:
+                print(f"[melli-hook] auto decision failed: {type(ex).__name__}: {ex}", flush=True)
+        try:
+            async with httpx.AsyncClient(timeout=5) as c:
+                r = (await c.get(f"{CP}/internal/route-check", params={"model": model, "need": estimate_tokens(data)}, headers=H)).json()
+                cs = r.get("context_short")
+                if cs and call_type in ("completion", "acompletion", "anthropic_messages"):
+                    extra = " (das Modell koennte mit groesserem Kontext neu geladen werden, das passiert noch nicht automatisch)" if cs.get("reload_possible") else ""
+                    raise HTTPException(status_code=413, detail=f"Anfrage braucht ca. {cs['need']} Token Kontext, verfuegbar sind {cs['have']}{extra}.")
+                apply_limits(data, r)
+                if r.get("alias_strategy") == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
+                    dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
+                    if dd.get("model"):
+                        data["model"] = dd["model"]
+                        data.setdefault("metadata", {})["melli_reason"] = dd.get("reason", "")
+                        if dd.get("fallbacks"):
+                            data["fallbacks"] = list(dd["fallbacks"])
+                        return data
+                local_only = bool((getattr(user_api_key_dict, "metadata", None) or {}).get("local_only"))
+                rule = r.get("rule", "lokal")
+                if local_only and rule == "extern":
+                    raise HTTPException(status_code=503, detail=f"Modell {model} ist nur extern verfuegbar; dieser Schluessel ist auf lokal beschraenkt.")
+                if local_only and (rule == "lokal-sonst-extern" or r.get("has_remote")) and not model.startswith("local/"):
+                    data["model"] = "local/" + model          # F9.6: only local deployments are candidates
+                if r.get("online") or not r.get("known"):
+                    return data
+                if rule != "lokal" and not local_only:
+                    return data                                # F9.3: local first (LiteLLM order), then external
+                if r.get("wake"):
+                    w = (await httpx.AsyncClient(timeout=130).post(f"{CP}/internal/wake", json={"model": model, "wait": 120}, headers=H)).json()
+                    if w.get("woke"):
+                        return data
+        except HTTPException:
+            raise                  # decisions of this hook (503) must never be swallowed
+        except Exception:
+            return data  # scheduler unreachable -> LiteLLM decides
+        names = ", ".join(r.get("offline") or ["unbekannt"])
+        verb = "ist" if len(r.get("offline") or []) <= 1 else "sind"
+        raise HTTPException(status_code=503, detail=f"Modell {model} liegt nur auf {names}, und der {verb} aus." if r.get("offline") else f"Modell {model} ist gerade nicht verfuegbar.")
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self._done(kwargs, True, "", response_obj, start_time, end_time)
+        try:
+            info = (kwargs.get("litellm_params", {}) or {}).get("model_info", {}) or {}
+            body = {"model": kwargs.get("model", ""), "device": info.get("device", ""), "reason": "loaded" if info.get("loaded") else "available",
+                    "external": not info.get("melli", False)}
+            async with httpx.AsyncClient(timeout=3) as c:
+                await c.post(f"{CP}/internal/log", json=body, headers=H)
+        except Exception:
+            pass
+
+
+proxy_handler_instance = MelliHandler()

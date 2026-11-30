@@ -1,0 +1,275 @@
+"""T23: alias `auto`. Rules first, then an optional small decision model with enforced JSON choice, sticky per conversation."""
+import hashlib, json, math, os, time
+import httpx
+
+STICKY: dict[str, tuple[str, float]] = {}
+_CENT: dict[tuple, dict] = {}          # (base_url, model) -> category centroids
+DATA = json.load(open(os.path.join(os.path.dirname(__file__), "auto_data.json"), encoding="utf8"))
+
+
+def _norm(v):
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
+async def embed(http, cfg, texts):
+    r = await http.post(cfg["base_url"].rstrip("/") + "/embeddings", json={"model": cfg["model"], "input": texts})
+    r.raise_for_status()
+    return [_norm(d["embedding"]) for d in r.json()["data"]]
+
+
+async def centroids(http, cfg):
+    k = (cfg["base_url"], cfg["model"])
+    if k not in _CENT:
+        cats = list(DATA["train"])
+        flat = [t for c in cats for t in DATA["train"][c]]
+        vs = await embed(http, cfg, flat)
+        out, i = {}, 0
+        for c in cats:
+            n = len(DATA["train"][c]); seg = vs[i:i + n]; i += n
+            out[c] = _norm([sum(x) / n for x in zip(*seg)])
+        _CENT[k] = out
+    return _CENT[k]
+
+
+async def classify(http, cfg, text):
+    """nearest-centroid on embeddings (the spec's fallback when a chat decision model is too slow/unreliable). -> (category, score)"""
+    cent = await centroids(http, cfg)
+    v = (await embed(http, cfg, [text]))[0]
+    sc = {c: sum(a * b for a, b in zip(v, m)) for c, m in cent.items()}
+    best = max(sc, key=sc.get)
+    return best, sc[best]
+
+
+import re
+NOT_CHAT = re.compile(r"embed|rerank|whisper|tts|comfy", re.I)
+
+
+def param_b(model_id: str) -> float | None:
+    """Billions of parameters from the model name (27b, 26b-a4b -> 26, e4b -> 4, 8b). LM Studio reports no size, the name is the best signal."""
+    m = re.search(r"(?<![\d.])(\d+(?:\.\d+)?)\s*b(?![a-z])", model_id.lower())
+    return float(m.group(1)) if m else None
+
+
+async def warmup(engine):
+    """Compute the category centroids in the background (and again if the embedding model changes), so no request ever pays for it."""
+    import asyncio
+    while True:
+        cfg = engine.s("decision_embedding")
+        if cfg and (cfg["base_url"], cfg["model"]) not in _CENT:
+            try:
+                async with httpx.AsyncClient(timeout=30) as c:
+                    await centroids(c, cfg)
+            except Exception:
+                pass                                           # the machine may be off; try again later
+        await asyncio.sleep(30)
+
+
+def tier_model(avail: list[dict], category: str, tiers: dict | None = None) -> str | None:
+    """klein/mittel/gross -> a concrete pool model by size (unknown size counts as middle). Loaded models win ties inside a tier."""
+    if not avail:
+        return None
+    if tiers and tiers.get(category):                      # explicit choice by the admin wins
+        names = {a["m"]: a for a in avail}
+        cand = [names[m] for m in tiers[category] if m in names]
+        if cand:
+            return max(cand, key=lambda a: (a["loaded"], a["priority"]))["m"]
+    known = [a for a in avail if a.get("size")]
+    unknown = [a for a in avail if not a.get("size")]
+    order = sorted(known, key=lambda a: a["size"])
+    mid = len(order) // 2
+    order = order[:mid] + unknown + order[mid:]          # unknown sizes sit in the middle
+    if category == "klein":
+        pick = order[:max(1, len(order) // 3)]
+    elif category == "gross":
+        pick = order[-max(1, len(order) // 3):]
+    else:
+        lo, hi = len(order) // 3, len(order) - len(order) // 3
+        pick = order[lo:hi] or order
+    return max(pick, key=lambda a: (a["loaded"], a["priority"]))["m"]
+STICKY_TTL = 3600
+
+
+def available_rows(engine) -> list[dict]:
+    rows = engine.db.q("""SELECT o.model_id m, o.loaded, o.size_bytes size, o.context_length ctx, o.loaded_context lctx, d.priority, d.display_name dn
+                          FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
+                          WHERE d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus')""")
+    out = []
+    for r in rows:
+        if NOT_CHAT.search(r["m"]):
+            continue                                        # embeddings, speech, image servers are never an `auto` target
+        if engine.is_bad(r["dn"], r["m"]):
+            continue                                        # a model that just failed on that machine is not offered again
+        r["size"] = param_b(r["m"]) or ((r["size"] or 0) / 0.6e9 or None)
+        out.append(r)
+    return out
+
+
+def best_per_model(rows: list[dict]) -> list[dict]:
+    best = {}
+    for r in rows:
+        b = best.get(r["m"])
+        if not b or (r["loaded"], r["priority"]) > (b["loaded"], b["priority"]):
+            best[r["m"]] = r
+    return list(best.values())
+
+
+def available(engine) -> list[dict]:
+    return best_per_model(available_rows(engine))
+
+
+OPTS = {"queue_weight": 0.5, "max_queue": 2, "overflow": True, "oversize_weight": 0.8, "undersize_weight": 3.0,
+        "perf_aware": True, "slow_s": 120, "max_fail_rate": 0.5, "min_calls": 3, "perf_hours": 24}
+
+
+def opts(engine) -> dict:
+    return {**OPTS, **(engine.s("auto_opts") or {})}
+
+
+def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | None = None):
+    """Pick a model for a size class WITH the current load in mind. cost = fit to the task + queue on the machine(s) holding it.
+    Too small a model costs more than too big a one; beyond `max_queue` running requests a machine gets a big penalty, so `auto` moves on.
+    -> (model, note)   note explains an evasion ('Wohnzimmer ausgelastet ...') or ''."""
+    o = opts(engine)
+    inflight = engine.flow.inflight()
+    models: dict[str, dict] = {}
+    for r in rows:
+        models.setdefault(r["m"], r)
+    uniq = list(models.values())
+    known = sorted([a for a in uniq if a.get("size")], key=lambda a: a["size"]); unknown = [a for a in uniq if not a.get("size")]
+    order = known[:len(known) // 2] + unknown + known[len(known) // 2:]
+    n = len(order); third = max(1, n // 3)
+    tier_idx = {a["m"]: (0 if i < third else 2 if i >= n - third else 1) for i, a in enumerate(order)}
+    cat_idx = {"klein": 0, "mittel": 1, "gross": 2}.get(category, 1)
+    explicit = [m for m in ((tiers or {}).get(category) or []) if m in models]
+    pool = [m for m in models if (m in explicit)] if explicit else list(models)
+    perf_note = ""
+    if o["perf_aware"]:
+        from . import calllog
+        perf = calllog.model_perf(engine, o["perf_hours"])
+        def worst(m):
+            st = [perf[(r["dn"], m)] for r in rows if r["m"] == m and (r["dn"], m) in perf and perf[(r["dn"], m)]["n"] >= o["min_calls"]]
+            return st
+        bad = {}
+        for m in pool:
+            st = worst(m)
+            if st and all(x["fail_rate"] >= o["max_fail_rate"] for x in st):
+                bad[m] = f"{m} fällt oft aus ({round(max(x['fail_rate'] for x in st) * 100)} % Fehler)"
+            elif st and all((x["p50_s"] or 0) >= o["slow_s"] for x in st):
+                bad[m] = f"{m} ist sehr langsam (typisch {round(min(x['p50_s'] for x in st))} s)"
+        if bad and len(bad) < len(pool):          # never leave nothing to choose from
+            pool = [m for m in pool if m not in bad]
+            perf_note = "übergangen: " + "; ".join(bad.values())
+    table = []
+    for m in pool:
+        devs = [r for r in rows if r["m"] == m]
+        fits = [r for r in devs if not r.get("lctx") or r["lctx"] >= f.get("tokens", 0)] or devs        # a machine whose loaded context is too small does not count
+        q = min(inflight.get(r["dn"], 0) for r in fits)
+        gap = tier_idx[m] - cat_idx
+        base = o["undersize_weight"] * (-gap) if gap < 0 else o["oversize_weight"] * gap
+        qcost = o["queue_weight"] * q + (10.0 if (o["overflow"] and q >= o["max_queue"]) else 0.0)
+        cost = base + qcost if o["overflow"] else base * 1000 + q      # evasion off: fit decides first, load only breaks ties between equally suitable models
+        table.append((cost, -max(r["priority"] for r in fits), q, m, base, fits[0]["dn"]))
+    if not table:
+        return None, ""
+    table.sort()
+    chosen = table[0]
+    ideal = min(table, key=lambda t: (t[4], t[1]))          # what would win if nobody were busy
+    note = ""
+    if ideal[3] != chosen[3]:
+        note = f"{ideal[5]} ausgelastet ({ideal[2]} laufen), weiche auf {chosen[5]} aus"
+    note = " · ".join(x for x in (note, perf_note) if x)
+    return chosen[3], note
+
+
+def convo_key(messages) -> str:
+    first = next((m for m in messages or [] if m.get("role") == "user"), {})
+    return hashlib.sha1(str(first.get("content"))[:500].encode()).hexdigest()
+
+
+def features(req: dict) -> dict:
+    msgs = req.get("messages") or []
+    txt = ""
+    img = False
+    for m in msgs:
+        c = m.get("content")
+        if isinstance(c, list):
+            for p in c:
+                if isinstance(p, dict):
+                    img = img or p.get("type") in ("image_url", "image")
+                    txt += p.get("text", "")
+        else:
+            txt += str(c or "")
+    last = next((m for m in reversed(msgs) if m.get("role") == "user"), {})
+    lc = last.get("content")
+    head = (lc if isinstance(lc, str) else " ".join(p.get("text", "") for p in lc or [] if isinstance(p, dict)))[:2000]  # ~500 tokens
+    return {"tokens": int(len(txt) / 3.5) + int(req.get("max_tokens") or 0), "image": img, "tools": bool(req.get("tools")),
+            "code": "```" in txt or "def " in txt, "head": head}
+
+
+def rule_choice(f: dict, avail: list[dict]) -> tuple[str | None, str]:
+    """clear cases decided without a model"""
+    if not avail:
+        return None, "kein Modell verfuegbar"
+    if f["tokens"] > 30000:
+        fits = [a for a in avail if (a["lctx"] or a["ctx"] or 0) >= f["tokens"]]
+        if fits:
+            return max(fits, key=lambda a: (a["lctx"] or a["ctx"] or 0))["m"], "Regel: ueber 30000 Token -> groesster Kontext"
+    return None, ""
+
+
+async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: bool = False, candidates: list[str] | None = None) -> dict:
+    t0 = time.time()
+    rows_all = available_rows(engine)
+    if candidates:
+        rows_all = [a for a in rows_all if a["m"] in candidates]  # an alias with strategy "auto": only its own models are in the race
+    avail = best_per_model(rows_all)
+    names = [a["m"] for a in avail]
+    key = convo_key(req.get("messages")) + ("|" + ",".join(sorted(candidates)) if candidates else "")
+    s = STICKY.get(key)
+    o = opts(engine); infl = engine.flow.inflight()
+    sticky_busy = bool(s) and o["overflow"] and all(infl.get(r["dn"], 0) >= o["max_queue"] for r in rows_all if r["m"] == s[0]) if s else False
+    if s and not dry and s[0] in names and time.time() - s[1] < STICKY_TTL and not sticky_busy:          # same conversation, same model (unless its machine is jammed)
+        return {"model": s[0], "reason": "gleiche Unterhaltung", "ms": 0}
+    f = features(req)
+    ready = [a for a in avail if a["loaded"]] or avail      # `auto` = the best of what is ready NOW; loading a model on someone's PC is not its call
+    ready_rows = [r for r in rows_all if r["loaded"]] or rows_all
+    choice, reason = rule_choice(f, ready)
+    if not choice:
+        choice, reason = rule_choice(f, avail)                # a request that no READY model can hold may still need a model that has to be loaded
+    emb = engine.s("decision_embedding")                                # {"model": "text-embedding-...", "base_url": "http://host:1234/v1"}
+    if not choice and emb and len(names) > 1:
+        try:
+            http = http or httpx.AsyncClient(timeout=float(engine.s("decision_timeout", 1.5)))
+            cat, score = await classify(http, emb, f["head"])
+            m, note = load_aware(engine, ready_rows, cat, f, engine.s("auto_tiers"))
+            if m:
+                choice, reason = m, f"Klassifikator: {cat} ({score:.2f})" + (f" · {note}" if note else "")
+        except Exception as ex:
+            reason = f"Klassifikator nicht erreichbar ({type(ex).__name__}), Strategie"
+    dm = engine.s("decision_model")                                     # {"model": "...", "base_url": "http://host:1234/v1"}
+    if not choice and dm and len(names) > 1:
+        try:
+            http = http or httpx.AsyncClient(timeout=float(engine.s("decision_timeout", 2.0)))
+            desc = engine.s("model_descriptions", {}) or {}
+            listing = "\n".join(f"- {n}: {desc.get(n, '')}" for n in names)
+            body = {"model": dm["model"], "max_tokens": 40, "temperature": 0,
+                    "messages": [{"role": "system", "content": "Waehle das beste Modell fuer die Anfrage. Verfuegbar:\n" + listing},
+                                 {"role": "user", "content": f"Eckdaten: Tokens={f['tokens']}, Code={f['code']}, Tools={f['tools']}, Bilder={f['image']}\nAnfrage: {f['head']}"}],
+                    "response_format": {"type": "json_schema", "json_schema": {"name": "pick", "strict": True, "schema": {
+                        "type": "object", "properties": {"model": {"type": "string", "enum": names}}, "required": ["model"]}}}}
+            r = await http.post(dm["base_url"].rstrip("/") + "/chat/completions", json=body)
+            pick = json.loads(r.json()["choices"][0]["message"]["content"])["model"]
+            if pick in names:
+                choice, reason = pick, "Entscheidungsmodell"
+        except Exception as ex:
+            reason = f"Entscheidungsmodell nicht erreichbar ({type(ex).__name__}), Regeln/Strategie"
+    if not choice and names:                                             # no classifier: still respect the load
+        m, note = load_aware(engine, ready_rows, "mittel", f, engine.s("auto_tiers"))
+        if m:
+            choice, reason = m, (reason or "Strategie Schnell: geladen vor Prioritaet") + (f" · {note}" if note else "")
+    if choice and not dry:                                   # a dry run must not remember anything
+        STICKY[key] = (choice, time.time())
+    # second choices: other ready models, so a failure of the first does not end the request
+    others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -a["priority"])) if a["m"] != choice]
+    return {"model": choice, "reason": reason, "fallbacks": others[:2], "ms": int((time.time() - t0) * 1000)}

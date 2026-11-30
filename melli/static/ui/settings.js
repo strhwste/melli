@@ -1,0 +1,304 @@
+import { useEffect, useState } from 'preact/hooks';
+import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
+import { Addresses, PhoneSignIn, PasswordForm, SshGuide, ShareGuide } from './access.js';
+
+/* Settings live inside the app now (no more hidden classic page). Every section saves on its own and says so. */
+
+const nf = new Intl.NumberFormat('de-DE');
+const Field = ({ label, hint, children }) => html`<label class="field"><span class="fl">${label}</span>${children}${hint ? html`<span class="dim fh">${hint}</span>` : ''}</label>`;
+const Section = ({ title, sub, children, actions }) => html`<div class="card sec"><div class="row" style="align-items:flex-start"><div class="sp"><h3>${title}</h3>${sub ? html`<p class="dim" style="margin:2px 0 0">${sub}</p>` : ''}</div>${actions || ''}</div><div class="secb">${children}</div></div>`;
+const errMsg = (e) => toast(e.message || 'Fehler');
+
+function useLoad(fn, deps = []) {
+  const [v, setV] = useState(null);
+  const load = async () => { try { setV(await fn()); } catch (e) { if (e.message !== 'login') errMsg(e); } };
+  useEffect(() => { load(); }, deps);
+  return [v, load, setV];
+}
+
+/* ---------------------------------------------------------------- Allgemein */
+function General({ client, demo, setDemo, logout, openExplain, reload }) {
+  const [show, setShow] = useState(false), key = client.api_key || '';
+  const [net] = useLoad(() => api('/api/network'));
+  const secure = window.isSecureContext;
+  return html`<div class="stack">
+    <${Section} title="Adressen" sub="Unter diesen Adressen erreichst du Melli und die Schnittstelle für deine Tools. Zum Kopieren antippen, mit „QR“ ans Handy.">
+      <${Addresses} net=${net} client=${client}/><//>
+    <${Section} title="Auf dem Handy anmelden" sub="Statt das Passwort auf dem kleinen Bildschirm abzutippen."><${PhoneSignIn} net=${net}/><//>
+    <${Section} title="Schlüssel für deine Tools" sub="Trage in OpenCode, Claude Code & Co. die Adresse oben und diesen Schlüssel ein. Weitere Schlüssel (je Tool oder Person) legst du unter „Zugang“ an.">
+      <div class="kv"><span class="dim">Standard-Schlüssel</span><code class="mono">${key ? (show ? key : key.slice(0, 7) + '••••••••••') : 'wird erzeugt …'}</code><button class="btn sm" onClick=${() => setShow(!show)}><${Icon} name=${show ? 'eye-off' : 'eye'} size=${13}/></button><button class="btn sm" onClick=${() => copy(key, 'Schlüssel kopiert')}><${Icon} name="copy" size=${13}/></button>
+        <button class="btn sm" onClick=${async () => { if (!confirm('Neuen Standard-Schlüssel erzeugen? Tools mit dem alten Schlüssel verlieren den Zugang, bis du den neuen einträgst.')) return; try { await api('/api/keys/default/rotate', { method: 'POST' }); toast('Neuer Schlüssel erzeugt'); reload(); } catch (e) { toast(e.message); } }}><${Icon} name="refresh-cw" size=${13}/> Neu erzeugen</button></div><//>
+    <${Section} title="Passwort ändern" sub="Das Passwort für diese Oberfläche."><${PasswordForm}/><//>
+    <${Section} title="Als App installieren" sub="Melli lässt sich wie eine App auf den Startbildschirm legen.">
+      <div class="dim"><b>iPhone/iPad:</b> Teilen-Symbol → „Zum Home-Bildschirm“. <b>Android/Chrome:</b> Menü → „App installieren“.</div>
+      ${secure ? html`<div class="pill ok" style="margin-top:10px"><${Icon} name="lock" size=${12}/> Diese Seite ist über https geöffnet, die Installation ist möglich.</div>` : html`<div class="attn busy" style="margin:12px 0 0"><${Icon} name="lock" size=${20}/><div class="sp"><b>Diese Seite ist gerade ohne https geöffnet</b><div class="dim">Android und Chrome bieten die Installation nur über eine sichere Adresse an. Öffne Melli über die https-Adresse oben (Tailscale). Das iPhone legt die Seite auch ohne https mit Icon ab.</div></div></div>`}<//>
+    <${Section} title="Über Melli">
+      <div class="row" style="align-items:flex-start;gap:16px"><img src="/static/icons/icon-192.png" alt="" style="width:64px;height:64px;border-radius:14px;flex:none"/><div class="sp" style="line-height:1.6"><b>Warum „Melli“?</b> Benannt nach <b>Melli Beese</b> (1886–1925), der ersten Frau in Deutschland mit Flugzeugführerschein (1911), die später eine eigene Flugschule gründete. Wie eine Pilotin bringt Melli jede Anfrage sicher ans Ziel, und das Logo ist ihre <b>Rumpler Taube</b> von oben, mit den Maschinen deines Pools an Flügelspitzen und Heck. Als Abkürzung: <i>Multi-Endpoint LLM Load Interface</i>. Der Verbund heißt <b>Stinson</b>, nach Katherine Stinson, die 1913 als erste Frau Post flog, so wie dort Anfragen zwischen Instanzen hin und her fliegen.</div></div><//>
+    <${Section} title="Anderes">
+      <div class="row"><button class="btn" onClick=${openExplain}><${Icon} name="circle-help"/> Wie entscheidet Melli?</button>
+        <label class="dim row" style="gap:6px"><input type="checkbox" checked=${demo} onChange=${(e) => setDemo(e.target.checked)}/> Demo-Anfragen zeigen (nur zur Ansicht)</label><span class="sp"></span>
+        <button class="btn danger" onClick=${logout}><${Icon} name="log-out"/> Abmelden</button></div><//></div>`;
+}
+
+/* ---------------------------------------------------------------- Netz */
+function Network({ reload }) {
+  const [s, load] = useLoad(() => api('/api/settings'));
+  const [f, setF] = useState(null);
+  useEffect(() => { if (s) setF({ subnet: s.subnet || '', extra_ports: (s.extra_ports || []).join(', '), auto_accept: !!s.auto_accept, arp_poke: s.arp_poke !== false, scan_interval: s.scan_interval || 60, health_s: s.health_s || 10 }); }, [s]);
+  if (!f) return html`<div class="dim">Lade …</div>`;
+  const save = async () => {
+    try {
+      await api('/api/settings', { method: 'PUT', body: { subnet: f.subnet || null, extra_ports: f.extra_ports.split(',').map((x) => x.trim()).filter(Boolean).map(Number).filter((n) => n > 0 && n < 65536), auto_accept: f.auto_accept, arp_poke: f.arp_poke, scan_interval: +f.scan_interval || 60, health_s: +f.health_s || 10 } });
+      toast('Gespeichert'); load();
+    } catch (e) { errMsg(e); }
+  };
+  return html`<div class="stack"><${Section} title="Netz und Suche" sub="Wo und wie oft Melli nach Maschinen mit LM Studio, Ollama, llama.cpp oder vLLM sucht.">
+    <div class="fgrid">
+      <${Field} label="Subnetz" hint="Leer = automatisch das Netz dieses Rechners. Beispiel: 192.168.178.0/24"><input value=${f.subnet} onInput=${(e) => setF({ ...f, subnet: e.target.value })} placeholder="192.168.178.0/24"/><//>
+      <${Field} label="Zusätzliche Ports" hint="Standard: 1234, 11434, 8080, 8000, 8880, 8188. Weitere kommagetrennt."><input value=${f.extra_ports} onInput=${(e) => setF({ ...f, extra_ports: e.target.value })} placeholder="9000, 5000"/><//>
+      <${Field} label="Suche alle … Sekunden"><input type="number" min="15" value=${f.scan_interval} onInput=${(e) => setF({ ...f, scan_interval: e.target.value })}/><//>
+      <${Field} label="Erreichbarkeit prüfen alle … Sekunden" hint="Wie schnell ein ausgeschalteter Rechner auffällt."><input type="number" min="3" value=${f.health_s} onInput=${(e) => setF({ ...f, health_s: e.target.value })}/><//></div>
+    <label class="row" style="gap:8px;margin:10px 0"><input type="checkbox" checked=${f.arp_poke} onChange=${(e) => setF({ ...f, arp_poke: e.target.checked })}/> Netz leicht anstupsen (füllt die ARP-Tabelle, kein Port-Scan)</label>
+    <label class="row" style="gap:8px"><input type="checkbox" checked=${f.auto_accept} onChange=${(e) => setF({ ...f, auto_accept: e.target.checked })}/> <span>Neue Maschinen <b>automatisch aufnehmen</b> <span class="dim">(nur in einem Netz, dem du vertraust)</span></span></label>
+    <div class="row" style="margin-top:14px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button><button class="btn" onClick=${async () => { toast('Netz wird geprüft …'); await api('/api/scan', { method: 'POST' }); reload(); }}><${Icon} name="radar"/> Jetzt suchen</button></div><//></div>`;
+}
+
+/* ---------------------------------------------------------------- Zugang: Clients + Schlüssel */
+function Access() {
+  const [clients, loadC] = useLoad(() => api('/api/clients'));
+  const [keys, loadK] = useLoad(() => api('/api/keys'));
+  const [s, loadS] = useLoad(() => api('/api/settings'));
+  const [newKey, setNewKey] = useState(null), [alias, setAlias] = useState(''), [local, setLocal] = useState(false), [pat, setPat] = useState(null);
+  useEffect(() => { if (s && pat === null) setPat((s.app_patterns || []).map((p) => p.join(' => ')).join('\n')); }, [s]);
+  const rename = async (c, name) => { try { await api('/api/clients/' + encodeURIComponent(c.ip), { method: 'PUT', body: { name, note: c.note || '' } }); toast('Name gespeichert'); loadC(); } catch (e) { errMsg(e); } };
+  const create = async () => { try { const r = await api('/api/keys', { method: 'POST', body: { alias: alias || 'client', local_only: local } }); setNewKey(r.key); setAlias(''); loadK(); } catch (e) { errMsg(e); } };
+  const del = async (k) => { if (!confirm(`Schlüssel „${k.alias || k.token}“ löschen? Tools, die ihn nutzen, verlieren den Zugang.`)) return; try { await api('/api/keys/' + encodeURIComponent(k.id), { method: 'DELETE' }); toast('Schlüssel gelöscht'); loadK(); } catch (e) { errMsg(e); } };
+  const savePat = async () => {
+    const list = pat.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => l.split('=>').map((x) => x.trim()));
+    if (list.some((p) => p.length !== 2 || !p[0] || !p[1])) return toast('Jede Zeile: muster => Name');
+    try { await api('/api/settings', { method: 'PUT', body: { app_patterns: list } }); toast('Gespeichert'); loadS(); } catch (e) { errMsg(e); }
+  };
+  return html`<div class="stack">
+    <${Section} title="Wer fragt" sub="Melli erkennt Absender an der IP-Adresse. Gib einer IP einen Namen, dann erscheint er in Fluss, Protokoll und Statistik.">
+      <div style="overflow-x:auto"><table class="tbl"><thead><tr><th>IP</th><th>Name</th><th>erkannte Apps</th><th class="r">Anfragen</th><th>zuletzt</th></tr></thead><tbody>
+        ${(clients || []).map((c) => html`<tr key=${c.ip}><td class="mono">${c.ip}</td><td><input defaultValue=${c.name} placeholder="Name vergeben" style="min-width:150px" onChange=${(e) => rename(c, e.target.value)}/></td>
+          <td>${[...new Set(c.apps)].map((a) => html`<span class="pill acc" key=${a} style="margin-right:4px">${a}</span>`)}</td><td class="r mono">${nf.format(c.calls)}</td><td class="mono dim">${c.last ? fmtTime(c.last) : '–'}</td></tr>`)}
+        ${clients && !clients.length ? html`<tr><td colspan="5" class="empty">Noch kein Client hat Melli genutzt.</td></tr>` : ''}</tbody></table></div><//>
+    <${Section} title="Apps erkennen" sub="Aus dem User-Agent. Pro Zeile: Suchmuster (regulärer Ausdruck, Kleinbuchstaben) => Name. Von oben nach unten, die erste passende Zeile gewinnt. Tools können ihren Namen auch selbst mit dem Header X-Melli-Client mitschicken, der hat immer Vorrang.">
+      <textarea rows="8" class="mono" style="width:100%" value=${pat ?? ''} onInput=${(e) => setPat(e.target.value)} placeholder="opencode => OpenCode"></textarea>
+      <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${savePat}><${Icon} name="save"/> Speichern</button><button class="btn ghost" onClick=${() => { setPat(''); api('/api/settings', { method: 'PUT', body: { app_patterns: null } }).then(() => { loadS(); toast('Zurückgesetzt'); }); }}>Auf Standard zurücksetzen</button></div><//>
+    <${Section} title="API-Schlüssel" sub="Jedes Tool oder jede Person kann einen eigenen Schlüssel haben. Ein Schlüssel „nur lokal“ verlässt nie das Heimnetz, auch wenn ein Modell einen externen Anbieter nutzt.">
+      <div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Name</th><th>Schlüssel</th><th>Art</th><th>angelegt</th><th></th></tr></thead><tbody>
+        ${(keys || []).map((k) => html`<tr key=${k.id}><td><b>${k.alias || '–'}</b></td><td class="mono dim">${k.token || '••••'}</td><td>${k.local_only ? html`<span class="pill ok"><${Icon} name="shield" size=${12}/> nur lokal</span>` : html`<span class="pill">normal</span>`}</td><td class="mono dim">${k.created ? new Date(k.created).toLocaleDateString('de-DE') : '–'}</td>
+          <td class="r"><button class="btn sm danger" onClick=${() => del(k)} aria-label="Schlüssel löschen"><${Icon} name="trash-2" size=${13}/></button></td></tr>`)}
+        ${keys && !keys.length ? html`<tr><td colspan="5" class="empty">Keine Schlüssel.</td></tr>` : ''}</tbody></table></div>
+      <div class="row" style="margin-top:12px"><input placeholder="Name, z. B. hermes-desktop" value=${alias} onInput=${(e) => setAlias(e.target.value)}/><label class="row" style="gap:6px"><input type="checkbox" checked=${local} onChange=${(e) => setLocal(e.target.checked)}/> nur lokal</label><button class="btn pri" onClick=${create}><${Icon} name="key-round"/> Schlüssel anlegen</button></div>
+      ${newKey ? html`<div class="attn" style="margin:12px 0 0"><${Icon} name="key-round" size=${20}/><div class="sp"><b>Neuer Schlüssel, nur jetzt sichtbar</b><div class="mono" style="word-break:break-all">${newKey}</div></div><button class="btn" onClick=${() => copy(newKey, 'Schlüssel kopiert')}><${Icon} name="copy" size=${14}/> Kopieren</button></div>` : ''}
+      <p class="dim" style="margin:10px 0 0">Schlüssel tauschen: neuen anlegen, im Tool eintragen, den alten löschen.</p><//></div>`;
+}
+
+/* ---------------------------------------------------------------- Modelle & Routing */
+const STRATS = [['schnell', 'Schnell'], ['sparsam', 'Sparsam'], ['qualitaet', 'Qualität'], ['fest', 'Feste Reihenfolge'], ['last', 'Lastverteilung'], ['auto', 'Automatisch (nach Anfrage)']];
+
+/* What the chosen strategy means, in plain words, and what it would pick with the machines that are online right now. */
+function StrategyPanel({ strategy, models }) {
+  const [p, setP] = useState(null);
+  useEffect(() => { let dead = false; setP(null); api(`/api/strategies/preview?strategy=${strategy}&models=${encodeURIComponent(models)}`).then((r) => { if (!dead) setP(r); }).catch(() => {}); return () => { dead = true; }; }, [strategy, models]);
+  if (!p) return html`<div class="dim" style="padding:10px 0">Lade Vorschau …</div>`;
+  return html`<div class="card" style="background:var(--bg);margin:6px 0 14px"><div class="row" style="align-items:flex-start;gap:20px;flex-wrap:wrap">
+    <div class="sp" style="min-width:240px"><b>${p.info.name}</b><div class="dim">${p.info.short}</div>
+      <ul style="margin:8px 0 6px;padding-left:18px">${p.info.how.map((h) => html`<li key=${h}>${h}</li>`)}</ul><div class="dim" style="font-size:12px"><b>Wann sinnvoll:</b> ${p.info.when}</div></div>
+    <div style="min-width:280px;flex:1.3"><div class="dim" style="font-size:12px;margin-bottom:6px">Vorschau: was jetzt gewählt würde${p.note ? ' · ' + p.note : ''}</div>
+      ${p.rows.length ? html`<table class="tbl"><tbody>${p.rows.slice(0, 6).map((r) => html`<tr key=${r.rank + r.device + r.model}><td class="mono">${r.rank === 1 ? html`<span class="pill ok">1 · gewählt</span>` : r.rank}</td><td><b>${shortModel(r.model)}</b> <span class="dim">auf</span> ${r.device}${r.hardware ? html` <span class="pill">${r.hardware}</span>` : ''}<div class="dim" style="font-size:12px">${r.why}</div></td></tr>`)}</tbody></table>`
+        : html`<div class="dim">Gerade ist kein passendes Modell online.</div>`}
+      ${p.tiers ? html`<div class="dim" style="margin-top:10px;font-size:12px">So würde eingeordnet: ${['klein', 'mittel', 'gross'].map((k) => html`<span class="pill" key=${k} style="margin:2px 6px 2px 0">${{ klein: 'kleine Frage', mittel: 'mittlere Aufgabe', gross: 'schwere Aufgabe' }[k]} → ${p.tiers[k] ? shortModel(p.tiers[k]) : '–'}</span>`)}</div>` : ''}</div></div></div>`;
+}
+function Routing({ models }) {
+  const [aliases, loadA] = useLoad(() => api('/api/aliases'));
+  const [s, loadS] = useLoad(() => api('/api/settings'));
+  const [rows, setRows] = useState(null), [ev, setEv] = useState(null), [emb, setEmb] = useState(null), [tiers, setTiers] = useState(null), [open, setOpen] = useState(null);
+  useEffect(() => { if (aliases) setRows(aliases.map((a) => ({ ...a, models: a.models.join(', ') }))); }, [aliases]);
+  useEffect(() => { if (s && emb === null) { setEmb(s.decision_embedding || { model: '', base_url: '' }); setTiers(s.auto_tiers || { klein: [], mittel: [], gross: [] }); } }, [s]);
+  if (!rows || !s || !emb) return html`<div class="dim">Lade …</div>`;
+  const saveAliases = async () => { try { await api('/api/aliases', { method: 'PUT', body: rows.filter((r) => r.name.trim()).map((r) => ({ name: r.name.trim(), models: r.models.split(',').map((x) => x.trim()).filter(Boolean), strategy: r.strategy || 'schnell' })) }); toast('Aliase gespeichert'); loadA(); } catch (e) { errMsg(e); } };
+  const saveAuto = async () => { try { await api('/api/settings', { method: 'PUT', body: { decision_embedding: emb.model && emb.base_url ? emb : null, auto_tiers: tiers } }); toast('Gespeichert'); loadS(); } catch (e) { errMsg(e); } };
+  const evaluate = async () => { setEv('…'); try { setEv(await api('/api/auto/evaluate', { method: 'POST' })); } catch (e) { setEv(null); errMsg(e); } };
+  const names = (models || []).map((m) => m.model);
+  const tier = (k, lbl) => html`<${Field} label=${lbl}><input value=${(tiers[k] || []).join(', ')} onInput=${(e) => setTiers({ ...tiers, [k]: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) })} placeholder="leer = Melli wählt nach Modellgröße" list="modelnames"/><//>`;
+  return html`<div class="stack"><datalist id="modelnames">${names.map((n) => html`<option value=${n} key=${n}/>`)}</datalist>
+    <${Section} title="Standard-Strategie" sub="Wie Melli unter mehreren passenden Maschinen wählt. Je Alias lässt sich das überschreiben.">
+      <div class="row"><select value=${s.strategy_default || 'schnell'} onChange=${async (e) => { try { await api('/api/settings', { method: 'PUT', body: { strategy_default: e.target.value } }); toast('Gespeichert'); loadS(); } catch (x) { errMsg(x); } }}>${STRATS.map(([k, l]) => html`<option value=${k} key=${k}>${l}</option>`)}</select></div><${StrategyPanel} strategy=${s.strategy_default || 'schnell'} models=""/><//>
+    <${Section} title="Aliase" sub="Ein Name wie „coder“ verweist auf eine geordnete Liste echter Modelle auf verschiedenen Maschinen." actions=${html`<button class="btn" onClick=${() => setRows([...rows, { name: '', models: '', strategy: 'schnell' }])}><${Icon} name="plus"/> Alias</button>`}>
+      ${rows.map((r, i) => html`<div class="row" style="margin-bottom:8px" key=${i}><input placeholder="Name" value=${r.name} style="width:140px" onInput=${(e) => { const n = [...rows]; n[i] = { ...r, name: e.target.value }; setRows(n); }}/>
+        <input placeholder="Modell 1, Modell 2, …" value=${r.models} class="sp" style="min-width:200px" list="modelnames" onInput=${(e) => { const n = [...rows]; n[i] = { ...r, models: e.target.value }; setRows(n); }}/>
+        <select value=${r.strategy || 'schnell'} onChange=${(e) => { const n = [...rows]; n[i] = { ...r, strategy: e.target.value }; setRows(n); }}>${STRATS.map(([k, l]) => html`<option value=${k} key=${k}>${l}</option>`)}</select>
+        <button class="btn sm" onClick=${() => setOpen(open === i ? null : i)} aria-expanded=${open === i}>${open === i ? 'Erklärung zu' : 'Erklärung'}</button>
+        <button class="btn sm danger" onClick=${() => setRows(rows.filter((_, j) => j !== i))} aria-label="Alias entfernen"><${Icon} name="trash-2" size=${13}/></button></div>${open === i ? html`<${StrategyPanel} strategy=${r.strategy || 'schnell'} models=${r.models.split(',').map((x) => x.trim()).filter(Boolean).join(',')}/>` : ''}`)}
+      ${rows.length ? '' : html`<div class="dim">Noch kein Alias.</div>`}<div class="row" style="margin-top:10px"><button class="btn pri" onClick=${saveAliases}><${Icon} name="save"/> Aliase speichern</button></div><//>
+    <${AutoTuning} s=${s} reload=${loadS}/>
+    <${Section} title="Automatische Modellwahl (auto)" sub="Der Name „auto“ lässt Melli das Modell aus der Anfrage wählen: kleine Fragen ans kleine Modell, Code ans große. Dafür braucht es ein kleines Embedding-Modell auf irgendeiner Maschine (z. B. nomic-embed), das ist schnell (rund 100 ms).">
+      <div class="fgrid"><${Field} label="Embedding-Modell"><input value=${emb.model} onInput=${(e) => setEmb({ ...emb, model: e.target.value })} placeholder="text-embedding-nomic-embed-text-v1.5" list="modelnames"/><//>
+        <${Field} label="Adresse des Servers"><input value=${emb.base_url} onInput=${(e) => setEmb({ ...emb, base_url: e.target.value })} placeholder="http://192.168.178.175:1234/v1"/><//></div>
+      <h4 style="margin:14px 0 6px">Feste Zuordnung (optional)</h4><div class="fgrid">${tier('klein', 'Kleine Aufgaben')}${tier('mittel', 'Mittlere Aufgaben')}${tier('gross', 'Schwere Aufgaben')}</div>
+      <div class="row" style="margin-top:12px"><button class="btn pri" onClick=${saveAuto}><${Icon} name="save"/> Speichern</button><button class="btn" disabled=${!emb.model} onClick=${evaluate}><${Icon} name="check"/> Trefferquote prüfen</button></div>
+      ${ev === '…' ? html`<div class="dim" style="margin-top:8px">Prüfe …</div>` : ev ? html`<div class="attn ${ev.accuracy >= .8 ? '' : 'busy'}" style="margin:12px 0 0"><${Icon} name=${ev.accuracy >= .8 ? 'circle-check' : 'triangle-alert'} size=${20}/><div class="sp"><b>${Math.round(ev.accuracy * 100)} % richtig</b> bei ${ev.n} Testsätzen, Median ${ev.median_ms} ms<div class="dim">Ziel: mindestens 80 %. ${ev.rows.filter((r) => r.expected !== r.got).map((r) => `„${r.text.slice(0, 40)}“ → ${r.got} statt ${r.expected}`).join(' · ')}</div></div></div>` : ''}<//></div>`;
+}
+
+/* Fine-tuning of `auto` and protection against jams: everything here is optional and explained. */
+const FIT = { strikt: { undersize_weight: 5, oversize_weight: 1.5, label: 'Strikt: kleine Aufgaben nur an kleine, schwere nur an große Modelle' }, ausgewogen: { undersize_weight: 3, oversize_weight: 0.8, label: 'Ausgewogen (empfohlen)' }, tempo: { undersize_weight: 1.5, oversize_weight: 0.3, label: 'Tempo zuerst: nimm, was gerade frei ist' } };
+function AutoTuning({ s, reload }) {
+  const o = { max_queue: 2, overflow: true, undersize_weight: 3, oversize_weight: 0.8, perf_aware: true, slow_s: 120, max_fail_rate: 0.5, ...(s.auto_opts || {}) }, lim = s.request_limits || {};
+  const fitKey = Object.entries(FIT).find(([, v]) => v.undersize_weight === o.undersize_weight)?.[0] || 'ausgewogen';
+  const [f, setF] = useState({ max_queue: o.max_queue, overflow: o.overflow !== false, fit: fitKey, perf: o.perf_aware !== false, slow_s: o.slow_s, fail_pct: Math.round(o.max_fail_rate * 100), timeout_s: lim.timeout_s || '', cap: lim.max_tokens_cap || '' });
+  const save = async () => {
+    try {
+      await api('/api/settings', { method: 'PUT', body: { auto_opts: { max_queue: Math.max(1, +f.max_queue || 2), overflow: f.overflow, perf_aware: f.perf, slow_s: Math.max(10, +f.slow_s || 120), max_fail_rate: Math.min(1, Math.max(0.1, (+f.fail_pct || 50) / 100)), undersize_weight: FIT[f.fit].undersize_weight, oversize_weight: FIT[f.fit].oversize_weight },
+        request_limits: { timeout_s: +f.timeout_s || null, max_tokens_cap: +f.cap || null } } });
+      toast('Gespeichert'); reload();
+    } catch (e) { errMsg(e); }
+  };
+  return html`<${Section} title="Auslastung und Schutz vor Stau" sub="Große Anfragen (zum Beispiel von Agenten mit 60.000 Token Kontext) belegen eine Maschine minutenlang, und LM Studio arbeitet sie nacheinander ab. Damit sich nichts staut, kann die Automatik ausweichen.">
+    <div class="fgrid">
+      <label class="field"><span class="fl">Ab wie vielen laufenden Anfragen gilt eine Maschine als voll?</span><input type="number" min="1" max="20" value=${f.max_queue} onInput=${(e) => setF({ ...f, max_queue: e.target.value })}/><span class="dim fh">Dann bekommt sie von „auto“ keine weiteren Anfragen, solange ein anderes bereites Modell frei ist.</span></label>
+      <label class="field"><span class="fl">Wie wichtig ist die passende Modellgröße?</span><select value=${f.fit} onChange=${(e) => setF({ ...f, fit: e.target.value })}>${Object.entries(FIT).map(([k, v]) => html`<option value=${k} key=${k}>${v.label}</option>`)}</select></label></div>
+    <label class="row" style="gap:8px;margin:12px 0"><input type="checkbox" checked=${f.overflow} onChange=${(e) => setF({ ...f, overflow: e.target.checked })}/> <span>Bei Stau auf ein <b>anderes bereites Modell ausweichen</b> <span class="dim">(kann ein kleineres sein: schneller, aber weniger stark. In „Wer stand zur Wahl“ steht immer, warum.)</span></span></label>
+    <label class="row" style="gap:8px;margin:12px 0"><input type="checkbox" checked=${f.perf} onChange=${(e) => setF({ ...f, perf: e.target.checked })}/> <span>Modelle <b>meiden, die oft ausfallen oder sehr lange brauchen</b> <span class="dim">(Melli misst das an den letzten 24 Stunden echter Anfragen, in „Wer stand zur Wahl“ steht, wer übergangen wurde.)</span></span></label>
+    ${f.perf ? html`<div class="fgrid"><label class="field"><span class="fl">Als „sehr langsam“ gilt ab (Sekunden pro Antwort)</span><input type="number" min="10" value=${f.slow_s} onInput=${(e) => setF({ ...f, slow_s: e.target.value })}/></label>
+      <label class="field"><span class="fl">Als „fällt oft aus“ gilt ab (% Fehler)</span><input type="number" min="10" max="100" value=${f.fail_pct} onInput=${(e) => setF({ ...f, fail_pct: e.target.value })}/><span class="dim fh">Erst ab drei Anfragen, und nur wenn es noch eine Alternative gibt.</span></label></div>` : ''}
+    <h4 style="margin:16px 0 8px">Schutz vor endlosen Anfragen <span class="pill">optional</span></h4>
+    <div class="fgrid"><label class="field"><span class="fl">Maximale Wartezeit je Anfrage (Sekunden)</span><input type="number" min="10" placeholder="leer = 600" value=${f.timeout_s} onInput=${(e) => setF({ ...f, timeout_s: e.target.value })}/><span class="dim fh">Danach bricht die Anfrage mit einem Fehler ab, statt die Maschine stundenlang zu blockieren.</span></label>
+      <label class="field"><span class="fl">Antwortlänge begrenzen auf (Token)</span><input type="number" min="256" placeholder="leer = nicht begrenzen" value=${f.cap} onInput=${(e) => setF({ ...f, cap: e.target.value })}/><span class="dim fh">Gegen Denkmodelle, die ohne Limit endlos weiterschreiben. Gilt für alle Anfragen über Melli.</span></label></div>
+    <div class="row" style="margin-top:14px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div><//>`;
+}
+
+/* ---------------------------------------------------------------- Externe Anbieter */
+function Providers() {
+  const [list, load] = useLoad(() => api('/api/externals'));
+  const [f, setF] = useState({ name: '', litellm_model: '', api_base: '', api_key: '', rule: 'lokal-sonst-extern' });
+  const save = async () => { if (!f.name || !f.litellm_model) return toast('Name und Modell eintragen'); try { await api('/api/externals/' + encodeURIComponent(f.name), { method: 'PUT', body: { litellm_model: f.litellm_model, api_base: f.api_base, api_key: f.api_key || undefined, rule: f.rule } }); toast('Gespeichert'); setF({ ...f, name: '', litellm_model: '', api_key: '' }); load(); } catch (e) { errMsg(e); } };
+  return html`<div class="stack"><${Section} title="Externe Anbieter" sub="Standardmäßig aus. Nur Modelle, bei denen du hier etwas einträgst, können Daten nach außen geben. API-Schlüssel werden gespeichert, aber nie wieder angezeigt.">
+    ${(list || []).map((x) => html`<div class="crow" key=${x.name}><${Icon} name="cloud" cls="ext"/><div class="sp"><b>${x.name}</b> <span class="dim mono">→ ${x.litellm_model}</span><div class="dim" style="font-size:12px">${{ 'lokal-sonst-extern': 'Erst lokal, bei Ausfall extern', extern: 'Immer extern', lokal: 'Nur lokal (aus)' }[x.rule]}</div></div>
+      <button class="btn sm danger" onClick=${async () => { if (confirm(`Anbieter für ${x.name} entfernen?`)) { await api('/api/externals/' + encodeURIComponent(x.name), { method: 'DELETE' }); load(); } }} aria-label="Entfernen"><${Icon} name="trash-2" size=${13}/></button></div>`)}
+    ${list && !list.length ? html`<div class="dim">Keine externen Anbieter. Alles bleibt in deinem Netz.</div>` : ''}
+    <h4 style="margin:16px 0 8px">Anbieter hinzufügen</h4>
+    <div class="fgrid"><${Field} label="Für dieses Modell/Alias"><input value=${f.name} onInput=${(e) => setF({ ...f, name: e.target.value })} placeholder="coder"/><//><${Field} label="Anbieter-Modell" hint="Format von LiteLLM, z. B. openai/gpt-4o oder anthropic/…"><input value=${f.litellm_model} onInput=${(e) => setF({ ...f, litellm_model: e.target.value })}/><//>
+      <${Field} label="Adresse (optional)"><input value=${f.api_base} onInput=${(e) => setF({ ...f, api_base: e.target.value })} placeholder="nur für eigene OpenAI-kompatible Dienste"/><//><${Field} label="API-Schlüssel"><input type="password" autocomplete="off" value=${f.api_key} onInput=${(e) => setF({ ...f, api_key: e.target.value })}/><//>
+      <${Field} label="Regel"><select value=${f.rule} onChange=${(e) => setF({ ...f, rule: e.target.value })}><option value="lokal-sonst-extern">Erst lokal, sonst extern</option><option value="extern">Immer extern</option><option value="lokal">Nur lokal</option></select><//></div>
+    <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div><//></div>`;
+}
+
+/* ---------------------------------------------------------------- Strom & Kosten */
+function Power() {
+  const [s, load] = useLoad(() => api('/api/settings'));
+  const [presets] = useLoad(() => api('/api/hardware/presets'));
+  const [f, setF] = useState(null);
+  useEffect(() => { if (s) setF({ kwh_price: s.kwh_price ?? 0.35, currency: s.currency || '€', ref: s.ref_price || { name: 'Vergleichspreis (Beispielwert, bitte anpassen)', in: 3, out: 15 } }); }, [s]);
+  if (!f) return html`<div class="dim">Lade …</div>`;
+  const save = async () => { try { await api('/api/settings', { method: 'PUT', body: { kwh_price: +String(f.kwh_price).replace(',', '.'), currency: f.currency, ref_price: { name: f.ref.name, in: +String(f.ref.in).replace(',', '.'), out: +String(f.ref.out).replace(',', '.') } } }); toast('Gespeichert'); load(); } catch (e) { errMsg(e); } };
+  return html`<div class="stack"><${Section} title="Kosten vergleichen" sub="Die Statistik zeigt, was dieselben Tokens bei einem Anbieter gekostet hätten, abzüglich deines Stroms. Trage hier den Anbieter und die Preise ein, die du sonst nutzen würdest.">
+    <div class="fgrid"><${Field} label="Vergleich mit"><input value=${f.ref.name} onInput=${(e) => setF({ ...f, ref: { ...f.ref, name: e.target.value } })}/><//><${Field} label="Währung"><input value=${f.currency} style="width:80px" onInput=${(e) => setF({ ...f, currency: e.target.value })}/><//>
+      <${Field} label=${`Preis pro 1 Mio. Tokens rein (${f.currency})`}><input value=${f.ref.in} onInput=${(e) => setF({ ...f, ref: { ...f.ref, in: e.target.value } })}/><//><${Field} label=${`Preis pro 1 Mio. Tokens raus (${f.currency})`}><input value=${f.ref.out} onInput=${(e) => setF({ ...f, ref: { ...f.ref, out: e.target.value } })}/><//>
+      <${Field} label=${`Strompreis pro kWh (${f.currency})`}><input value=${f.kwh_price} onInput=${(e) => setF({ ...f, kwh_price: e.target.value })}/><//></div>
+    <div class="attn busy" style="margin:12px 0 0"><${Icon} name="info" size=${18}/><div class="sp dim">Die vorgegebenen Preise sind nur Beispielwerte. Ersetze sie durch die aktuellen Preise deines Vergleichs-Anbieters, sonst ist die Ersparnis nicht aussagekräftig.</div></div>
+    <div class="row" style="margin-top:12px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div><//>
+    <${Section} title="Hardware und Stromverbrauch" sub="Wähle bei jedem Gerät (Geräte → Details) die Hardware. Melli schätzt den Strom aus Leerlauf- und Lastleistung. Das sind typische Richtwerte, keine Messung. Eigene Watt-Zahlen kannst du am Gerät eintragen.">
+      <div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Hardware</th><th class="r">Leerlauf</th><th class="r">unter Last</th></tr></thead><tbody>${Object.entries(presets || {}).map(([k, v]) => html`<tr key=${k}><td>${k}</td><td class="r mono">${v.idle_w} W</td><td class="r mono">${v.load_w} W</td></tr>`)}</tbody></table></div><//></div>`;
+}
+
+/* ---------------------------------------------------------------- Benachrichtigungen */
+const EVENTS = [['new_proposal', 'Neue Maschine gefunden'], ['device_offline_unexpected', 'Maschine unerwartet aus'], ['server_degraded', 'Server oder Modell gestört'], ['budget_80', 'Budget 80 %'], ['budget_100', 'Budget 100 %'], ['gpu_hot', 'GPU zu heiß'], ['auto_sleep', 'Maschine schlafen gelegt']];
+function Notify() {
+  const [list, load] = useLoad(() => api('/api/channels'));
+  const [f, setF] = useState({ name: '', url: '', events: EVENTS.map((e) => e[0]) });
+  const add = async () => { if (!f.name || !f.url) return toast('Name und Adresse eintragen'); try { await api('/api/channels', { method: 'PUT', body: [...(list || []).map((c) => ({ name: c.name, events: c.events })), f] }); toast('Kanal gespeichert'); setF({ name: '', url: '', events: EVENTS.map((e) => e[0]) }); load(); } catch (e) { errMsg(e); } };
+  const del = async (n) => { await api('/api/channels', { method: 'PUT', body: (list || []).filter((c) => c.name !== n).map((c) => ({ name: c.name, events: c.events })) }); load(); };
+  return html`<div class="stack"><${Section} title="Benachrichtigungen" sub="Melli kann dir schreiben, wenn etwas auffällt. Nie mit Inhalten von Anfragen. Gleiche Meldungen höchstens alle 15 Minuten.">
+    ${(list || []).map((c) => html`<div class="crow" key=${c.name}><${Icon} name="bell"/><div class="sp"><b>${c.name}</b> <span class="pill">${c.url_scheme}</span><div class="dim" style="font-size:12px">${(c.events || []).map((e) => (EVENTS.find((x) => x[0] === e) || [e, e])[1]).join(' · ')}</div></div>
+      <button class="btn sm" onClick=${async () => { const r = await api(`/api/channels/${encodeURIComponent(c.name)}/test`, { method: 'POST' }); toast(r.sent ? 'Testnachricht gesendet' : 'Senden fehlgeschlagen'); }}>Test</button><button class="btn sm danger" onClick=${() => del(c.name)} aria-label="Entfernen"><${Icon} name="trash-2" size=${13}/></button></div>`)}
+    ${list && !list.length ? html`<div class="dim">Noch kein Kanal.</div>` : ''}
+    <${TelegramWizard} onDone=${load}/>
+    <h4 style="margin:16px 0 8px">Anderen Kanal hinzufügen</h4>
+    <div class="fgrid"><${Field} label="Name"><input value=${f.name} onInput=${(e) => setF({ ...f, name: e.target.value })} placeholder="ntfy"/><//><${Field} label="Apprise-Adresse" hint="z. B. ntfy://ntfy.sh/mein-thema oder tgram://token/chatid"><input value=${f.url} onInput=${(e) => setF({ ...f, url: e.target.value })}/><//></div>
+    <div class="row" style="margin:8px 0">${EVENTS.map(([k, l]) => html`<label class="row dim" style="gap:5px" key=${k}><input type="checkbox" checked=${f.events.includes(k)} onChange=${(e) => setF({ ...f, events: e.target.checked ? [...f.events, k] : f.events.filter((x) => x !== k) })}/>${l}</label>`)}</div>
+    <button class="btn pri" onClick=${add}><${Icon} name="plus"/> Hinzufügen</button><//></div>`;
+}
+
+/* Telegram: guided setup in three steps. The bot token is used to find the chat and is then stored like any other channel (never shown again). */
+function TelegramWizard({ onDone }) {
+  const [token, setToken] = useState(''), [found, setFound] = useState(null), [busy, setBusy] = useState(false);
+  const check = async () => { setBusy(true); try { setFound(await api('/api/telegram/discover', { method: 'POST', body: { token } })); } catch (e) { setFound(null); errMsg(e); } setBusy(false); };
+  const connect = async (chat) => { try { await api('/api/telegram/connect', { method: 'PUT', body: { token, chat_id: String(chat.id) } }); toast('Telegram verbunden'); setToken(''); setFound(null); onDone(); } catch (e) { errMsg(e); } };
+  return html`<div class="card" style="background:var(--bg);margin-top:14px"><b>Telegram verbinden</b>
+    <ol class="dim" style="margin:8px 0 12px;padding-left:20px;line-height:1.7"><li>In Telegram <b>@BotFather</b> öffnen, <span class="mono">/newbot</span> senden und einen Namen wählen. Der BotFather schickt dir einen <b>Token</b>.</li><li>Deinem neuen Bot <b>eine Nachricht schreiben</b> (z. B. „hallo“), damit er dich kennt.</li><li>Den Token hier einfügen und „Bot prüfen“ drücken.</li></ol>
+    <div class="row"><input type="password" autocomplete="off" placeholder="123456789:ABC…" value=${token} style="flex:1;min-width:220px" onInput=${(e) => setToken(e.target.value)}/><button class="btn pri" disabled=${busy || !token} onClick=${check}>${busy ? 'Prüfe …' : 'Bot prüfen'}</button></div>
+    ${found ? html`<div style="margin-top:12px"><div class="pill ok"><${Icon} name="check" size=${12}/> Bot @${found.bot.username} gefunden</div>
+      ${found.chats.length ? html`<div class="dim" style="margin:10px 0 6px">Wer soll die Meldungen bekommen?</div>${found.chats.map((c) => html`<div class="crow" key=${c.id}><div class="sp"><b>${c.name}</b> <span class="dim mono" style="font-size:12px">${c.type}</span></div><button class="btn sm pri" onClick=${() => connect(c)}>Verbinden</button></div>`)}`
+        : html`<div class="attn busy" style="margin:12px 0 0"><${Icon} name="info" size=${18}/><div class="sp dim">Noch keine Nachricht an den Bot gefunden. Schreibe ihm in Telegram „hallo“ und drücke noch einmal „Bot prüfen“.</div></div>`}</div>` : ''}
+    <p class="dim" style="font-size:12px;margin:10px 0 0">Melli spricht mit Telegram nur, wenn du hier auf „Bot prüfen“ drückst und später, wenn eine Meldung zu senden ist. Gesendet werden nie Inhalte von Anfragen.</p></div>`;
+}
+
+/* ---------------------------------------------------------------- Verbund (Stinson) */
+function Federation() {
+  const [d, load] = useLoad(() => api('/api/stinson/partners'));
+  const [url, setUrl] = useState(''), [grants, setGrants] = useState({});
+  if (!d) return html`<div class="dim">Lade …</div>`;
+  const act = async (fn, ok) => { try { const r = await fn(); if (ok) toast(typeof ok === 'function' ? ok(r) : ok); load(); } catch (e) { errMsg(e); } };
+  const explain = html`<details class="card" style="background:var(--bg);margin:12px 0"><summary style="cursor:pointer"><b>Wie funktioniert das, und wer muss erreichbar sein?</b></summary>
+    <div style="margin-top:10px;line-height:1.65"><p style="margin:0 0 8px">Zwei Melli-Instanzen sprechen direkt miteinander: Beim Koppeln und für die Kapazitätsabfrage über die Oberfläche (Port 8770), für die eigentlichen Anfragen über die Schnittstelle (Port 4000). <b>Jede Seite muss die andere im Netz erreichen können.</b> Ein Partner sieht nur Modellnamen und „frei oder belegt“, nie Gerätedetails.</p>
+      <p style="margin:0 0 8px"><b>Mit Tailscale:</b> Beide Instanzen im selben Tailscale-Netz, oder du <b>teilst den Melli-Rechner</b> mit dem Partner (Tailscale „Node sharing“). Der Partner braucht dafür Tailscale auf <i>seinem Melli-Rechner</i>, nicht auf jedem Gerät.</p>
+      <p style="margin:0 0 8px"><b>Ohne Tailscale:</b> Jemand, der gar nichts davon installiert hat, ist privat nicht erreichbar. Möglich wäre „Tailscale Funnel“ (macht Melli öffentlich im Internet erreichbar) oder ein anderes VPN wie WireGuard. Ich rate vom Öffentlichmachen ab: Dein Pool wäre dann nur noch durch Schlüssel geschützt.</p>
+      <p class="dim" style="margin:0">Stand: Dieses Zusammenspiel ist nur mit zwei simulierten Instanzen getestet, noch nie mit einem echten zweiten Melli.</p></div></details>`;
+  return html`<div class="stack"><${Section} title="Verbund (Stinson)" sub="Mehrere Melli-Instanzen, etwa zu Hause und im Büro, teilen Modelle miteinander. Gekoppelt wird nur, wenn auf beiden Seiten derselbe 6-stellige Code bestätigt wird. Anfragen mit „nur lokal“-Schlüssel gehen nie an Partner.">
+    ${explain}
+    <div class="row"><span class="mono">Diese Instanz: ${d.me.name} · ${d.me.id}</span><span class="sp"></span><label class="row" style="gap:6px"><input type="checkbox" checked=${d.me.locked} onChange=${(e) => act(() => api('/api/stinson/settings', { method: 'PUT', body: { locked: e.target.checked } }), 'Gespeichert')}/> Verbund gesperrt</label></div>
+    ${d.partners.map((p) => html`<div class="card" style="margin-top:12px;background:var(--bg)" key=${p.id}><div class="row"><b>${p.name}</b><span class="pill ${p.state === 'active' ? 'ok' : ''}">${p.state === 'active' ? 'gekoppelt' : 'wartet'}</span>
+        ${p.state === 'pending' ? html`<span class="mono" style="font-size:22px;letter-spacing:5px;margin-left:8px">${p.code}</span><input placeholder="Code bestätigen" style="width:130px" onInput=${(e) => setGrants({ ...grants, ['c' + p.id]: e.target.value })}/><button class="btn pri" onClick=${() => act(() => api(`/api/stinson/partners/${p.id}/confirm`, { method: 'POST', body: { code: grants['c' + p.id] || '' } }), (r) => r.state === 'active' ? 'Gekoppelt' : 'Warte auf die andere Seite')}>Bestätigen</button>` : html`<span class="dim mono">teilt mit mir: ${(p.grant_in_models || []).join(', ') || 'nichts'}</span>`}
+        <span class="sp"></span><button class="btn sm danger" onClick=${() => confirm('Kopplung lösen?') && act(() => api('/api/stinson/partners/' + p.id, { method: 'DELETE' }), 'Gelöst')}>Lösen</button></div>
+      ${p.state === 'active' ? html`<div class="row" style="margin-top:10px"><input placeholder="Modelle teilen (kommagetrennt)" style="min-width:220px" class="sp" defaultValue=${((p.grant_out || {}).models || []).join(', ')} onInput=${(e) => setGrants({ ...grants, ['m' + p.id]: e.target.value })}/>
+        <input placeholder="Zeitfenster 22-7" style="width:120px" onInput=${(e) => setGrants({ ...grants, ['w' + p.id]: e.target.value })}/><input type="number" placeholder="Anfr./min" style="width:100px" defaultValue=${(p.grant_out || {}).rpm || 10} onInput=${(e) => setGrants({ ...grants, ['r' + p.id]: e.target.value })}/>
+        <select defaultValue=${p.trust} onChange=${(e) => setGrants({ ...grants, ['t' + p.id]: e.target.value })}><option value="fremd">fremd</option><option value="eigene">eigene Instanz</option></select>
+        <button class="btn" onClick=${() => { const w = (grants['w' + p.id] || '').match(/(\d+)\s*-\s*(\d+)/); act(() => api(`/api/stinson/partners/${p.id}/grant`, { method: 'PUT', body: { models: (grants['m' + p.id] ?? ((p.grant_out || {}).models || []).join(',')).split(',').map((x) => x.trim()).filter(Boolean), rpm: +(grants['r' + p.id] || (p.grant_out || {}).rpm || 10), window: w ? [+w[1], +w[2]] : null, trust: grants['t' + p.id] || p.trust } }), 'Freigabe gespeichert'); }}>Freigabe speichern</button></div>` : ''}</div>`)}
+    <div class="row" style="margin-top:14px"><input placeholder="http://partner:8770" style="min-width:260px" value=${url} onInput=${(e) => setUrl(e.target.value)}/><button class="btn" onClick=${() => act(() => api('/api/stinson/pair', { method: 'POST', body: { url } }), (r) => 'Code ' + r.code + ' auf beiden Seiten bestätigen')}>Koppeln</button></div><//></div>`;
+}
+
+/* ---------------------------------------------------------------- Jobs */
+function Jobs() {
+  const [jobs, load] = useLoad(() => api('/api/jobs'));
+  useEffect(() => { const t = setInterval(load, 4000); return () => clearInterval(t); }, []);
+  const [f, setF] = useState({ name: '', model: '', prompts: '' });
+  const start = async () => { const ps = f.prompts.split('\n').map((x) => x.trim()).filter(Boolean); try { await api('/api/jobs', { method: 'POST', body: { name: f.name || 'Job', model: f.model, prompts: ps } }); toast(ps.length + ' Prompts eingereiht'); setF({ name: '', model: '', prompts: '' }); load(); } catch (e) { errMsg(e); } };
+  return html`<div class="stack"><${Section} title="Batch-Jobs" sub="Viele Anfragen, die nach und nach auf freien Maschinen laufen. Sie pausieren von selbst, wenn keine Maschine frei ist, und machen danach weiter.">
+    ${(jobs || []).map((j) => html`<div class="crow" key=${j.id}><div class="sp"><b>${j.name}</b> <span class="mono dim">${shortModel(j.model)}</span><div class="bar" style="margin-top:6px;max-width:320px"><i style=${'width:' + Math.round(100 * (j.done + j.failed) / Math.max(1, j.total)) + '%'}></i></div></div>
+      <div class="mono dim" style="font-size:12px;text-align:right">${j.done}/${j.total}${j.failed ? ` · ${j.failed} Fehler` : ''}<br/>${j.status}${j.note ? ' · ' + j.note : ''}</div>${['running', 'paused'].includes(j.status) ? html`<button class="btn sm danger" onClick=${async () => { await api(`/api/jobs/${j.id}/cancel`, { method: 'POST' }); load(); }}>Abbrechen</button>` : ''}</div>`)}
+    ${jobs && !jobs.length ? html`<div class="dim">Noch keine Jobs.</div>` : ''}
+    <h4 style="margin:16px 0 8px">Neuer Job</h4><div class="fgrid"><${Field} label="Name"><input value=${f.name} onInput=${(e) => setF({ ...f, name: e.target.value })}/><//><${Field} label="Modell oder Alias"><input value=${f.model} onInput=${(e) => setF({ ...f, model: e.target.value })}/><//></div>
+    <textarea rows="5" class="mono" style="width:100%;margin-top:8px" placeholder="Ein Prompt pro Zeile" value=${f.prompts} onInput=${(e) => setF({ ...f, prompts: e.target.value })}></textarea>
+    <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${start}><${Icon} name="play"/> Job starten</button></div><//></div>`;
+}
+
+/* ---------------------------------------------------------------- Home Assistant */
+function HomeAssistant() {
+  const [s, load] = useLoad(() => api('/api/settings'));
+  const [f, setF] = useState(null), [pw, setPw] = useState('');
+  useEffect(() => { if (s) setF({ mqtt_host: s.mqtt_host || '', mqtt_port: s.mqtt_port || 1883, mqtt_user: s.mqtt_user || '' }); }, [s]);
+  if (!f) return html`<div class="dim">Lade …</div>`;
+  const save = async () => { try { await api('/api/settings', { method: 'PUT', body: { mqtt_host: f.mqtt_host || null, mqtt_port: +f.mqtt_port || 1883, mqtt_user: f.mqtt_user || null } }); if (pw) await api('/api/secrets/mqtt', { method: 'PUT', body: { password: pw } }); setPw(''); toast('Gespeichert'); load(); } catch (e) { errMsg(e); } };
+  return html`<div class="stack"><${Section} title="Home Assistant" sub="Per MQTT: Melli meldet je Maschine Status, geladene Modelle, Speicher und Anfragen pro Minute und bietet einen Aufwecken-Schalter an. Die Entitäten erscheinen automatisch. Dafür braucht der MQTT-Broker einen Benutzer für Melli.">
+    <div class="fgrid"><${Field} label="MQTT-Server"><input value=${f.mqtt_host} onInput=${(e) => setF({ ...f, mqtt_host: e.target.value })} placeholder="192.168.178.55"/><//><${Field} label="Port"><input type="number" value=${f.mqtt_port} onInput=${(e) => setF({ ...f, mqtt_port: e.target.value })}/><//>
+      <${Field} label="Benutzer"><input value=${f.mqtt_user} onInput=${(e) => setF({ ...f, mqtt_user: e.target.value })}/><//><${Field} label="Passwort" hint="Wird gespeichert, aber nie wieder angezeigt."><input type="password" autocomplete="off" value=${pw} onInput=${(e) => setPw(e.target.value)}/><//></div>
+    <div class="row" style="margin-top:12px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div><//></div>`;
+}
+
+/* ---------------------------------------------------------------- shell of the settings area */
+const TABS = [['general', 'Allgemein', 'sliders-horizontal'], ['network', 'Netz', 'radar'], ['access', 'Zugang', 'users'], ['routing', 'Modelle & Routing', 'route'], ['providers', 'Externe Anbieter', 'cloud'],
+  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house']];
+
+export function Settings(props) {
+  const [tab, setTab] = useState(location.hash.split('/')[1] || 'general');
+  const go = (t) => { setTab(t); history.replaceState(null, '', '#settings/' + t); };
+  const body = { general: () => html`<${General} ...${props}/>`, network: () => html`<${Network} reload=${props.reload}/>`, access: () => html`<${Access}/>`, routing: () => html`<${Routing} models=${props.models}/>`,
+    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>` }[tab] || (() => null);
+  return html`<div><div class="page-h"><h1>Einstellungen</h1></div>
+    <div class="settings-grid"><nav class="subnav" aria-label="Einstellungen">${TABS.map(([k, l, i]) => html`<button key=${k} aria-current=${tab === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i} size=${16}/><span>${l}</span></button>`)}</nav>
+      <div class="settings-body">${body()}</div></div></div>`;
+}

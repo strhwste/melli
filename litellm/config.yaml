@@ -1,0 +1,16 @@
+# Model list is maintained by Melli via /model/new (STORE_MODEL_IN_DB). Do not add local models here.
+model_list: []
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_model_in_db: true
+litellm_settings:
+  callbacks: custom_callbacks.proxy_handler_instance
+  num_retries: 1
+  request_timeout: 600
+  drop_params: true
+router_settings:
+  routing_strategy: simple-shuffle
+  cooldown_time: 15
+  allowed_fails: 1
+  num_retries: 1
