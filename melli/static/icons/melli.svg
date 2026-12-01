@@ -1,20 +1,69 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect width="512" height="512" rx="112" fill="#0B0B0C"/>
-  <rect x="8" y="8" width="496" height="496" rx="104" fill="none" stroke="#232327" stroke-width="4"/>
-  <!-- routes from the aircraft to the three machines -->
-  <g fill="none" stroke="#5b6bc4" stroke-width="7" stroke-linecap="round" stroke-dasharray="1 15" opacity=".95">
-    <path d="M256 268 L82 318"/><path d="M256 268 L430 318"/><path d="M256 330 L256 410"/>
+  <!-- Melli: the Rumpler Taube that Melli Beese flew, seen from above, routing to the three machines of the pool -->
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="38%" r="75%">
+      <stop offset="0" stop-color="#1D2040"/>
+      <stop offset=".55" stop-color="#111220"/>
+      <stop offset="1" stop-color="#0B0B0C"/>
+    </radialGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#C3CCFF"/>
+      <stop offset="1" stop-color="#7E8FFB"/>
+    </linearGradient>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#E4E8FF"/>
+      <stop offset="1" stop-color="#8B9DFF"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#8B9DFF" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#8B9DFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="node" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#3DDC97" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#3DDC97" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="3" y="3" width="506" height="506" rx="109" fill="none" stroke="#ffffff" stroke-opacity=".07" stroke-width="2"/>
+  <circle cx="256" cy="250" r="190" fill="url(#glow)" opacity=".55"/>
+  <g transform="translate(0 -22)">
+
+  <!-- routes to the machines -->
+  <g fill="none" stroke="#8B9DFF" stroke-width="6" stroke-linecap="round" stroke-dasharray="0.5 14" opacity=".75">
+    <path d="M232 276 Q150 300 98 350"/>
+    <path d="M280 276 Q362 300 414 350"/>
+    <path d="M256 402 L256 424"/>
   </g>
-  <!-- Rumpler Taube from above: the aircraft Melli Beese flew. Swept, bird-like wings, slim fuselage, tail plane -->
-  <g fill="#8B9DFF">
-    <path d="M256 226 C208 212 132 224 60 308 C55 314 60 320 68 317 C136 288 206 274 256 290 Z"/>
-    <path d="M256 226 C304 212 380 224 452 308 C457 314 452 320 444 317 C376 288 306 274 256 290 Z"/>
-    <path d="M256 122 C268 122 270 146 270 172 L270 384 C270 396 264 402 256 402 C248 402 242 396 242 384 L242 172 C242 146 244 122 256 122 Z"/>
-    <path d="M256 364 C232 364 208 374 196 392 C194 397 199 399 204 398 C226 391 242 389 256 392 C270 389 286 391 308 398 C313 399 318 397 316 392 C304 374 280 364 256 364 Z"/>
+
+  <!-- Rumpler Taube: dove-shaped wings with swept-back tips, slim fuselage, fan tail -->
+  <g>
+    <!-- wings -->
+    <path fill="url(#wing)" d="M248 196 C200 186 140 196 92 232 C70 249 56 272 52 296 C51 304 58 307 64 302 C76 291 90 287 104 288 C116 280 130 280 142 284 C154 276 170 276 182 281 C200 272 222 270 248 274 Z"/>
+    <path fill="url(#wing)" d="M264 196 C312 186 372 196 420 232 C442 249 456 272 460 296 C461 304 454 307 448 302 C436 291 422 287 408 288 C396 280 382 280 370 284 C358 276 342 276 330 281 C312 272 290 270 264 274 Z"/>
+    <!-- wing ribs -->
+    <g stroke="#0B0B0C" stroke-opacity=".22" stroke-width="3" stroke-linecap="round" fill="none">
+      <path d="M232 202 L226 270"/><path d="M200 200 L190 276"/><path d="M168 206 L154 280"/><path d="M136 216 L120 284"/>
+      <path d="M280 202 L286 270"/><path d="M312 200 L322 276"/><path d="M344 206 L358 280"/><path d="M376 216 L392 284"/>
+    </g>
+    <!-- fan tail -->
+    <path fill="url(#wing)" d="M256 350 C236 352 214 364 202 384 C198 392 204 398 212 396 C226 392 238 396 246 404 C250 408 262 408 266 404 C274 396 286 392 300 396 C308 398 314 392 310 384 C298 364 276 352 256 350 Z"/>
+    <!-- fuselage -->
+    <path fill="url(#body)" d="M256 138 C267 138 271 156 271 176 L271 360 C271 374 266 384 256 384 C246 384 241 374 241 360 L241 176 C241 156 245 138 256 138 Z"/>
+    <!-- propeller -->
+    <rect x="228" y="131" width="60" height="7" rx="3.5" fill="#E4E8FF" opacity=".9"/>
+    <!-- cockpit -->
+    <ellipse cx="256" cy="232" rx="9" ry="14" fill="#0B0B0C" opacity=".55"/>
   </g>
-  <circle cx="256" cy="262" r="14" fill="#0B0B0C" stroke="#8B9DFF" stroke-width="7"/>
+
   <!-- the three machines -->
-  <g fill="#0B0B0C" stroke="#3DDC97" stroke-width="10">
-    <circle cx="62" cy="322" r="23"/><circle cx="450" cy="322" r="23"/><circle cx="256" cy="432" r="23"/>
+  <g>
+    <circle cx="92" cy="356" r="44" fill="url(#node)"/>
+    <circle cx="420" cy="356" r="44" fill="url(#node)"/>
+    <circle cx="256" cy="440" r="40" fill="url(#node)"/>
+    <g fill="#0B0B0C" stroke="#3DDC97" stroke-width="9">
+      <circle cx="92" cy="356" r="19"/><circle cx="420" cy="356" r="19"/><circle cx="256" cy="440" r="17"/>
+    </g>
+    <g fill="#3DDC97"><circle cx="92" cy="356" r="6"/><circle cx="420" cy="356" r="6"/><circle cx="256" cy="440" r="5.5"/></g>
+  </g>
   </g>
 </svg>

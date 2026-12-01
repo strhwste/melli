@@ -25,7 +25,8 @@ scp -r melli tests litellm hoas-lan:melli/ && ssh hoas-lan 'docker run --rm -v ~
 GitHub führt dieselben Tests bei jedem Push aus (`.github/workflows/tests.yml`).
 
 ## Ausrollen
-- Von Hand: Dateien per `scp` nach `~/melli`, dann `docker compose -p melli --env-file .env up -d --build control`.
+- Normalfall: committen, pushen, auf HOAS `deploy/update.sh` (oder Cron). **Nicht per `scp` in `~/melli` kopieren**: das ist ein Git-Checkout, lokale Änderungen lassen `update.sh` abbrechen (dann `git reset --hard origin/main`, nachdem du geprüft hast, dass sie dem Push entsprechen).
+- Nur zum schnellen Ausprobieren: Dateien per `scp`, dann `docker compose -p melli --env-file .env up -d --build control`.
 - Aus GitHub: `deploy/update.sh` auf HOAS (zieht `origin/main`, baut `control`, prüft Health). Einrichtung unten.
 - **`litellm/custom_callbacks.py` wirkt erst nach `docker compose … restart litellm`.** Das bricht laufende Anfragen ab (~45 s Ausfall). Vorher mit `scripts/flow_ids.py` prüfen, dass nichts läuft, oder den Nutzer fragen.
 - Port-Falle: `tailscale serve` hält 8770 auf der Tailscale-Adresse; `melli/main.py` bindet deshalb alle lokalen Adressen einzeln.
