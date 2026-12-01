@@ -48,7 +48,8 @@ async def connect(cfg, dev):
                                   server_host_key_algs=["ssh-ed25519"])
 
 
-async def run(cfg, dev, command, timeout=30):
+async def run(cfg, dev, command, timeout=30, input=None):
+    """input goes to the command's stdin: the way to hand over secrets without putting them on a command line."""
     async with await connect(cfg, dev) as conn:
-        r = await asyncio.wait_for(conn.run(command, check=False), timeout)
+        r = await asyncio.wait_for(conn.run(command, check=False, input=input), timeout)
         return {"exit": r.exit_status, "stdout": (r.stdout or "")[-8000:], "stderr": (r.stderr or "")[-4000:]}

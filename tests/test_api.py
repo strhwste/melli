@@ -1711,3 +1711,80 @@ class T47(unittest.TestCase):
             openrouter.catalog = real
         src = open("litellm/custom_callbacks.py").read()
         self.assertIn("MEDIA_CALLS", src); self.assertIn('"atranscription"', src)
+
+
+class T48(unittest.TestCase):
+    """Hermes as a pool service: one container, own key, config pointing at the pool, secrets only over stdin."""
+    def test_hermes_start_status_and_remove(self):
+        import httpx, json as _j
+        from melli import ssh as sshmod, hermes as hm
+        c, e, db = make(); s = Sync(e)
+        d, _ = e.device_for("10.0.0.7", "dc:a6:32:aa:bb:07"); db.update("devices", "id", d["id"], state="active", display_name="HOAS", ssh_user="severin")
+        db.x("UPDATE devices SET last_ip='10.0.0.7' WHERE id=?", (d["id"],))
+        keys, deleted, calls = [], [], []
+        def handler(req):
+            body = _j.loads(req.content) if req.content else {}
+            if req.url.path == "/key/generate": keys.append(body); return httpx.Response(200, json={"key": "sk-hermes-1"})
+            if req.url.path == "/key/delete": deleted.extend(body["keys"]); return httpx.Response(200, json={})
+            if req.url.path == "/health": return httpx.Response(200, json={"status": "ok"})
+            return httpx.Response(200, json=[])
+        s.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        async def fake_run(cfg, dev, command, timeout=30, input=None):
+            calls.append((command, input))
+            if command == hm.status_cmd(): return {"exit": 0, "stdout": "running\n412MiB / 1GiB\n", "stderr": ""}
+            return {"exit": 0, "stdout": "", "stderr": ""}
+        real = sshmod.run; sshmod.run = fake_run
+        try:
+            cl = TestClient(create_app(e, s)); self.assertEqual(cl.get("/api/hermes").status_code, 401)
+            cl.post("/api/login", json={"password": "pw-test"})
+            self.assertFalse(cl.get("/api/hermes").json()["set_up"])
+            self.assertEqual(cl.post("/api/hermes/start", json={"device_id": d["id"], "username": "severin", "password": "kurz"}).status_code, 400)
+            self.assertEqual(cl.post("/api/hermes/start", json={"device_id": d["id"], "username": "a b;rm", "password": "lang-genug-123"}).status_code, 400)
+            r = cl.post("/api/hermes/start", json={"device_id": d["id"], "username": "severin", "password": "lang-genug-123"}); self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(keys[0]["key_alias"], "hermes")
+            cmd, script = calls[-1]
+            self.assertEqual(cmd, "sh -s")                                                             # nothing secret on the command line
+            self.assertIn("lang-genug-123", script); self.assertIn("MELLI_API_KEY=sk-hermes-1", script)
+            self.assertIn("base_url: http://10.0.0.7:4000/v1", script); self.assertIn("url: http://10.0.0.7:4000/mcp", script)
+            self.assertIn('if [ ! -f "$HOME/melli-hermes/config.yaml" ]', script)                     # the user's later changes stay
+            self.assertIn("--memory 1g", script); self.assertIn("gateway run", script)
+            self.assertNotIn("lang-genug-123", _j.dumps(db.get("hermes")))                             # the password is not kept
+            self.assertEqual(cl.post("/api/hermes/start", json={"device_id": d["id"], "username": "severin", "password": "lang-genug-123"}).status_code, 409)
+            st = cl.get("/api/hermes").json()
+            self.assertEqual((st["state"], st["memory"], st["api_ok"], st["device"]["name"]), ("running", "412MiB", True, "HOAS"))
+            self.assertNotIn("sk-hermes-1", _j.dumps(st))
+            self.assertEqual(cl.get("/api/hermes/api-key").json()["key"].__len__(), 48)
+            self.assertEqual(cl.post("/api/hermes/update").status_code, 200); self.assertNotIn("lang-genug-123", calls[-1][1])   # update reuses the env file
+            self.assertEqual(cl.post("/api/hermes/nope").status_code, 404)
+            self.assertEqual(cl.delete("/api/hermes").status_code, 200)
+            self.assertEqual(deleted, ["sk-hermes-1"]); self.assertFalse(cl.get("/api/hermes").json()["set_up"])
+            self.assertEqual(cl.get("/api/hermes/api-key").status_code, 404)
+        finally:
+            sshmod.run = real
+
+    def test_hermes_failed_start_leaves_no_key(self):
+        import httpx, json as _j
+        from melli import ssh as sshmod
+        c, e, db = make(); s = Sync(e)
+        d, _ = e.device_for("10.0.0.7", "dc:a6:32:aa:bb:07"); db.update("devices", "id", d["id"], state="active", display_name="HOAS", ssh_user="severin")
+        deleted = []
+        def handler(req):
+            if req.url.path == "/key/generate": return httpx.Response(200, json={"key": "sk-x"})
+            if req.url.path == "/key/delete": deleted.extend(_j.loads(req.content)["keys"])
+            return httpx.Response(200, json={})
+        s.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        async def fail(cfg, dev, command, timeout=30, input=None):
+            return {"exit": 1, "stdout": "", "stderr": "no space left"}
+        real = sshmod.run; sshmod.run = fail
+        try:
+            cl = TestClient(create_app(e, s)); cl.post("/api/login", json={"password": "pw-test"})
+            r = cl.post("/api/hermes/start", json={"device_id": d["id"], "username": "sev", "password": "lang-genug-123"})
+            self.assertEqual(r.status_code, 502); self.assertIn("no space left", r.json()["detail"])
+            self.assertEqual(deleted, ["sk-x"]); self.assertFalse(cl.get("/api/hermes").json()["set_up"])
+        finally:
+            sshmod.run = real
+
+    def test_hermes_env_rejects_newlines(self):
+        from melli import hermes as hm
+        with self.assertRaises(ValueError): hm.env_text({"A": "x\nB=y"})
+        self.assertEqual(hm.parse_status("missing\n"), {"state": "missing", "memory": ""})

@@ -278,6 +278,45 @@ function McpServers() {
       <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//></div>`;
 }
 
+/* ---------------------------------------------------------------- Hermes */
+function Hermes() {
+  const [h, load] = useLoad(() => api('/api/hermes'));
+  const [cat] = useLoad(() => api('/api/mcp/catalog'));
+  const [host, setHost] = useState(''), [user, setUser] = useState('severin'), [pw, setPw] = useState(''), [busy, setBusy] = useState('');
+  const hosts = cat?.hosts || [];
+  const run = async (what, fn) => { setBusy(what); try { const r = await fn(); if (r?.note) toast(r.note); load(); setTimeout(load, 20000); } catch (e) { errMsg(e); } setBusy(''); };
+  const start = () => run('start', () => api('/api/hermes/start', { method: 'POST', body: { device_id: +(host || hosts[0]?.id), username: user, password: pw } }).then((r) => { setPw(''); return r; }));
+  const act = (a, label) => run(a, () => api('/api/hermes/' + a, { method: 'POST' }).then(() => ({ note: label })));
+  const remove = () => confirm('Hermes entfernen? Der Container und sein Schlüssel werden gelöscht. Sein Gedächtnis bleibt auf der Maschine liegen.') && run('remove', () => api('/api/hermes', { method: 'DELETE' }));
+  const showKey = async () => { try { const r = await api('/api/hermes/api-key'); copy(r.key); toast('Schlüssel kopiert'); } catch (e) { errMsg(e); } };
+  const dash = h?.device ? `http://${location.hostname}:${h.ports.dashboard}` : '';
+  const apiUrl = h?.device ? `http://${h.device.ip}:${h.ports.api}/v1` : '';
+  const state = { running: html`<span class="pill ok">läuft</span>`, exited: html`<span class="pill">gestoppt</span>`, restarting: html`<span class="pill bad">startet immer wieder neu</span>`, missing: html`<span class="pill bad">Container fehlt</span>` }[h?.state] || html`<span class="pill">unbekannt</span>`;
+  if (!h) return html`<div class="dim">Lädt …</div>`;
+  if (!h.set_up) return html`<div class="stack"><${Section} title="Hermes auf dem Pool-Rechner" sub="Hermes ist ein KI-Assistent mit Gedächtnis. Melli startet ihn einmal zentral. Er denkt mit deinen eigenen Modellen (Melli-Pool) und bekommt alle Werkzeuge aus „Werkzeuge (MCP)“. Von jedem Gerät öffnest du ihn danach einfach im Browser.">
+      ${!hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → SSH einrichten).</div>` : html`
+      <div class="fgrid"><${Field} label="Läuft auf" hint="braucht Docker"><select value=${host} onChange=${(e) => setHost(e.target.value)}>${hosts.map((x) => html`<option value=${x.id} key=${x.id}>${x.name}${x.pool_host ? ' (Pool-Rechner, empfohlen)' : ''}</option>`)}</select><//>
+        <${Field} label="Benutzername für Hermes" hint="damit meldest du dich im Browser an"><input value=${user} autocomplete="off" onInput=${(e) => setUser(e.target.value)}/><//>
+        <${Field} label="Passwort für Hermes" hint="mindestens 10 Zeichen. Melli speichert es nicht, es geht direkt an Hermes."><input type="password" autocomplete="new-password" value=${pw} onInput=${(e) => setPw(e.target.value)}/><//></div>
+      <p class="dim" style="margin:10px 0 0">Hermes bekommt höchstens ${h.memory_limit.replace('g', ' GB')} Arbeitsspeicher, damit der Rechner für alles andere frei bleibt. Beim ersten Start lädt Docker gut 3 GB herunter.</p>
+      <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${!!busy || pw.length < 10 || !user} onClick=${start}><${Icon} name="play"/> ${busy === 'start' ? 'Startet … (bis zu ein paar Minuten)' : 'Hermes starten'}</button></div>`}<//></div>`;
+  return html`<div class="stack"><${Section} title="Hermes" sub=${`Läuft auf ${h.device.name}. Denkt mit dem Melli-Pool, Werkzeuge kommen aus „Werkzeuge (MCP)“.`} actions=${state}>
+      <div class="kv"><span class="dim">Arbeitsspeicher</span><span>${h.memory || '–'} <span class="dim">von höchstens ${h.memory_limit.replace('g', ' GB')}</span></span></div>
+      <div class="kv"><span class="dim">Anmeldung</span><span>${h.username || '–'}</span></div>
+      ${h.error ? html`<div class="dim">${h.error}</div>` : ''}
+      <div class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap">
+        <a class="btn pri" href=${dash} target="_blank" rel="noopener"><${Icon} name="external-link"/> Hermes öffnen</a>
+        ${h.state === 'running' ? html`<button class="btn" disabled=${!!busy} onClick=${() => act('stop', 'Gestoppt')}>Stoppen</button>` : html`<button class="btn" disabled=${!!busy} onClick=${() => act('resume', 'Gestartet')}>Starten</button>`}
+        <button class="btn" disabled=${!!busy} onClick=${() => act('update', 'Neueste Version läuft')}>${busy === 'update' ? 'Aktualisiert …' : 'Aktualisieren'}</button>
+        <button class="btn danger" disabled=${!!busy} onClick=${remove}>Entfernen</button></div><//>
+    <${Section} title="Von anderen Geräten" sub="Auf den Geräten muss nichts installiert werden.">
+      <p style="margin:0 0 6px">Im Browser: <code class="mono">${dash}</code> <button class="btn sm" onClick=${() => { copy(dash); toast('Kopiert'); }}>Kopieren</button></p>
+      <details><summary class="dim" style="cursor:pointer">In Open WebUI oder einer anderen Chat-App</summary>
+        <p class="dim" style="margin:8px 0 4px">Als OpenAI-kompatible Verbindung eintragen. Hermes erscheint dann als Modell „hermes“.</p>
+        <div class="kv"><span class="dim">Adresse</span><code class="mono">${apiUrl}</code><button class="btn sm" onClick=${() => { copy(apiUrl); toast('Kopiert'); }}>Kopieren</button></div>
+        <div class="kv"><span class="dim">Schlüssel</span><span class="dim">wird nicht angezeigt</span><button class="btn sm" onClick=${showKey}>Kopieren</button></div></details><//></div>`;
+}
+
 /* ---------------------------------------------------------------- Externe Anbieter */
 function Providers() {
   const [list, load] = useLoad(() => api('/api/externals'));
@@ -398,13 +437,13 @@ function HomeAssistant() {
 
 /* ---------------------------------------------------------------- shell of the settings area */
 const TABS = [['general', 'Allgemein', 'sliders-horizontal'], ['network', 'Netz', 'radar'], ['access', 'Zugang', 'users'], ['routing', 'Modelle & Routing', 'route'], ['providers', 'Externe Anbieter', 'cloud'],
-  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house'], ['mcp', 'Werkzeuge (MCP)', 'wrench']];
+  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house'], ['mcp', 'Werkzeuge (MCP)', 'wrench'], ['hermes', 'Hermes', 'bot']];
 
 export function Settings(props) {
   const [tab, setTab] = useState(location.hash.split('/')[1] || 'general');
   const go = (t) => { setTab(t); history.replaceState(null, '', '#settings/' + t); };
   const body = { general: () => html`<${General} ...${props}/>`, network: () => html`<${Network} reload=${props.reload}/>`, access: () => html`<${Access}/>`, routing: () => html`<${Routing} models=${props.models}/>`,
-    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>`, mcp: () => html`<${McpServers}/>` }[tab] || (() => null);
+    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>`, mcp: () => html`<${McpServers}/>`, hermes: () => html`<${Hermes}/>` }[tab] || (() => null);
   return html`<div><div class="page-h"><h1>Einstellungen</h1></div>
     <div class="settings-grid"><nav class="subnav" aria-label="Einstellungen">${TABS.map(([k, l, i]) => html`<button key=${k} aria-current=${tab === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i} size=${16}/><span>${l}</span></button>`)}</nav>
       <div class="settings-body">${body()}</div></div></div>`;

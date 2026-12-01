@@ -986,6 +986,110 @@ def create_app(engine, sync: Sync) -> FastAPI:
         db.log(None, "mcp-removed", sid[:8])
         return {"ok": True}
 
+    # ---- Hermes Agent as a pool service (one container on the pool machine) ----
+    from . import hermes as hm
+    from .litellm_sync import load_secrets
+
+    def _hermes_dev(did=None):
+        st = db.get("hermes", {}) or {}
+        d = db.one("SELECT * FROM devices WHERE id=?", (did if did is not None else st.get("device_id"),))
+        if not d or not d["ssh_user"] or d["state"] != "active":
+            raise HTTPException(400, "Maschine mit SSH-Zugang wählen")
+        return d
+
+    async def _hermes_ssh(d, command, timeout=60, input=None):
+        try:
+            res = await ssh.run(cfg, d, command, timeout=timeout, input=input)
+        except PermissionError as ex:
+            raise HTTPException(409, str(ex))
+        except OSError as ex:
+            raise HTTPException(502, f"{d['display_name']}: SSH nicht erreichbar ({type(ex).__name__}).")
+        except asyncio.TimeoutError:
+            raise HTTPException(504, f"{d['display_name']}: hat zu lange gebraucht. Beim ersten Mal lädt Docker gut 3 GB, dann einfach noch einmal versuchen.")
+        if res["exit"] != 0:
+            raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-300:])
+        return res
+
+    @app.get("/api/hermes", dependencies=[Depends(authed)])
+    async def hermes_get():
+        st = db.get("hermes", {}) or {}
+        out = {"set_up": bool(st.get("device_id")), "ports": {"dashboard": hm.DASH_PORT, "api": hm.API_PORT}, "memory_limit": hm.MEMORY, "image": hm.IMAGE}
+        if not out["set_up"]:
+            return out
+        d = db.one("SELECT * FROM devices WHERE id=?", (st["device_id"],))
+        out.update(device={"id": st["device_id"], "name": d["display_name"] if d else "?", "ip": d["last_ip"] if d else ""}, username=st.get("username", ""))
+        try:
+            res = await ssh.run(cfg, d, hm.status_cmd(), timeout=20)
+            out.update(hm.parse_status(res["stdout"]))
+        except Exception as ex:
+            out.update(state="unknown", memory="", error=f"SSH: {type(ex).__name__}")
+        if d and out.get("state") == "running":
+            try:
+                r = await sync.http.get(f"http://{d['last_ip']}:{hm.API_PORT}/health", timeout=3.0)
+                out["api_ok"] = r.status_code == 200
+            except Exception:
+                out["api_ok"] = False
+        return out
+
+    @app.post("/api/hermes/start", dependencies=[Depends(authed)])
+    async def hermes_start(body: dict):
+        """First start: own LiteLLM key, config pointing at the pool, dashboard sign-in the user typed."""
+        if (db.get("hermes", {}) or {}).get("device_id"):
+            raise HTTPException(409, "Hermes ist schon eingerichtet")
+        d = _hermes_dev(body.get("device_id"))
+        user, pw = str(body.get("username", "")).strip(), str(body.get("password", ""))
+        if not hm.USER_RE.match(user):
+            raise HTTPException(400, "Benutzername: nur Buchstaben, Ziffern, Punkt, Strich")
+        if len(pw) < 10 or any(c in pw for c in "\n\r\0"):
+            raise HTTPException(400, "Passwort: mindestens 10 Zeichen")
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": "hermes", "metadata": {"created_by": "melli", "hermes": True}})
+        if r.status_code >= 300:
+            raise HTTPException(502, "LiteLLM: " + r.text[:150])
+        key, api_key = r.json()["key"], secrets.token_hex(24)
+        env = {"MELLI_API_KEY": key, "API_SERVER_ENABLED": "true", "API_SERVER_HOST": "0.0.0.0", "API_SERVER_PORT": str(hm.API_PORT), "API_SERVER_KEY": api_key,
+               "API_SERVER_MODEL_NAME": "hermes", "HERMES_DASHBOARD": "1", "HERMES_DASHBOARD_HOST": "0.0.0.0", "HERMES_DASHBOARD_PORT": str(hm.DASH_PORT),
+               "HERMES_DASHBOARD_BASIC_AUTH_USERNAME": user, "HERMES_DASHBOARD_BASIC_AUTH_PASSWORD": pw, "HERMES_DASHBOARD_BASIC_AUTH_SECRET": secrets.token_hex(32)}
+        try:
+            await _hermes_ssh(d, "sh -s", timeout=600, input=hm.start_script(f"http://{d['last_ip']}:4000", env))
+        except HTTPException:
+            await sync.http.post(f"{cfg['litellm_url']}/key/delete", headers=sync.headers(), json={"keys": [key]})   # no orphan key when the start failed
+            raise
+        save_secret(cfg, "hermes-litellm-key", key); save_secret(cfg, "hermes-api-key", api_key)
+        db.put("hermes", {"device_id": d["id"], "username": user, "started": time.time()})
+        db.log(d["id"], "hermes-started", "")
+        return {"ok": True, "note": "Hermes startet (beim ersten Mal 1–2 Minuten). Danach unter „Hermes öffnen“ mit deinem Benutzernamen anmelden."}
+
+    @app.post("/api/hermes/{action}", dependencies=[Depends(authed)])
+    async def hermes_action(action: str):
+        cmds = {"stop": (hm.stop_cmd(), None, 60), "resume": (hm.resume_cmd(), None, 60), "update": ("sh -s", hm.update_script(), 600)}
+        if action not in cmds:
+            raise HTTPException(404, "unknown action")
+        d = _hermes_dev()
+        cmd, inp, to = cmds[action]
+        await _hermes_ssh(d, cmd, timeout=to, input=inp)
+        db.log(d["id"], "hermes-" + action, "")
+        return {"ok": True}
+
+    @app.get("/api/hermes/api-key", dependencies=[Depends(authed)])
+    def hermes_api_key():
+        """Only on an explicit click: the key Open WebUI or another chat app needs to talk to Hermes."""
+        k = load_secrets(cfg).get("hermes-api-key")
+        if not k:
+            raise HTTPException(404, "Hermes ist nicht eingerichtet")
+        return {"key": k}
+
+    @app.delete("/api/hermes", dependencies=[Depends(authed)])
+    async def hermes_remove():
+        d = _hermes_dev()
+        await _hermes_ssh(d, hm.remove_cmd(), timeout=60)
+        key = load_secrets(cfg).get("hermes-litellm-key")
+        if key:
+            await sync.http.post(f"{cfg['litellm_url']}/key/delete", headers=sync.headers(), json={"keys": [key]})
+        save_secret(cfg, "hermes-litellm-key", ""); save_secret(cfg, "hermes-api-key", "")
+        db.put("hermes", {})
+        db.log(d["id"], "hermes-removed", "")
+        return {"ok": True, "note": "Hermes ist entfernt. Sein Gedächtnis liegt weiter im Ordner melli-hermes auf der Maschine, ein neuer Start macht dort weiter."}
+
     # ---- F16 Stinson ----
     from . import stinson as sti
 
