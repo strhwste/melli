@@ -1,8 +1,8 @@
 // Melli service worker. Rules: the page is always network-first (no stale UI after a deploy), /api and /ws are NEVER cached,
 // only icons are cached so the app shell has its icon offline.
-const ICONS = 'melli-assets-v1';
+const ICONS = 'melli-assets-v2';   // bump when icons or fonts change (v2: new logo)
 self.addEventListener('install', e => { self.skipWaiting(); });
-self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== ICONS).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
   if (e.request.method !== 'GET' || u.origin !== location.origin) return;
