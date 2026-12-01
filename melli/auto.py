@@ -127,6 +127,22 @@ def opts(engine) -> dict:
     return {**OPTS, **(engine.s("auto_opts") or {})}
 
 
+CAT_IDX = {"klein": 0, "mittel": 1, "gross": 2}
+
+
+def tier_index(rows: list[dict]) -> dict[str, int]:
+    """model -> size class 0/1/2 (klein/mittel/groß) relative to the models in `rows`, by parameter count; unknown sizes sit in the middle.
+    Shared by load_aware and the waiting room, so „groß“ means the same in both."""
+    models: dict[str, dict] = {}
+    for r in rows:
+        models.setdefault(r["m"], r)
+    uniq = list(models.values())
+    known = sorted([a for a in uniq if a.get("size")], key=lambda a: a["size"]); unknown = [a for a in uniq if not a.get("size")]
+    order = known[:len(known) // 2] + unknown + known[len(known) // 2:]
+    n = len(order); third = max(1, n // 3)
+    return {a["m"]: (0 if i < third else 2 if i >= n - third else 1) for i, a in enumerate(order)}
+
+
 def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | None = None, trace: list | None = None):
     """Pick a model for a size class WITH the current load in mind. cost = fit to the task + queue on the machine(s) holding it.
     Too small a model costs more than too big a one; beyond `max_queue` running requests a machine gets a big penalty, so `auto` moves on.
@@ -136,12 +152,8 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
     models: dict[str, dict] = {}
     for r in rows:
         models.setdefault(r["m"], r)
-    uniq = list(models.values())
-    known = sorted([a for a in uniq if a.get("size")], key=lambda a: a["size"]); unknown = [a for a in uniq if not a.get("size")]
-    order = known[:len(known) // 2] + unknown + known[len(known) // 2:]
-    n = len(order); third = max(1, n // 3)
-    tier_idx = {a["m"]: (0 if i < third else 2 if i >= n - third else 1) for i, a in enumerate(order)}
-    cat_idx = {"klein": 0, "mittel": 1, "gross": 2}.get(category, 1)
+    tier_idx = tier_index(rows)
+    cat_idx = CAT_IDX.get(category, 1)
     explicit = [m for m in ((tiers or {}).get(category) or []) if m in models]
     pool = [m for m in models if (m in explicit)] if explicit else list(models)
     perf_note = ""
@@ -316,6 +328,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     dm = engine.s("decision_model")                                     # {"model": "..."} (address from the pool) or old style {"model", "base_url"}
     smart = engine.s("auto_mode") == "klug"
     prefix = ""
+    cat_used = None                                                     # size class the request needs, for the waiting room (None = unknown)
     if not choice and smart and len(names) > 1:                         # "klug": a small language model reads the request and says how hard it is
         target = decision_target(engine, dm)
         if target:
@@ -325,7 +338,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
                 trace: list[str] = []
                 m, note = load_aware(engine, ready_rows, cat, f, tiers, trace)
                 if m:
-                    choice = m
+                    choice = m; cat_used = cat
                     reason = f"Kluge Wahl: „{CAT_LABEL.get(cat, cat)}“" + (f", {why}" if why else "") + f" ({target[0]}, {int((time.time() - t1) * 1000)} ms)" + (f" · {note}" if note else "")
                     detail = " | ".join(trace)
             except asyncio.TimeoutError:
@@ -346,6 +359,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
             trace = []
             m, note = load_aware(engine, ready_rows, cat, f, tiers, trace)
             if m:
+                cat_used = cat
                 choice, reason = m, prefix + f"Aufgabe eingestuft als „{CAT_LABEL.get(cat, cat)}“ ({round(score * 100)} % sicher, ~{f['tokens']} Token{', Code' if f['code'] else ''}{', Werkzeuge' if f['tools'] else ''}{', Bild' if f['image'] else ''})" + (f" · {note}" if note else "")
                 detail = " | ".join(trace)
         except Exception as ex:
@@ -379,4 +393,4 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         STICKY[key] = (choice, time.time())
     # second choices: other ready models, so a failure of the first does not end the request
     others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -a["priority"])) if a["m"] != choice]
-    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others[:2], "ms": int((time.time() - t0) * 1000)}
+    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others[:2], "cat": cat_used, "ms": int((time.time() - t0) * 1000)}

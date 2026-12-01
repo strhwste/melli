@@ -375,6 +375,115 @@ class T7Smart(unittest.TestCase):
         self.assertEqual(self.c.post("/api/auto/try", json={"text": " "}).status_code, 400)
 
 
+class TWaitRoom(unittest.TestCase):
+    """Waiting room: send only when a machine has a free slot, oldest first, auto may switch but never to a smaller class."""
+    def setUp(self):
+        self.c, self.e, self.db = make()
+        for i, name in enumerate(["big-27b", "mid-12b", "small-4b"]):
+            d, _ = self.e.device_for(f"10.0.2.{i+5}", f"dc:a6:32:dd:bb:0{i}")
+            self.db.update("devices", "id", d["id"], state="active", priority=5, display_name=f"m{i}")
+            eid = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], "lmstudio", 1234, "http://x", "online"))
+            self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context) VALUES(?,?,?,?,?)", (eid, name, 1, 32768, 32768))
+        self.db.put("auto_opts", {"max_queue": 1})
+        self.db.put("waitroom", {"enabled": True, "max_wait_s": 120})
+        self.wr = self.e.waitroom
+
+    def run_on(self, rid, dev):
+        self.e.flow.event({"id": rid, "kind": "start", "model": "x"}); self.e.flow.event({"id": rid, "kind": "dispatch", "device": dev})
+
+    def test_off_by_default_and_unloaded_models_pass(self):
+        self.db.put("waitroom", None)
+        self.assertEqual(self.wr.admit({"id": "a", "model": "big-27b"}), {"go": True})
+        self.db.put("waitroom", {"enabled": True})
+        self.assertTrue(self.wr.admit({"id": "b", "model": "gibt-es-nicht"})["go"])           # not loaded anywhere: normal path (wake/load/extern)
+
+    def test_waits_for_free_slot_then_goes_and_holds_the_slot(self):
+        self.run_on("busy", "m0")
+        r = self.wr.admit({"id": "q1", "model": "big-27b"}, now=1000)
+        self.assertFalse(r["go"]); self.assertEqual((r["target"], r["pos"]), ("m0", 1))
+        snap = self.e.flow.snapshot(); q = [x for x in snap["requests"] if x["id"] == "q1"][0]
+        self.assertEqual((q["state"], q["target"]), ("queued", "m0")); self.assertEqual(snap["inflight"].get("m0"), 1)   # queued does not count at the machine
+        self.e.flow.event({"id": "busy", "kind": "end", "ok": True})
+        r = self.wr.admit({"id": "q1", "model": "big-27b"}, now=1003)
+        self.assertTrue(r["go"]); self.assertEqual(r["device"], "m0"); self.assertIn("gewartet", r["note"])
+        r2 = self.wr.admit({"id": "q2", "model": "big-27b"}, now=1003.1)          # the slot is held until q1's dispatch arrives
+        self.assertFalse(r2["go"])
+
+    def test_oldest_first(self):
+        self.run_on("busy", "m0")
+        self.assertFalse(self.wr.admit({"id": "old", "model": "big-27b"}, now=100)["go"])
+        self.assertFalse(self.wr.admit({"id": "new", "model": "big-27b"}, now=101)["go"])
+        self.e.flow.event({"id": "busy", "kind": "end", "ok": True})
+        self.assertFalse(self.wr.admit({"id": "new", "model": "big-27b"}, now=102)["go"])      # asks first, but the older one gets the slot
+        self.assertTrue(self.wr.admit({"id": "old", "model": "big-27b"}, now=102.2)["go"])
+
+    def test_auto_switches_only_to_big_enough(self):
+        self.run_on("b0", "m0"); self.run_on("b1", "m1")                       # big and mid busy, only small is free
+        self.assertFalse(self.wr.admit({"id": "g", "model": "big-27b", "auto": True, "cat": "gross"}, now=10)["go"])
+        self.assertFalse(self.wr.admit({"id": "m", "model": "mid-12b", "auto": True, "cat": "mittel"}, now=10)["go"])
+        self.assertFalse(self.wr.admit({"id": "u", "model": "mid-12b", "auto": True, "cat": None}, now=10)["go"])     # unknown class: not below 12B
+        self.assertFalse(self.wr.admit({"id": "x", "model": "mid-12b"}, now=10)["go"])                            # named model: never switched
+        self.wr.leave("g")                                                      # (otherwise the older 'gross' request would rightly get the big model first)
+        self.e.flow.event({"id": "b0", "kind": "end", "ok": True})              # big frees up
+        r = self.wr.admit({"id": "m", "model": "mid-12b", "auto": True, "cat": "mittel"}, now=11)
+        self.assertTrue(r["go"]); self.assertEqual((r["model"], r["device"]), ("big-27b", "m0")); self.assertIn("weiche", r["note"])
+        r = self.wr.admit({"id": "k", "model": "big-27b", "auto": True, "cat": "klein"}, now=11)
+        self.assertTrue(r["go"]); self.assertEqual(r["model"], "small-4b")      # a small task may go to the free small model
+
+    def test_stale_leave_and_max_wait(self):
+        self.run_on("busy", "m0")
+        self.assertFalse(self.wr.admit({"id": "gone", "model": "big-27b"}, now=50)["go"])
+        self.assertFalse(self.wr.admit({"id": "other", "model": "big-27b"}, now=60)["go"])       # 'gone' has not asked for 10 s: dropped
+        self.assertNotIn("gone", self.wr.w)
+        self.wr.leave("other"); self.assertNotIn("other", self.wr.w)
+        self.assertEqual([x for x in self.e.flow.snapshot()["requests"] if x["id"] == "other"][0]["state"], "failed")
+        self.assertFalse(self.wr.admit({"id": "slow", "model": "big-27b"}, now=200)["go"])
+        r = self.wr.admit({"id": "slow", "model": "big-27b"}, now=320.5)
+        self.assertTrue(r["go"]); self.assertIn("trotzdem gesendet", r["note"])
+
+    def test_hook_pick_respects_admitted_device_and_wait_loop(self):
+        import asyncio, importlib.util, json, sys, threading, types
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        for mod in ("litellm", "litellm.integrations", "litellm.integrations.custom_logger"):
+            sys.modules.setdefault(mod, types.ModuleType(mod))
+        sys.modules["litellm.integrations.custom_logger"].CustomLogger = object
+        spec = importlib.util.spec_from_file_location("hook_wr", "litellm/custom_callbacks.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        deps = [{"model_info": {"id": "a", "device": "m0"}, "litellm_params": {"order": 1}}, {"model_info": {"id": "b", "device": "m1"}, "litellm_params": {"order": 9}}]
+        self.assertEqual(m.pick(deps, 0, "m1")[0]["model_info"]["id"], "b")             # better rank, but the slot was reserved on m1
+        self.assertEqual(m.pick(deps, 0)[0]["model_info"]["id"], "a")
+        answers = [{"go": False, "pos": 1, "target": "m0"}, {"go": True, "model": "big-27b", "device": "m0", "note": "Wartezimmer: weiche aus"}]
+        seen = []
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append((self.path, json.loads(self.rfile.read(int(self.headers["content-length"])))))
+                out = answers.pop(0) if self.path.endswith("/admit") and answers else {"go": False} if self.path.endswith("/admit") else {"ok": True}
+                self.send_response(200); self.send_header("content-type", "application/json"); self.end_headers(); self.wfile.write(json.dumps(out).encode())
+            def log_message(self, *a): pass
+        srv = HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+        m.CP = f"http://127.0.0.1:{srv.server_address[1]}"; m.WAIT_POLL_S = 0.05
+        data = {"model": "mid-12b", "messages": [{"role": "user", "content": "hi"}], "fallbacks": ["big-27b", "small-4b"], "metadata": {"melli_req": "r1", "melli_auto": True, "melli_cat": "mittel", "melli_reason": "eingestuft"}}
+        asyncio.run(m.wait_room(data))
+        self.assertEqual(data["model"], "big-27b"); self.assertEqual(data["metadata"]["melli_device"], "m0")
+        self.assertEqual(data["fallbacks"], ["small-4b", "mid-12b"]); self.assertIn("weiche aus", data["metadata"]["melli_reason"])
+        self.assertEqual(seen[0][1]["cat"], "mittel")
+
+        async def cancelled():                                                   # client hangs up while waiting -> withdrawn
+            t = asyncio.create_task(m.wait_room({"model": "big-27b", "messages": [], "metadata": {"melli_req": "r2"}}))
+            await asyncio.sleep(0.2); t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+            await asyncio.sleep(0.3)
+        asyncio.run(cancelled())
+        srv.shutdown()
+        self.assertIn(("/internal/leave", {"id": "r2"}), seen)
+        m.CP = "http://127.0.0.1:9"                                               # control unreachable: the request just goes
+        d3 = {"model": "x", "messages": [], "metadata": {"melli_req": "r3"}}
+        asyncio.run(m.wait_room(d3)); self.assertEqual(d3["model"], "x")
+
+
 class T8(unittest.TestCase):
     def test_t27_batch_pauses_when_busy_and_resumes(self):
         import asyncio, json, threading

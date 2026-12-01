@@ -48,6 +48,8 @@ class Engine:
         self.bad: dict[tuple, dict] = {}      # (device name, model) -> {"fails": [ts], "until": ts, "err": str}
         from .flow import Flow
         self.flow = Flow(int(cfg.get("slots_per_device", 1)))
+        from .waitroom import WaitRoom
+        self.waitroom = WaitRoom(self)
 
     # ---------- settings ----------
     def s(self, key, default=None):

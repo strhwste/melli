@@ -226,7 +226,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
-    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
@@ -671,8 +671,18 @@ def create_app(engine, sync: Sync) -> FastAPI:
             cands = json.loads(a["models"]) if a else None
         return await auto.decide(engine, body, dry=bool(body.get("dry")), candidates=cands)
 
+    @app.post("/internal/admit", dependencies=[Depends(internal)])
+    async def internal_admit(body: dict):          # async on purpose: runs on the event loop, one at a time, so no two admits hand out the same slot
+        """Waiting room: may this chat request be sent now? -> {go, device?, model?, note?} or {go: false, pos, target}"""
+        return engine.waitroom.admit(body)
+
+    @app.post("/internal/leave", dependencies=[Depends(internal)])
+    async def internal_leave(body: dict):
+        engine.waitroom.leave(str(body.get("id") or ""))
+        return {"ok": True}
+
     @app.post("/internal/flow", dependencies=[Depends(internal)])
-    def internal_flow(body: dict):
+    async def internal_flow(body: dict):             # async: flow events and admits must not change the flow from two threads at once
         from . import calllog
         if body.get("kind") == "start":
             app_ = calllog.detect_app(body.get("ua", ""), body.get("tag", ""), engine.s("app_patterns", None) or calllog.DEFAULT_APP_PATTERNS)

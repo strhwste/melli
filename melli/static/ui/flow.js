@@ -16,6 +16,7 @@ export function Flow({ flow, devices, onOpen }) {
   const clients = [...new Set(reqs.map((r) => r.client))];
   const running = reqs.filter((r) => r.state === 'running' || r.state === 'waiting').length;
   const routing = reqs.filter((r) => r.state === 'routing').length;
+  const queued = reqs.filter((r) => r.state === 'queued');          // in Melli's waiting room: NOT sent yet, not at any machine
   const last = [...reqs].reverse().find((r) => r.device);
 
   const curve = (l) => { const mx = (l.x1 + l.x2) / 2; return `M${l.x1} ${l.y1} C${mx} ${l.y1} ${mx} ${l.y2} ${l.x2} ${l.y2}`; };
@@ -55,7 +56,7 @@ export function Flow({ flow, devices, onOpen }) {
         const p = prev.current[r.id], c = 'c:' + r.client, dv = 'd:' + r.device;
         if (!p) fly(c, 'hub', r.external ? 'ext' : '');
         const active = (s) => s === 'running' || s === 'waiting';
-        if (active(r.state) && (!p || p === 'routing')) fly('hub', dv, r.external ? 'ext' : '', 650, p ? 0 : 450);
+        if (active(r.state) && (!p || p === 'routing' || p === 'queued')) fly('hub', dv, r.external ? 'ext' : '', 650, p ? 0 : 450);
         if ((r.state === 'done' || r.state === 'failed') && p && p !== 'done' && p !== 'failed') { fly(dv, 'hub', 'ret', 600); fly('hub', c, 'ret', 600, 620); }
       }
     }
@@ -82,20 +83,22 @@ export function Flow({ flow, devices, onOpen }) {
       }) : html`<div class="empty" data-node="c:leer">Gerade fragt niemand an.<br/>Sobald ein Tool Melli nutzt, erscheint es hier.</div>`}
     </div>
 
-    <div class=${'col hub ' + (routing || running ? 'active' : '')}>
+    <div class=${'col hub ' + (routing || running || queued.length ? 'active' : '')}>
       <div class="core" data-node="hub" ref=${core}><span class="halo"></span><span class="rg"></span><span class="rg r2"></span><span class="orbit"></span><${Plane}/></div>
       <div class="lbl">MELLI</div>
       <div class="why" key=${last ? last.id + last.state : routing}>${last ? html`<b>→ ${last.device}</b><br/>${last.reason || ''}` : routing ? 'wählt gerade …' : 'wartet auf Anfragen'}</div>
+      ${queued.length ? html`<div class="wroom" role="status"><b><${Icon} name="pause" size=${12}/> Wartezimmer: ${queued.length}</b>
+        ${queued.slice(0, 4).map((r) => html`<div key=${r.id} class="dim">${clientLabel(r.client)} → ${r.target || '?'} · Platz ${r.pos || '?'} · ${Math.round(r.age)} s<br/><span style="font-size:11px">noch nicht gesendet, ${shortModel(r.model)}</span></div>`)}</div>` : ''}
     </div>
 
     <div class="col col-dev"><h3>Wer antwortet</h3>
       ${pool.length ? pool.map((d) => {
-        const st = deviceState(d), n = (flow.inflight || {})[d.display_name] || 0, slots = flow.slots || 1;
+        const st = deviceState(d), n = (flow.inflight || {})[d.display_name] || 0, slots = flow.slots || 1, nq = queued.filter((r) => r.target === d.display_name).length;
         const loaded = (d.endpoints || []).flatMap((e) => (e.models || []).filter((m) => m.loaded)), broken = (d.endpoints || []).flatMap((e) => (e.models || []).filter((m) => m.broken));
         const g = d.gpu_stats && d.gpu_stats.mem_total ? d.gpu_stats : null;
         return html`<button class=${'node ' + st.k + (n ? ' work' : '')} key=${d.id} data-node=${'d:' + d.display_name} onClick=${() => onOpen(d.id)} style="text-align:left;color:inherit;width:100%">
           <div class="t"><${Icon} name=${deviceKind(d)}/><span class="nm">${d.display_name}</span><span class="sp"></span>${st.icon ? html`<${Icon} name=${st.icon} cls="dim"/>` : ''}<span class=${'dot ' + st.tone}></span></div>${st.k === 'off' ? html`<span class="zz" aria-hidden="true">z</span>` : ''}
-          <div class="sub">${st.k === 'on' || st.k === 'work' ? (n ? `${Math.min(n, slots)} arbeitet${n > slots ? ` · ${n - slots} wartet` : ''}` : 'bereit') : st.label}${loaded[0] ? ' · ' + shortModel(loaded[0].model_id) : ''}</div>
+          <div class="sub">${st.k === 'on' || st.k === 'work' ? (n ? `${Math.min(n, slots)} arbeitet${n > slots ? ` · ${n - slots} wartet` : ''}` : 'bereit') : st.label}${loaded[0] ? ' · ' + shortModel(loaded[0].model_id) : ''}${nq ? ` · ${nq} im Wartezimmer` : ''}</div>
           ${st.k === 'on' ? html`<div class="slots">${Array.from({ length: Math.max(slots, n) }, (_, i) => html`<span key=${i} class=${'slot ' + (i < Math.min(n, slots) ? 'run' : i < n ? 'wait' : '')}></span>`)}</div>` : ''}
           ${g ? html`<div class="bar" style="margin-top:8px" title=${`${Math.round(g.mem_used / 1024)} von ${Math.round(g.mem_total / 1024)} GB Grafikspeicher`}><i style=${'width:' + Math.round(100 * g.mem_used / g.mem_total) + '%'}></i></div>` : ''}
           ${broken.length ? html`<div class="sub" style="color:var(--bad)" title=${broken[0].broken}><${Icon} name="triangle-alert" size=${12}/> ${shortModel(broken[0].model_id)} antwortet nicht</div>` : ''}

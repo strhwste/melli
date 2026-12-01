@@ -98,9 +98,14 @@ def device_busy(device):
     return sum(n for did, n in INFLIGHT.items() if n and DEVOF.get(did) == device)
 
 
-def pick(deployments, need=0):
+def pick(deployments, need=0, device=None):
     """Melli's own choice (the LiteLLM router in this version ignores `order`): best rank wins, ties go to the device with the
-    fewest running requests, then random. Rank comes from Melli (priority, loaded, strategy) via litellm_params.order."""
+    fewest running requests, then random. Rank comes from Melli (priority, loaded, strategy) via litellm_params.order.
+    `device`: the machine Melli's waiting room has reserved a slot on; only its deployments count (if it has any)."""
+    if device:
+        mine = [d for d in deployments if (d.get("model_info") or {}).get("device") == device]
+        if mine:
+            deployments = mine
     skipped = []
     if need:
         fits = [d for d in deployments if not (d.get("model_info") or {}).get("ctx") or (d.get("model_info") or {})["ctx"] >= need]
@@ -141,12 +146,69 @@ def pick(deployments, need=0):
     return [chosen]
 
 
+WAIT_CALLS = {"completion", "acompletion", "anthropic_messages", "responses", "aresponses"}
+WAIT_POLL_S = 0.5
+
+
+async def wait_room(data):
+    """Melli's waiting room: hold the request HERE until a machine has a free slot, instead of piling it into LM Studio's queue.
+    Control decides (POST /internal/admit); if it is unreachable or too old to know the endpoint, the request simply goes.
+    A request whose client hangs up while waiting is withdrawn (finally -> /internal/leave), it is never sent later."""
+    md = data.setdefault("metadata", {})
+    rid = md.get("melli_req")
+    if not rid:
+        return
+    body = {"id": rid, "model": data["model"], "auto": bool(md.get("melli_auto")), "cat": md.get("melli_cat"), "alias": md.get("melli_alias"),
+            "need": estimate_tokens(data)}
+    admitted = False
+    t0 = _time.time()
+    try:
+        while True:
+            try:
+                async with httpx.AsyncClient(timeout=3) as c:
+                    r = await c.post(f"{CP}/internal/admit", json=body, headers=H)
+                if r.status_code != 200:
+                    admitted = True
+                    return                                   # older control without a waiting room, or an error: do not hold anything
+                d = r.json()
+            except Exception:
+                admitted = True
+                return
+            if d.get("go"):
+                admitted = True
+                if d.get("model") and d["model"] != data["model"]:
+                    old = data["model"]
+                    data["model"] = d["model"]
+                    if data.get("fallbacks"):
+                        data["fallbacks"] = [m for m in data["fallbacks"] if m != d["model"]] + ([old] if old not in data["fallbacks"] else [])
+                if d.get("device"):
+                    md["melli_device"] = d["device"]
+                if d.get("note"):
+                    md["melli_reason"] = " · ".join(x for x in (md.get("melli_reason", ""), d["note"]) if x)
+                return
+            if _time.time() - t0 > 900:
+                admitted = True
+                return                                       # safety net; control's own max wait ends it much earlier
+            await asyncio.sleep(WAIT_POLL_S)
+    finally:
+        if not admitted:                                     # cancelled while waiting (client gone, proxy stopping)
+            asyncio.create_task(post_leave(rid))
+
+
+async def post_leave(rid):
+    try:
+        async with httpx.AsyncClient(timeout=2) as c:
+            await c.post(f"{CP}/internal/leave", json={"id": rid}, headers=H)
+    except Exception:
+        pass
+
+
 class MelliHandler(CustomLogger):
     async def async_filter_deployments(self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None):
         try:
             need = estimate_tokens({"messages": messages or [], "max_tokens": (request_kwargs or {}).get("max_tokens") or (request_kwargs or {}).get("max_completion_tokens") or 0})
-            chosen = pick(healthy_deployments, need)
             rk = request_kwargs or {}
+            chosen = pick(healthy_deployments, need, (rk.get("metadata") or {}).get("melli_device"))
             cid = rk.get("litellm_call_id") or (rk.get("metadata") or {}).get("melli_req")
             mi = (chosen[0].get("model_info") or {}) if len(chosen) == 1 else {}
             if cid and mi.get("mode") and not messages:         # speech/image servers: LiteLLM has no pre-call deployment hook for these, so the choice is announced here
@@ -225,6 +287,12 @@ class MelliHandler(CustomLogger):
         self._done(kwargs, False, (str(kwargs.get("exception") or "") + " " + str(response_obj or ""))[:300], None, start_time, end_time)
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        out = await self._pre_call(user_api_key_dict, cache, data, call_type)
+        if call_type in WAIT_CALLS and isinstance(out, dict) and out.get("model"):
+            await wait_room(out)
+        return out
+
+    async def _pre_call(self, user_api_key_dict, cache, data, call_type):
         model = data.get("model")
         if model and call_type in MEDIA_CALLS:       # speech-to-text, speech, images: no routing decisions here, but they belong in the live flow and the statistics
             rid = str(data.get("litellm_call_id") or uuid.uuid4().hex[:10])
@@ -279,6 +347,7 @@ class MelliHandler(CustomLogger):
                     d = (await c.post(f"{CP}/internal/decide", content=json.dumps(payload, default=str), headers={**H, "content-type": "application/json"})).json()
                 if d.get("model"):
                     data["model"] = model = d["model"]
+                    data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=d.get("cat"))       # the waiting room may switch it, never to a smaller class
                     if d.get("fallbacks"):
                         data["fallbacks"] = list(d["fallbacks"])          # LiteLLM tries these next if the chosen model fails
                     data.setdefault("metadata", {})["melli_reason"] = d.get("reason", ""); data["metadata"]["melli_detail"] = d.get("detail", "")
@@ -299,6 +368,7 @@ class MelliHandler(CustomLogger):
                 if r.get("alias_strategy") == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
                     dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
                     if dd.get("model"):
+                        data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=model)
                         data["model"] = dd["model"]
                         data.setdefault("metadata", {})["melli_reason"] = dd.get("reason", ""); data["metadata"]["melli_detail"] = dd.get("detail", "")
                         if dd.get("fallbacks"):
