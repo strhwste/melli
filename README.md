@@ -30,10 +30,10 @@
 ## 🛰️ Live, not a mock-up
 
 <p align="center">
-  <img src="docs/readme/flow.gif" width="100%" alt="Live flow of a real Melli pool: six senders on the left, Melli in the middle, five machines on the right; chat requests queue on Wohnzimmer, a voice memo is transcribed by Whisper on HOAS">
+  <img src="docs/readme/flow.jpg" width="100%" alt="Live flow of a real Melli pool: six senders on the left, Melli in the middle, five machines on the right; chat requests queue on Wohnzimmer, a voice memo is transcribed by Whisper on HOAS">
 </p>
 
-<sub>Recorded on a real home pool, with real machines and real answers. The requests were sent for this recording (the sender names come from the <code>X-Melli-Client</code> header). OpenCode, Claude Code and Hermes ask for <code>auto</code> and land on the 27B model in the living room (one running, the rest queued in yellow), embeddings go to the Surface laptop, and a voice memo is transcribed by Whisper on the pool host. The red dashed machine is switched off, so Melli leaves it out.</sub>
+<sub>A moment on a real home pool, with real machines and real answers. The requests were sent for this picture (the sender names come from the <code>X-Melli-Client</code> header). OpenCode, Claude Code and Hermes ask for <code>auto</code> and land on the 27B model in the living room (one running, the rest queued in yellow), embeddings go to the Surface laptop, and a voice memo is transcribed by Whisper on the pool host. The red dashed machine is switched off, so Melli leaves it out.</sub>
 
 ## ✨ What you get
 
