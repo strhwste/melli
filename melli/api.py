@@ -689,6 +689,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             body["client"] = calllog.client_label(db, body.get("ip", ""), app_) if body.get("ip") else (body.get("key_alias") or "client")
         engine.flow.event(body)
         if body.get("kind") == "end":
+            engine.ondemand.end(str(body.get("id") or ""))
             engine.report_result(body.get("device", ""), body.get("model", ""), bool(body.get("ok")), body.get("error", ""))
             r = engine.flow.reqs.get(body["id"])
             if r:
@@ -702,6 +703,58 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.get("/api/flow", dependencies=[Depends(authed)])
     def get_flow():
         return engine.flow.snapshot()
+
+    # ---- speech servers that start only on demand (melli/ondemand.py) ----
+    @app.post("/internal/ondemand", dependencies=[Depends(internal)])
+    async def internal_ondemand(body: dict):
+        """The hook asks before a speech request goes out: start the stopped container and wait until it answers."""
+        return await engine.ondemand.ensure(str(body.get("model") or ""), str(body.get("id") or ""))
+
+    @app.get("/api/ondemand", dependencies=[Depends(authed)])
+    def ondemand_list():
+        od = engine.ondemand
+        rows = db.q("""SELECT e.id, e.server_type, e.port, e.status, d.display_name, d.ssh_user FROM endpoints e JOIN devices d ON d.id=e.device_id
+                       WHERE d.state='active' AND e.server_type IN ('whisper','tts') ORDER BY d.display_name, e.port""")
+        now = time.time()
+        out = []
+        for r in rows:
+            c = od.conf(r["id"])
+            lu = od.last_used.get(r["id"])
+            out.append({"endpoint_id": r["id"], "device": r["display_name"], "type": r["server_type"], "port": r["port"], "status": r["status"],
+                        "ssh": bool(r["ssh_user"]), "enabled": bool(c), "container": (c or {}).get("container", ""),
+                        "idle_min": (c or {}).get("idle_min", 10), "state": od.state.get(r["id"], ""),
+                        "idle_left_s": max(0, int(c["idle_min"] * 60 - (now - lu))) if c and lu and r["status"] == "online" else None})
+        return out
+
+    @app.put("/api/ondemand/{eid}", dependencies=[Depends(authed)])
+    async def ondemand_put(eid: int, body: dict):
+        e = db.one("SELECT e.*, d.ssh_user FROM endpoints e JOIN devices d ON d.id=e.device_id WHERE e.id=?", (eid,))
+        if not e or e["server_type"] not in ("whisper", "tts"):
+            raise HTTPException(404, "Sprachdienst nicht gefunden")
+        if not body.get("enabled"):
+            engine.ondemand.configure(eid, None)
+            db.log(e["device_id"], "ondemand-off", "")
+            return {"ok": True, "note": "Läuft wieder dauerhaft, wenn du ihn startest. Melli stoppt ihn nicht mehr."}
+        if not e["ssh_user"]:
+            raise HTTPException(400, "Dafür braucht Melli SSH-Zugang zu diesem Rechner (Einstellungen → SSH einrichten).")
+        name = str(body.get("container") or "").strip()
+        if not name:                                     # find the container that publishes this port
+            d = db.one("SELECT * FROM devices WHERE id=?", (e["device_id"],))
+            try:
+                res = await ssh.run(cfg, d, f"docker ps -a --filter publish={int(e['port'])} --format '{{{{.Names}}}}'", timeout=20)
+            except Exception as ex:
+                raise HTTPException(502, f"{d['display_name']}: SSH nicht erreichbar ({type(ex).__name__}).")
+            names = [x.strip() for x in res["stdout"].splitlines() if x.strip()]
+            if len(names) != 1:
+                raise HTTPException(400, f"Kein eindeutiger Docker-Container auf Port {e['port']} gefunden" + (f" ({', '.join(names)})" if names else "") + ". Bitte den Namen eintragen.")
+            name = names[0]
+        try:
+            engine.ondemand.configure(eid, name, body.get("idle_min", 10))
+        except ValueError as ex:
+            raise HTTPException(400, str(ex))
+        db.log(e["device_id"], "ondemand-on", f"{name}, {body.get('idle_min', 10)} min")
+        sync.dirty.set()
+        return {"ok": True, "container": name}
 
     @app.post("/internal/log", dependencies=[Depends(internal)])
     def internal_log(body: dict):

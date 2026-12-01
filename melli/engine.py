@@ -50,6 +50,8 @@ class Engine:
         self.flow = Flow(int(cfg.get("slots_per_device", 1)))
         from .waitroom import WaitRoom
         self.waitroom = WaitRoom(self)
+        from .ondemand import OnDemand
+        self.ondemand = OnDemand(self)        # speech servers that Melli starts only when a request needs them
 
     # ---------- settings ----------
     def s(self, key, default=None):
@@ -291,7 +293,7 @@ class Engine:
         return changed or sig_before != self.models_sig(e["id"])
 
     def notify_status(self, e, status):
-        if not self.notifier:
+        if not self.notifier or e["id"] in self.ondemand.ids():      # started and stopped by Melli on purpose: not news
             return
         recent = self.db.one("SELECT COUNT(*) n FROM requests WHERE device=? AND ts>?", (e["dname"], time.time() - 60))["n"]
         if status == "offline" and e["status"] == "online" and e["dstate"] == "active":
@@ -368,6 +370,8 @@ class Engine:
         for d in self.db.q("SELECT * FROM devices WHERE state!='seen' OR present=1 ORDER BY priority DESC, display_name"):
             eps = self.db.q("SELECT * FROM endpoints WHERE device_id=?", (d["id"],))
             for e in eps:
+                od = self.ondemand.conf(e["id"])
+                e["ondemand"] = {**od, "state": self.ondemand.state.get(e["id"], "")} if od else None
                 e["models"] = self.db.q("SELECT model_id, loaded, context_length, loaded_context FROM offers WHERE endpoint_id=? ORDER BY model_id", (e["id"],))
                 for m in e["models"]:
                     bad = self.bad.get((d["display_name"], m["model_id"]))

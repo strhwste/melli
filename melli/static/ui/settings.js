@@ -278,6 +278,38 @@ function McpServers() {
       <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//></div>`;
 }
 
+/* ---------------------------------------------------------------- Sprachdienste nur bei Bedarf */
+const ODSTATE = { online: 'läuft', offline: 'aus', degraded: 'gestört' };
+function OnDemand() {
+  const [list, load] = useLoad(() => api('/api/ondemand'));
+  const [edit, setEdit] = useState({});
+  const [busy, setBusy] = useState(null);
+  useEffect(() => { const t = setInterval(load, 15000); return () => clearInterval(t); }, []);
+  if (!list) return html`<div class="dim">Lade …</div>`;
+  const val = (r, k) => (edit[r.endpoint_id] || {})[k] ?? r[k];
+  const set = (r, k, v) => setEdit({ ...edit, [r.endpoint_id]: { ...(edit[r.endpoint_id] || {}), [k]: v } });
+  const save = async (r, enabled) => {
+    setBusy(r.endpoint_id);
+    try {
+      const res = await api('/api/ondemand/' + r.endpoint_id, { method: 'PUT', body: { enabled, container: enabled ? val(r, 'container') : '', idle_min: +val(r, 'idle_min') || 10 } });
+      toast(enabled ? `Gespeichert: ${res.container} startet bei Bedarf` : res.note || 'Ausgeschaltet');
+      setEdit({ ...edit, [r.endpoint_id]: undefined }); load();
+    } catch (e) { errMsg(e); }
+    setBusy(null);
+  };
+  const kind = (t) => (t === 'whisper' ? 'Spracherkennung (Whisper)' : 'Sprachausgabe (TTS)');
+  return html`<div class="stack"><${Section} title="Sprachdienste nur bei Bedarf" sub="Spracherkennung und Sprachausgabe brauchen Arbeitsspeicher, auch wenn niemand spricht. Melli kann sie ausgeschaltet lassen und erst starten, wenn eine Anfrage kommt. Die erste Anfrage dauert dann etwas länger (der Dienst muss erst hochfahren). Nach der Ruhezeit ohne Anfrage schaltet Melli ihn wieder aus.">
+    ${!list.length ? html`<div class="dim">Kein Sprachdienst im Pool gefunden.</div>` : ''}
+    ${list.map((r) => html`<div class="crow" key=${r.endpoint_id} style="flex-wrap:wrap;gap:10px"><${Icon} name="power"/>
+      <div class="sp" style="min-width:200px"><b>${kind(r.type)}</b> auf ${r.device} <span class="dim">(Port ${r.port})</span>
+        <div class="dim" style="font-size:12px">Jetzt: ${r.state && r.state.startsWith('Fehler') ? r.state : (r.state === 'startet' ? 'startet …' : ODSTATE[r.status] || r.status)}${r.enabled && r.idle_left_s != null && r.status === 'online' ? ` · geht in ${Math.ceil(r.idle_left_s / 60)} min aus, wenn keine Anfrage kommt` : ''}</div></div>
+      ${!r.ssh ? html`<span class="dim">braucht SSH-Zugang zum Rechner</span>` : html`
+        <label class="row" style="gap:6px"><input type="checkbox" checked=${r.enabled} disabled=${busy === r.endpoint_id} onChange=${(e) => save(r, e.target.checked)}/> nur bei Bedarf</label>
+        <label class="row" style="gap:6px">ausschalten nach <input style="width:64px" inputmode="numeric" value=${val(r, 'idle_min')} onInput=${(e) => set(r, 'idle_min', e.target.value)}/> min</label>
+        ${r.enabled ? html`<span class="dim mono" style="font-size:12px">${r.container}</span><button class="btn sm" disabled=${busy === r.endpoint_id} onClick=${() => save(r, true)}><${Icon} name="save" size=${13}/> Speichern</button>` : ''}`}</div>`)}
+    <p class="dim" style="margin:10px 0 0">Melli findet den Docker-Container über den Port selbst. Ausschalten der Funktion lässt den Dienst so, wie er gerade ist.</p><//></div>`;
+}
+
 /* ---------------------------------------------------------------- Hermes */
 function Hermes() {
   const [h, load] = useLoad(() => api('/api/hermes'));
@@ -437,13 +469,13 @@ function HomeAssistant() {
 
 /* ---------------------------------------------------------------- shell of the settings area */
 const TABS = [['general', 'Allgemein', 'sliders-horizontal'], ['network', 'Netz', 'radar'], ['access', 'Zugang', 'users'], ['routing', 'Modelle & Routing', 'route'], ['providers', 'Externe Anbieter', 'cloud'],
-  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house'], ['mcp', 'Werkzeuge (MCP)', 'wrench'], ['hermes', 'Hermes', 'bot']];
+  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house'], ['mcp', 'Werkzeuge (MCP)', 'wrench'], ['hermes', 'Hermes', 'bot'], ['ondemand', 'Sprache bei Bedarf', 'power']];
 
 export function Settings(props) {
   const [tab, setTab] = useState(location.hash.split('/')[1] || 'general');
   const go = (t) => { setTab(t); history.replaceState(null, '', '#settings/' + t); };
   const body = { general: () => html`<${General} ...${props}/>`, network: () => html`<${Network} reload=${props.reload}/>`, access: () => html`<${Access}/>`, routing: () => html`<${Routing} models=${props.models}/>`,
-    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>`, mcp: () => html`<${McpServers}/>`, hermes: () => html`<${Hermes}/>` }[tab] || (() => null);
+    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>`, mcp: () => html`<${McpServers}/>`, hermes: () => html`<${Hermes}/>`, ondemand: () => html`<${OnDemand}/>` }[tab] || (() => null);
   return html`<div><div class="page-h"><h1>Einstellungen</h1></div>
     <div class="settings-grid"><nav class="subnav" aria-label="Einstellungen">${TABS.map(([k, l, i]) => html`<button key=${k} aria-current=${tab === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i} size=${16}/><span>${l}</span></button>`)}</nav>
       <div class="settings-body">${body()}</div></div></div>`;

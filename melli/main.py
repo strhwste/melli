@@ -30,6 +30,7 @@ def build():
     async def start():
         asyncio.create_task(engine.run())
         asyncio.create_task(sync.run())
+        asyncio.create_task(engine.ondemand.run())
         asyncio.create_task(ensure_client_key(db, cfg, sync))
         from . import auto as _auto
         asyncio.create_task(_auto.warmup(engine))

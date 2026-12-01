@@ -89,7 +89,27 @@ def client_identity(data, user_api_key_dict):
 
 
 MEDIA_CALLS = {"transcription", "atranscription", "speech", "aspeech", "image_generation", "aimage_generation"}
+AUDIO_CALLS = {"transcription", "atranscription", "speech", "aspeech"}
+ONDEMAND_WAIT_S = 130          # control waits up to 90 s for the container; some headroom on top
 SEEN_BRIDGE: set = set()
+
+
+async def ensure_started(model, rid):
+    """Speech servers Melli keeps stopped until needed: control starts the container and answers once it is ready.
+    Control unreachable or too old for this -> the request goes on as before."""
+    try:
+        async with httpx.AsyncClient(timeout=ONDEMAND_WAIT_S) as c:
+            r = await c.post(f"{CP}/internal/ondemand", json={"model": model, "id": rid}, headers=H)
+        if r.status_code != 200:
+            return
+        d = r.json()
+    except Exception as ex:
+        print(f"[melli-hook] ondemand check failed: {type(ex).__name__}: {ex}", flush=True)
+        return
+    if not d.get("ok"):
+        msg = "Melli: " + (d.get("error") or "Sprachdienst konnte nicht gestartet werden.")
+        asyncio.create_task(post_flow({"kind": "end", "id": rid, "ok": False, "error": msg}))
+        raise HTTPException(status_code=503, detail=msg)
 DEVOF = {}     # deployment id -> device name, filled whenever a deployment is seen
 
 
@@ -299,6 +319,8 @@ class MelliHandler(CustomLogger):
             data.setdefault("metadata", {})["melli_req"] = rid
             who = client_identity(data, user_api_key_dict)
             asyncio.create_task(post_flow({"kind": "start", "id": rid, "model": model, "stream": False, "client": who["key_alias"] or "client", **who}))
+            if call_type in AUDIO_CALLS:
+                await ensure_started(model, rid)
             try:                                              # LiteLLM calls no per-deployment hook for these calls: look the server up ourselves so the flow shows where it runs
                 from litellm.proxy.proxy_server import llm_router
                 deps = [d for d in (llm_router.get_model_list(model_name=model) or []) if (d.get("model_info") or {}).get("mode")]

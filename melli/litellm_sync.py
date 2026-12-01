@@ -78,10 +78,13 @@ class Sync:
     def desired(self) -> dict[str, dict]:
         db = self.e.db
         want = {}
-        rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, d.gpu_stats, e.id eid, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
+        rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, d.gpu_stats, e.id eid, e.status, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
                        FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
-                       WHERE d.state='active' AND e.status='online'""")
-        usable = [r for r in rows if r["usage_state"] in ("frei", "pool-modus") and not self.e.is_bad(r["display_name"], r["model_id"])]
+                       WHERE d.state='active'""")
+        # speech servers that start on demand stay registered while stopped: the hook starts them before the request goes out
+        od = self.e.ondemand.ids() if getattr(self.e, "ondemand", None) else set()
+        rows = [r for r in rows if r["status"] == "online" or (r["eid"] in od and r["server_type"] in AUDIO)]
+        usable = [r for r in rows if r["usage_state"] in ("frei", "pool-modus") and (r["eid"] in od or not self.e.is_bad(r["display_name"], r["model_id"]))]
         for r in usable:                          # speech-to-text / text-to-speech servers: /v1/audio/* through the same endpoint
             if r["server_type"] in AUDIO:
                 mode, default_name = AUDIO[r["server_type"]]
