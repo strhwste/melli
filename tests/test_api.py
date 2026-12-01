@@ -525,8 +525,11 @@ class T13(unittest.TestCase):
 class T14(unittest.TestCase):
     def test_tailscale_entry_with_identical_models_merges_into_lan_device(self):
         from melli import tailscale
+        from unittest import mock
         c, e, db = make()
-        lan, _ = e.device_for("192.168.178.122", "2c:f0:5d:82:cb:bb"); db.update("devices", "id", lan["id"], state="active")
+        with mock.patch("melli.net.reverse_dns", return_value=""):     # no real DNS: GitHub's runners answer "ip-192-168-178-122"
+            lan, _ = e.device_for("192.168.178.122", "2c:f0:5d:82:cb:bb")
+        db.update("devices", "id", lan["id"], state="active")
         ts = db.x("INSERT INTO devices(hostname,display_name,last_ip,state,device_class,tailscale_name,tailscale_ip) VALUES('Wohnzimmer','Wohnzimmer','100.124.87.27','proposed','rechner','wohnzimmer.ts.net','100.124.87.27')")
         for did in (lan["id"], ts):
             eid = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (did, "lmstudio", 1234, "http://x", "online"))
