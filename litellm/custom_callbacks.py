@@ -145,7 +145,13 @@ class MelliHandler(CustomLogger):
     async def async_filter_deployments(self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None):
         try:
             need = estimate_tokens({"messages": messages or [], "max_tokens": (request_kwargs or {}).get("max_tokens") or (request_kwargs or {}).get("max_completion_tokens") or 0})
-            return pick(healthy_deployments, need)
+            chosen = pick(healthy_deployments, need)
+            rk = request_kwargs or {}
+            cid = rk.get("litellm_call_id") or (rk.get("metadata") or {}).get("melli_req")
+            mi = (chosen[0].get("model_info") or {}) if len(chosen) == 1 else {}
+            if cid and mi.get("mode") and not messages:         # speech/image servers: LiteLLM has no pre-call deployment hook for these, so the choice is announced here
+                self._dispatch({"litellm_call_id": cid, "model_info": mi, "model": model, "litellm_params": {"metadata": rk.get("metadata") or {}}}, "filter_media")
+            return chosen
         except Exception:
             return healthy_deployments
 
@@ -199,7 +205,7 @@ class MelliHandler(CustomLogger):
             INFLIGHT[ACTIVE[k][0]] = max(0, INFLIGHT[ACTIVE[k][0]] - 1); ACTIVE.pop(k, None)
         lp = kwargs.get("litellm_params") or {}
         rid = cid or ((lp.get("metadata") or {}).get("melli_req")) or ""
-        info = lp.get("model_info") or {}
+        info = lp.get("model_info") or kwargs.get("model_info") or {}
         pt, ct = self._usage(resp)
         dur = ttft = None
         try:
