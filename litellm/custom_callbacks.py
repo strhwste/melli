@@ -88,6 +88,7 @@ def client_identity(data, user_api_key_dict):
             "msgs": len(data.get("messages") or []), "chars": sum(len(str(m.get("content", ""))) for m in (data.get("messages") or []) if isinstance(m, dict))}
 
 
+MEDIA_CALLS = {"transcription", "atranscription", "speech", "aspeech", "image_generation", "aimage_generation"}
 SEEN_BRIDGE: set = set()
 DEVOF = {}     # deployment id -> device name, filled whenever a deployment is seen
 
@@ -219,6 +220,12 @@ class MelliHandler(CustomLogger):
 
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         model = data.get("model")
+        if model and call_type in MEDIA_CALLS:       # speech-to-text, speech, images: no routing decisions here, but they belong in the live flow and the statistics
+            rid = str(data.get("litellm_call_id") or uuid.uuid4().hex[:10])
+            data.setdefault("metadata", {})["melli_req"] = rid
+            who = client_identity(data, user_api_key_dict)
+            asyncio.create_task(post_flow({"kind": "start", "id": rid, "model": model, "stream": False, "client": who["key_alias"] or "client", **who}))
+            return data
         if not model or call_type not in {"completion", "acompletion", "text_completion", "atext_completion", "anthropic_messages", "embeddings", "aembedding", "responses", "aresponses"}:
             return data
         rid = str(data.get("litellm_call_id") or uuid.uuid4().hex[:10])    # same id LiteLLM hands to the later hooks

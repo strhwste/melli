@@ -84,6 +84,8 @@ export function Stats({ devices, reload }) {
             <div class="dim mono" style="font-size:12px;overflow-wrap:anywhere">${(c.ips || []).join(' · ') || 'unbekannt'} · ${c.calls} ${c.calls === 1 ? 'Anfrage' : 'Anfragen'}</div></div>
             <div class="mono" style="text-align:right;font-size:12px;flex:none"><div>${compact(c.tin)} rein</div><div class="dim">${compact(c.tout)} raus</div></div></div>
           <div class="share" title=${`${c.pct_calls} % der Anfragen · ${c.pct_tokens} % der Tokens`}><div class="bar"><i style=${'width:' + Math.max(2, c.pct_tokens) + '%'}></i></div><span class="mono dim">${Math.round(c.pct_tokens)} % der Tokens</span></div></div>`) : html`<div class="empty">Keine Anfragen.</div>`}
+        ${orp && orp.by_client && orp.by_client.some((c) => c.cost > 0) ? html`<div style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px"><div style="font-weight:600;margin-bottom:6px">Wer hätte wie viel bezahlt?</div><div class="dim" style="font-size:12px;margin-bottom:8px">Preis bei OpenRouter für die Tokens, die dieser Absender bei dir verbraucht hat. Bei dir kostet es nur Strom.</div>
+          ${orp.by_client.filter((c) => c.cost > 0).map((c) => html`<div class="row" style="gap:10px;padding:3px 0" key=${c.name}><span class="sp" style="min-width:0;overflow:hidden;text-overflow:ellipsis">${c.name}</span><span class="mono">${money(c.cost, orp.currency || cur)}</span></div>`)}</div>` : ''}
         <div class="dim" style="font-size:12px;margin-top:10px">Namen vergibst du unter Einstellungen → Zugang. Mit dem Header <span class="mono">X-Melli-Client: mein-tool</span> kann jedes Tool seinen Namen selbst mitschicken.</div></div></div>
 
       <div><h2>Warum diese Maschine?</h2><div class="card">

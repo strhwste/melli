@@ -1499,3 +1499,28 @@ class T46(unittest.TestCase):
             self.assertIn("pool_host", cl.get("/api/mcp/catalog").json()["hosts"][0])
         finally:
             sshmod.run = real
+
+
+class T47(unittest.TestCase):
+    def test_openrouter_value_per_sender_and_media_calls_in_the_hook(self):
+        import asyncio
+        from melli import openrouter
+        c, e, db, d = T22().mk()
+        db.x("INSERT INTO clients(ip,name) VALUES('192.168.178.79','MacBook')")
+        T = T22()
+        import time as _t; t0 = _t.time() - 600
+        T.rec(e, "a", t0, 1000, 2_000_000, 0, ip="192.168.178.79"); T.rec(e, "b", t0 + 10, 1000, 1_000_000, 0, ip="192.168.178.108")
+        async def fake_catalog():
+            return [{"id": "x/qwen", "name": "Qwen", "in": 1.0, "out": 2.0, "ctx": 1000, "params": None}]
+        real = openrouter.catalog; openrouter.catalog = fake_catalog
+        try:
+            db.put("openrouter_map", {"qwen": "x/qwen"})
+            c.post("/api/login", json={"password": "pw-test"})
+            r = c.get("/api/openrouter?range=30d").json()
+            by = {x["name"]: x["cost"] for x in r["by_client"]}
+            self.assertEqual(by["MacBook"], 2.0); self.assertEqual(by["192.168.178.108"], 1.0)      # 2M / 1M tokens at 1 per million
+            self.assertEqual(r["by_client"][0]["name"], "MacBook")                                    # biggest first
+        finally:
+            openrouter.catalog = real
+        src = open("litellm/custom_callbacks.py").read()
+        self.assertIn("MEDIA_CALLS", src); self.assertIn('"atranscription"', src)

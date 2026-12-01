@@ -286,6 +286,17 @@ def create_app(engine, sync: Sync) -> FastAPI:
         info = {r["m"]: {"size": r["size"], "ctx": r["ctx"]} for r in db.q("SELECT model_id m, MAX(size_bytes) size, MAX(context_length) ctx FROM offers GROUP BY model_id")}
         res = openrouter.compare(rows, models, engine.s("openrouter_map") or {}, st["kpi"]["energy_cost"], float(engine.s("usd_rate", 1.0) or 1.0), info)
         rate = float(engine.s("usd_rate", 1.0) or 1.0)
+        mapping = engine.s("openrouter_map") or {}
+        price = {r["model"]: openrouter.match(r["model"], models, mapping) for r in rows}
+        who: dict = {}
+        for r in db.q("SELECT client_ip ip, model_served model, COUNT(*) n, SUM(prompt_tokens) tin, SUM(completion_tokens) tout FROM calls WHERE ts>=? AND ok=1 AND external=0 GROUP BY client_ip, model_served", (st["since"],)):
+            w = who.setdefault(calllog.resolve_name(db, r["ip"]), {"name": None, "calls": 0, "tin": 0, "tout": 0, "cost": 0.0})
+            m = price.get(r["model"])
+            w["calls"] += r["n"]; w["tin"] += r["tin"] or 0; w["tout"] += r["tout"] or 0
+            if m:
+                w["cost"] += ((r["tin"] or 0) * m["in"] + (r["tout"] or 0) * m["out"]) / 1e6 * rate
+        by_client = sorted(({**v, "name": k, "cost": round(v["cost"], 4)} for k, v in who.items()), key=lambda v: -v["cost"])
+        res = {**res, "by_client": by_client}
         return {**res, "catalog": sorted(({"id": m["id"], "in": round(m["in"] * rate, 4), "out": round(m["out"] * rate, 4), "params": m["params"], "ctx": m["ctx"]} for m in models), key=lambda m: m["id"]), "range": rng, "since": st["since"], "currency": st["currency"], "energy_complete": st["kpi"]["energy_complete"],
                 "note": "OpenRouter prices are USD; set usd_rate to convert."}
 
