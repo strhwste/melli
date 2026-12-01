@@ -200,6 +200,28 @@ function AutoTuning({ s, reload }) {
     <div class="row" style="margin-top:14px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div><//>`;
 }
 
+/* ---------------------------------------------------------------- Melli selbst als MCP-Server */
+function McpSelf({ onChange }) {
+  const [s, load, setS] = useLoad(() => api('/api/mcp-self'));
+  const [busy, setBusy] = useState(false), [open, setOpen] = useState(false);
+  const put = async (body, msg) => {
+    if (body.actions && !confirm('Die KI darf dann Rechner aufwecken, Modelle laden und entladen und Aufträge starten. Das kostet Strom und kann laufende Anfragen stören. Einschalten?')) return;
+    setBusy(true);
+    try { setS(await api('/api/mcp-self', { method: 'PUT', body })); toast(msg); onChange && onChange(); } catch (e) { errMsg(e); }
+    setBusy(false);
+  };
+  if (!s) return null;
+  const sw = (on, label, hint, body, disabled) => html`<label class="row" style="gap:10px;align-items:flex-start;padding:8px 0"><input type="checkbox" checked=${on} disabled=${busy || disabled} onChange=${(e) => put(body(e.target.checked), e.target.checked ? 'Eingeschaltet' : 'Ausgeschaltet')}/><div><b>${label}</b><div class="dim" style="font-size:13px">${hint}</div></div></label>`;
+  const lesen = s.tools.filter((t) => t.level === 'lesen'), handeln = s.tools.filter((t) => t.level === 'handeln');
+  const list = (ts) => html`<ul style="margin:4px 0 8px;padding-left:18px">${ts.map((t) => html`<li key=${t.name}><span class="mono">melli-${t.name}</span> <span class="dim">${t.description}</span></li>`)}</ul>`;
+  return html`<${Section} title="Melli selbst als Werkzeug" sub="Dann kann die KI Melli fragen: Welche Rechner sind an? Was ist geladen? Was hat der Pool heute gekostet? Melli erscheint als Server „melli“ in der Liste unten, unter derselben Adresse.">
+    ${s.error ? html`<p class="dim" style="color:var(--bad)">LiteLLM nicht erreichbar: ${s.error}</p>` : ''}
+    ${sw(s.enabled, 'Melli als MCP-Server anbieten', 'Nur lesen: Zustand, Modelle, Auslastung, Statistik, Ereignisse, Modell-Empfehlung.', (v) => ({ enabled: v }))}
+    ${sw(s.actions, 'Melli darf handeln', 'Zusätzlich: Rechner aufwecken, Modelle laden und entladen, neu suchen, Aufträge starten und abbrechen. Jede Aktion steht danach im Verlauf.', (v) => ({ actions: v }), !s.enabled)}
+    <button class="btn sm" onClick=${() => setOpen(!open)}>${open ? 'Werkzeuge ausblenden' : 'Welche Werkzeuge?'}</button>
+    ${open ? html`<div style="margin-top:8px"><b>Lesen</b>${list(lesen)}<b>Handeln</b>${s.actions ? '' : html` <span class="dim">(aus)</span>`}${list(handeln)}</div>` : ''}<//>`;
+}
+
 /* ---------------------------------------------------------------- MCP-Server (Werkzeuge für alle Clients) */
 function McpServers() {
   const [d, load] = useLoad(() => api('/api/mcp'));
@@ -245,10 +267,11 @@ function McpServers() {
         <p class="dim" style="margin:8px 0 4px">Als Schlüssel dient dein normaler Melli-Schlüssel (Einstellungen → Zugang).</p>
         <p style="margin:4px 0"><b>Claude Code</b></p><pre class="mono term-out">claude mcp add --transport http melli ${url} --header "Authorization: Bearer DEIN_SCHLÜSSEL"</pre>
         <p style="margin:4px 0"><b>OpenCode</b> (opencode.json)</p><pre class="mono term-out">${`"mcp": { "melli": { "type": "remote", "url": "${url}", "headers": { "Authorization": "Bearer DEIN_SCHLÜSSEL" } } }`}</pre></details><//>
+    <${McpSelf} onChange=${() => { load(); setTimeout(load, 2000); }}/>
     <${Section} title="Angemeldete Server" sub=${d ? `${d.servers.length} Server` : ''}>
       ${d && !d.servers.length ? html`<div class="dim">Noch keiner. Unten kannst du einen hinzufügen, zum Beispiel Home Assistant.</div>` : ''}
       ${(d?.servers || []).map((sv) => html`<div key=${sv.id} style="padding:10px 0;border-top:1px solid var(--line)"><div class="row" style="gap:10px;flex-wrap:wrap"><div class="sp" style="min-width:0"><b>${sv.name}</b> ${pill(sv.status)}<div class="dim mono" style="font-size:12.5px;overflow-wrap:anywhere">${sv.url}</div></div>
-        <button class="btn sm" onClick=${() => setOpen(open === sv.id ? null : sv.id)}>${sv.tools.length} Werkzeuge</button><button class="btn sm danger" onClick=${() => del(sv)}>Entfernen</button></div>
+        <button class="btn sm" onClick=${() => setOpen(open === sv.id ? null : sv.id)}>${sv.tools.length} Werkzeuge</button>${sv.name === 'melli' ? html`<span class="dim" style="font-size:12.5px">Schalter oben</span>` : html`<button class="btn sm danger" onClick=${() => del(sv)}>Entfernen</button>`}</div>
         ${open === sv.id ? html`<ul style="margin:8px 0 0;padding-left:18px">${sv.tools.map((t) => html`<li key=${t.name}><span class="mono">${t.name}</span> <span class="dim">${t.description}</span></li>`)}${!sv.tools.length ? html`<li class="dim">Keine Werkzeuge gelesen${sv.status === 'unhealthy' ? ': Server nicht erreichbar oder Schlüssel falsch' : ''}.</li>` : ''}</ul>` : ''}</div>`)}<//>
     <${Section} title="Fertige Werkzeuge zum Starten" sub="Melli startet sie für dich in einem kleinen Container auf einer Maschine mit Docker und trägt sie hier ein. Beim Entfernen wird der Container wieder gelöscht.">
       ${cat && !cat.hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → SSH einrichten).</div>` : html`<div class="row" style="gap:8px;margin-bottom:8px"><span class="dim">Starten auf</span><select value=${host} onChange=${(e) => setHost(e.target.value)}>${(cat?.hosts || []).map((h) => html`<option value=${h.id} key=${h.id}>${h.name}${h.pool_host ? ' (Pool-Rechner, empfohlen)' : ''}</option>`)}</select><span class="dim" style="font-size:12.5px">braucht Docker und SSH</span></div>`}
@@ -464,7 +487,67 @@ function HomeAssistant() {
   return html`<div class="stack"><${Section} title="Home Assistant" sub="Per MQTT: Melli meldet je Maschine Status, geladene Modelle, Speicher und Anfragen pro Minute und bietet einen Aufwecken-Schalter an. Die Entitäten erscheinen automatisch. Dafür braucht der MQTT-Broker einen Benutzer für Melli.">
     <div class="fgrid"><${Field} label="MQTT-Server"><input value=${f.mqtt_host} onInput=${(e) => setF({ ...f, mqtt_host: e.target.value })} placeholder="192.168.178.55"/><//><${Field} label="Port"><input type="number" value=${f.mqtt_port} onInput=${(e) => setF({ ...f, mqtt_port: e.target.value })}/><//>
       <${Field} label="Benutzer"><input value=${f.mqtt_user} onInput=${(e) => setF({ ...f, mqtt_user: e.target.value })}/><//><${Field} label="Passwort" hint="Wird gespeichert, aber nie wieder angezeigt."><input type="password" autocomplete="off" value=${pw} onInput=${(e) => setPw(e.target.value)}/><//></div>
-    <div class="row" style="margin-top:12px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div><//></div>`;
+    <div class="row" style="margin-top:12px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div><//>
+    <${HaPlugs}/></div>`;
+}
+
+/* Plugs from Home Assistant: connection (same long-lived token as the MCP server) and which plug feeds which machine. */
+const words = (t) => (t || '').toLowerCase().split(/[^a-z0-9äöüß]+/).filter((w) => w.length > 2 && !['steckdose', 'plug', 'switch', 'socket', 'power', 'leistung'].includes(w));
+function guess(item, devs) {
+  const w = new Set(words(`${item.device} ${item.name} ${item.entity_id}`));
+  let best = null, score = 0;
+  for (const d of devs) { const n = words(d.display_name).filter((x) => w.has(x)).length; if (n > score) { best = d; score = n; } }
+  return best;
+}
+const fmtW = (w) => (w == null ? '–' : (w >= 100 ? Math.round(w) : Math.round(w * 10) / 10).toString().replace('.', ',') + ' W');
+
+function HaPlugs() {
+  const [info, loadInfo] = useLoad(() => api('/api/ha'));
+  const [st, loadSt] = useLoad(() => api('/api/settings'));
+  const [devs, loadDevs] = useLoad(() => api('/api/devices'));
+  const [plugs, setPlugs] = useState(null), [err, setErr] = useState(''), [tok, setTok] = useState(''), [url, setUrl] = useState(null), [test, setTest] = useState(null), [more, setMore] = useState(false);
+  useEffect(() => { if (info && url === null) setUrl(info.url || ''); }, [info]);
+  const loadPlugs = async () => { setErr(''); try { setPlugs(await api('/api/ha/plugs')); } catch (e) { setPlugs(null); setErr(e.message); } };
+  useEffect(() => { if (info && info.has_token) loadPlugs(); }, [info && info.has_token]);
+  if (!info || !devs || !st) return html`<div class="dim">Lade …</div>`;
+  const save = async () => { try { await api('/api/settings', { method: 'PUT', body: { ha_url: (url || '').trim() || null } }); if (tok.trim()) await api('/api/secrets/ha', { method: 'PUT', body: { token: tok.trim() } }); setTok(''); toast('Gespeichert'); await loadInfo(); setTest(await api('/api/ha/test', { method: 'POST' })); loadPlugs(); } catch (e) { errMsg(e); } };
+  const check = async () => { setTest(null); try { setTest(await api('/api/ha/test', { method: 'POST' })); } catch (e) { errMsg(e); } };
+  const machines = devs.filter((d) => ['active', 'paused'].includes(d.state) && d.device_class !== 'mobil' && d.device_class !== 'iot');
+  const assign = async (item, did) => {
+    const key = item.switch || item.power;
+    try {
+      for (const d of devs) if ((d.ha_switch_entity || d.ha_power_entity) === key && String(d.id) !== String(did)) await api(`/api/devices/${d.id}`, { method: 'PATCH', body: { ha_switch_entity: '', ha_power_entity: '' } });
+      if (did) await api(`/api/devices/${did}`, { method: 'PATCH', body: { ha_switch_entity: item.switch || '', ha_power_entity: item.power || '' } });
+      toast(did ? 'Zugeordnet. Die Watt-Werte kommen ab jetzt alle 30 Sekunden.' : 'Zuordnung entfernt'); await loadDevs(); loadPlugs();
+    } catch (e) { errMsg(e); }
+  };
+  // one row per plug: switches with a power sensor, then power meters without a switch, then switches without a meter
+  let items = [], rest = [];
+  if (plugs) {
+    const inSwitch = new Set(plugs.switches.flatMap((s) => s.power.map((p) => p.entity_id)));
+    for (const s of plugs.switches) (s.power.length ? items : rest).push({ switch: s.entity_id, power: s.power[0] ? s.power[0].entity_id : '', w: s.power[0] ? s.power[0].w : null, on: s.state, name: s.name, device: s.device, area: s.area, entity_id: s.entity_id });
+    for (const p of plugs.power) if (!inSwitch.has(p.entity_id)) items.push({ switch: '', power: p.entity_id, w: p.w, on: null, name: p.name, device: p.device, area: p.area, entity_id: p.entity_id });
+  }
+  const row = (it) => {
+    const owner = plugs.assigned[it.switch || it.power], sug = !owner && guess(it, machines);
+    return html`<div class="crow" key=${it.entity_id} style="flex-wrap:wrap;gap:10px">
+      <div class="sp" style="min-width:180px"><div style="font-weight:600">${it.device || it.name}${it.on ? html` <span class=${'pill' + (it.on === 'on' ? ' ok' : '')}>${it.on === 'on' ? 'an' : it.on === 'off' ? 'aus' : it.on}</span>` : ''}</div>
+        <div class="dim mono" style="font-size:12px">${it.area ? it.area + ' · ' : ''}${it.switch || it.power}</div></div>
+      <div class="mono" style="min-width:70px;text-align:right">${it.power ? fmtW(it.w) : html`<span class="dim" title="Diese Steckdose misst keinen Strom">kein Messwert</span>`}</div>
+      <select aria-label="Gehört zu" value=${owner ? String(owner.id) : ''} onChange=${(e) => assign(it, e.target.value)}><option value="">gehört zu keinem Rechner</option>${machines.map((d) => html`<option value=${String(d.id)} key=${d.id}>${d.display_name}</option>`)}</select>
+      ${sug ? html`<button class="btn sm" onClick=${() => assign(it, sug.id)}>Vorschlag: ${sug.display_name}</button>` : ''}</div>`;
+  };
+  return html`<${Section} title="Steckdosen aus Home Assistant" sub="Hängt ein Rechner an einer Steckdose mit Strommessung, misst Melli den echten Verbrauch statt ihn zu schätzen. Ob Melli die Steckdose auch schalten darf (aufwecken, sicher ausschalten), stellst du beim jeweiligen Rechner ein.">
+    <div class="fgrid">
+      <${Field} label="Zugriffstoken" hint=${info.has_token ? 'Gespeichert. Nur ausfüllen, um ihn zu ersetzen.' : 'Derselbe langlebige Token wie beim MCP-Server „Home Assistant“ (Home Assistant → Profil → Sicherheit). Wird nie wieder angezeigt.'}><input type="password" autocomplete="off" value=${tok} placeholder=${info.has_token ? '••••••••' : ''} onInput=${(e) => setTok(e.target.value)}/><//>
+      <${Field} label="Adresse" hint=${'Leer lassen = automatisch: ' + (info.url_auto || 'http://127.0.0.1:8123')}><input value=${url || ''} placeholder=${info.url_auto || 'http://127.0.0.1:8123'} onInput=${(e) => setUrl(e.target.value)}/><//>
+      <${Field} label="Gilt als aus unter (Watt)" hint="Erst darunter schaltet Melli eine Steckdose ab. Hängen Bildschirm oder Lautsprecher mit dran, höher stellen."><input type="number" min="1" defaultValue=${st.plug_off_watts ?? 15} onChange=${async (e) => { try { await api('/api/settings', { method: 'PUT', body: { plug_off_watts: +e.target.value || 15 } }); toast('Gespeichert'); loadSt(); } catch (err) { errMsg(err); } }}/><//></div>
+    <div class="row" style="margin-top:12px;gap:10px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button>${info.has_token ? html`<button class="btn" onClick=${check}><${Icon} name="plug"/> Verbindung testen</button>` : ''}
+      ${test ? (test.ok ? html`<span class="pill ok">verbunden: ${test.name || 'Home Assistant'} ${test.version}</span>` : html`<span class="pill bad">${test.error}</span>`) : ''}</div>
+    ${err ? html`<div class="attn busy" style="margin-top:12px"><${Icon} name="triangle-alert" size=${18}/><div class="sp dim">${err}</div></div>` : ''}
+    ${plugs ? html`<div style="margin-top:16px"><div class="row"><h4 class="sp" style="margin:0">Steckdosen mit Strommessung</h4><button class="btn sm" onClick=${loadPlugs} aria-label="Neu laden"><${Icon} name="refresh-cw"/></button></div>
+      ${items.length ? items.map(row) : html`<div class="dim" style="margin-top:6px">Home Assistant kennt keine Steckdose mit Strommessung.</div>`}
+      ${rest.length ? html`<button class="btn sm" style="margin-top:10px" onClick=${() => setMore(!more)}>${more ? 'Weniger' : `Weitere Schalter ohne Strommessung (${rest.length})`}</button>${more ? rest.map(row) : ''}` : ''}</div>` : ''}<//>`;
 }
 
 /* ---------------------------------------------------------------- shell of the settings area */

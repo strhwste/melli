@@ -68,7 +68,7 @@ export function Stats({ devices, reload }) {
       ${orp && orp.openrouter_cost != null
         ? html`<${Kpi} icon="scale" label="Gespart gegenüber OpenRouter" tone="ok" value=${money(orp.openrouter_cost - orp.local_energy_cost, orp.currency || cur)} sub=${`${money(orp.openrouter_cost, orp.currency || cur)} OpenRouter-Preis für dieselben Modelle − ${money(orp.local_energy_cost, orp.currency || cur)} Strom` + (orp.unmatched ? ` · ${orp.unmatched} Modell${orp.unmatched === 1 ? '' : 'e'} ohne Preis, Details im Tab Modelle` : '')}/>`
         : html`<${Kpi} icon="scale" label=${`Gespart (Beispielpreis: ${st.ref_price.name.split('(')[0].trim()})`} value=${money(k.net_saved, cur)} sub=${`${money(k.saved_ref, cur)} Beispiel-API-Preis − ${money(k.energy_cost, cur)} Strom. Das ist ein frei gewählter Preis, kein echter Vergleich.`}/>`}
-      <${Kpi} icon="zap" label="Strom (geschätzt)" value=${k.energy_kwh ? k.energy_kwh.toString().replace('.', ',') + ' kWh' : '–'} sub=${k.energy_complete ? `${money(k.energy_cost, cur)} bei ${st.kwh_price.toString().replace('.', ',')} ${cur}/kWh` : 'unvollständig: Hardware fehlt bei manchen Geräten'}/>
+      <${Kpi} icon="zap" label=${st.devices.some((d) => d.source !== 'geschätzt') ? 'Strom' : 'Strom (geschätzt)'} value=${k.energy_kwh ? k.energy_kwh.toString().replace('.', ',') + ' kWh' : '–'} sub=${k.energy_complete ? `${money(k.energy_cost, cur)} bei ${st.kwh_price.toString().replace('.', ',')} ${cur}/kWh` : 'unvollständig: Hardware fehlt bei manchen Geräten'}/>
     </div>
 
     <h2>Verlauf</h2>
@@ -106,13 +106,13 @@ export function Stats({ devices, reload }) {
 
     <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(340px,1fr));margin-top:0">
       <div><h2>Kontextgrößen</h2><div class="card"><${Bars} rows=${st.ctx} label=${(r) => r.label} value=${(r) => r.n} fmt=${(n) => n + '×'}/></div></div>
-      <div><h2>Strom je Gerät (geschätzt)</h2><div class="card">
-        ${st.devices.map((d) => html`<div class="crow" key=${d.device}><div class="sp"><b>${d.device}</b> ${d.hardware ? html`<span class="pill">${d.hardware}</span>` : html`<span class="pill busy">Hardware fehlt</span>`}
+      <div><h2>Strom je Gerät</h2><div class="card">
+        ${st.devices.map((d) => html`<div class="crow" key=${d.device}><div class="sp"><b>${d.device}</b> ${d.hardware ? html`<span class="pill">${d.hardware}</span>` : d.source === 'geschätzt' ? html`<span class="pill busy">Hardware fehlt</span>` : ''} <span class=${'pill' + (d.source === 'geschätzt' ? '' : ' ok')} title=${d.source === 'teils gemessen' ? d.measured_pct + ' % der Zeit mit Steckdose gemessen, der Rest geschätzt' : ''}>${d.source || 'geschätzt'}</span>
           <div class="dim mono" style="font-size:12px">arbeitet ${hms(d.active_s)} · Leerlauf ${hms(d.idle_s)}${d.idle_w != null ? ` · ${d.idle_w}/${d.load_w} W` : ''}</div>
           ${d.online_s ? html`<div class="stackbar" title="arbeitet gegen Leerlauf"><i style=${'width:' + (100 * d.active_s / d.online_s) + '%'}></i></div>` : ''}</div>
           <div class="mono" style="text-align:right;font-size:12px"><div>${d.kwh == null ? '–' : d.kwh.toString().replace('.', ',') + ' kWh'}</div><div class="dim">${money(d.cost, cur)}</div></div></div>`)}
         ${missingHw.length ? html`<div class="attn busy" style="margin:12px 0 0"><${Icon} name="triangle-alert" size=${18}/><div class="sp dim">Für ${missingHw.map((d) => d.device).join(', ')} ist keine Hardware gewählt. Sie fließen nicht in die Stromrechnung ein. Unter Geräte → Details einstellen.</div></div>` : ''}
-        <div class="dim" style="font-size:12px;margin-top:10px">Schätzung aus typischen Leerlauf- und Lastwerten der Hardware, nicht gemessen. Mit einer Home-Assistant-Steckdose ließe sich das später messen.</div></div></div>
+        <div class="dim" style="font-size:12px;margin-top:10px">„gemessen“: Watt von der Steckdose aus Home Assistant. „geschätzt“: aus typischen Leerlauf- und Lastwerten der Hardware. Eine Steckdose ordnest du unter Einstellungen → Home Assistant zu.</div></div></div>
     </div>
 
     <h2>Letzte Anfragen</h2>

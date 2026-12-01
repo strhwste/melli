@@ -73,8 +73,12 @@ async def run(engine, view):
                     mt = str(m.topic).split("/")
                     if len(mt) == 4 and mt[3] == "set" and m.payload.decode().upper() in ("ON", "WAKE"):
                         for d in engine.db.q("SELECT * FROM devices WHERE state='active'"):
-                            if f"{slug(d['display_name'])}_{d['id']}" == mt[1] and d["mac"] and d["device_class"] != "mobil":
-                                net.wake_on_lan(d["mac"]); engine.db.log(d["id"], "wake", "home assistant")
+                            if f"{slug(d['display_name'])}_{d['id']}" == mt[1] and d["device_class"] != "mobil":
+                                pw = getattr(engine, "power", None)
+                                if pw:
+                                    asyncio.create_task(pw.wake(d, "Home Assistant", force_wol=True))
+                                elif d["mac"]:
+                                    net.wake_on_lan(d["mac"]); engine.db.log(d["id"], "wake", "home assistant")
                 task.cancel()
         except Exception as ex:
             log.warning("mqtt: %s", ex)

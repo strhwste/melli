@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -25,6 +27,7 @@ type GPU struct {
 
 type Report struct {
 	Hostname string   `json:"hostname"`
+	Macs     []string `json:"macs,omitempty"` // to find the machine in Melli even if its name differs there
 	Battery  *float64 `json:"battery_percent"`
 	OnAC     *bool    `json:"on_ac_power"`
 	GPU      *GPU     `json:"gpu"`
@@ -149,9 +152,40 @@ func gpu() *GPU {
 	return &GPU{f(p[0]), f(p[1]), f(p[2]), f(p[3])}
 }
 
+func macs() []string {
+	var out []string
+	ifs, _ := net.Interfaces()
+	for _, i := range ifs {
+		if i.Flags&net.FlagLoopback != 0 || len(i.HardwareAddr) != 6 {
+			continue
+		}
+		out = append(out, strings.ToLower(i.HardwareAddr.String()))
+	}
+	return out
+}
+
+// loadConfig reads KEY=VALUE lines from melli-agent.conf next to the program (written by Melli's installer),
+// so the token never has to sit on a command line, in a plist or in a registry value. Environment variables win.
+func loadConfig() {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "melli-agent.conf"))
+	if err != nil {
+		return
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(l), "=")
+		if ok && !strings.HasPrefix(k, "#") && os.Getenv(k) == "" {
+			os.Setenv(strings.TrimSpace(k), strings.TrimSpace(v))
+		}
+	}
+}
+
 func build(list []string) Report {
 	h, _ := os.Hostname()
-	r := Report{Hostname: h, GPU: gpu()}
+	r := Report{Hostname: h, GPU: gpu(), Macs: macs()}
 	r.Battery, r.OnAC = battery()
 	if busyProgram(list) {
 		r.Busy = "belegt: Programm" // rule only, never the program name
@@ -165,6 +199,7 @@ func build(list []string) Report {
 }
 
 func main() {
+	loadConfig()
 	url := os.Getenv("MELLI_URL")
 	token := os.Getenv("MELLI_AGENT_TOKEN")
 	if url == "" || token == "" {
@@ -187,6 +222,9 @@ func main() {
 			resp.Body.Close()
 			if once {
 				fmt.Printf("%d %s\n", resp.StatusCode, strings.TrimSpace(b.String()))
+				if resp.StatusCode >= 300 {
+					os.Exit(3) // the Windows build has no console: the exit code is what the installer reads
+				}
 				return
 			}
 		}

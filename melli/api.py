@@ -24,7 +24,7 @@ log = logging.getLogger("melli")
 ph = PasswordHasher()
 SESSION_TTL = 12 * 3600
 PATCHABLE = {"display_name", "priority", "state", "wol_enabled", "auto_wake", "ssh_user", "ssh_port", "mac", "scan_policy",
-             "device_class", "sleep_after_min", "usage_state", "ha_power_entity", "hardware", "watts_idle", "watts_load"}
+             "device_class", "sleep_after_min", "usage_state", "ha_power_entity", "ha_switch_entity", "wake_via", "hardware", "watts_idle", "watts_load"}
 
 
 class Login(BaseModel):
@@ -118,7 +118,16 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.get("/api/devices", dependencies=[Depends(authed)])
     def devices():
-        return [public(d) for d in engine.devices_view() if d["state"] != "proposed" or True]
+        pw = getattr(engine, "hass", None)
+        po = getattr(engine, "power", None)
+        def pwr(d):
+            ok, why = can_switch_off(d)
+            last = db.one("SELECT ts, kind, detail FROM history WHERE device_id=? AND kind IN ('wake','auto-wake','wake-failed','wake-no-server','auto-off','auto-off-failed') ORDER BY ts DESC LIMIT 1", (d["id"],))
+            from .power import agent_fresh
+            return {"power_now": pw.now.get(d["id"]) if pw else None, "switch_off_ok": ok, "switch_off_why": why, "agent_fresh": agent_fresh(db, d["id"]),
+                    "agent_seen": db.get(f"report_at:{d['id']}"), "agent_installed": db.get(f"agent_installed:{d['id']}"),
+                    "switching_off": (po.busy.get(d["id"]) or {}).get("step") if po else None, "power_last": last}
+        return [{**public(d), **pwr(d)} for d in engine.devices_view() if d["state"] != "proposed" or True]
 
     @app.patch("/api/devices/{did}", dependencies=[Depends(authed)])
     def patch_device(did: int, body: dict):
@@ -131,6 +140,10 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, "bad scan_policy")
         if "priority" in body:
             body["priority"] = max(1, min(10, int(body["priority"])))
+        if "wake_via" in body and body["wake_via"] not in ("wol", "plug", "both"):
+            raise HTTPException(400, "bad wake_via")
+        if "sleep_after_min" in body and body["sleep_after_min"] is not None:
+            body["sleep_after_min"] = max(0, int(body["sleep_after_min"])) or None
         for k in ("wol_enabled", "auto_wake"):
             if k in body:
                 body[k] = int(bool(body[k]))
@@ -175,16 +188,35 @@ def create_app(engine, sync: Sync) -> FastAPI:
     def p_ignore_forever(did: int):
         engine.ignore(did, True); return {"ok": True}
 
+    from .power import Power, can_switch_off
+    power = engine.power = getattr(engine, "power", None) or Power(engine)
+
     @app.post("/api/devices/{did}/wake", dependencies=[Depends(authed)])
-    def wake(did: int):
+    async def wake(did: int):
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
-        if not d or not d["mac"]:
-            raise HTTPException(400, "no MAC")
+        if not d:
+            raise HTTPException(404, "unknown device")
         if d["device_class"] == "mobil":
             raise HTTPException(400, "phones are never woken (F1.13)")
-        net.wake_on_lan(d["mac"], cfg.get("broadcast", "255.255.255.255"))
-        db.log(did, "wake")
-        return {"ok": True, "sent_to": d["mac"]}
+        plug = (d.get("wake_via") or "wol") in ("plug", "both") and d.get("ha_switch_entity")
+        if not d["mac"] and not plug:
+            raise HTTPException(400, "no MAC")
+        steps = await power.wake(d, "von Hand", force_wol=True)
+        return {"ok": bool(steps), "steps": steps, "sent_to": d["mac"]}
+
+    @app.post("/api/devices/{did}/switch-off", dependencies=[Depends(authed)])
+    async def switch_off(did: int):
+        """Manual 'shut down safely and cut the plug'. Same checks as the automatic one, minus the idle timer."""
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d:
+            raise HTTPException(404, "unknown device")
+        ok, why = can_switch_off(d)
+        if not ok:
+            raise HTTPException(400, why)
+        if did in power.busy:
+            raise HTTPException(409, "Läuft schon")
+        asyncio.create_task(power.switch_off(d, "von Hand", manual=True))
+        return {"ok": True, "note": "Melli fährt den Rechner herunter und schaltet die Steckdose aus, sobald er aus ist. Das dauert bis zu 4 Minuten."}
 
     @app.post("/api/devices/{did}/scan", dependencies=[Depends(authed)])
     async def scan_one(did: int):
@@ -226,7 +258,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
-    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
@@ -247,6 +279,38 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.put("/api/secrets/mqtt", dependencies=[Depends(authed)])
     def put_mqtt_secret(body: dict):
         save_secret(cfg, "mqtt", body["password"]); return {"ok": True}
+
+    # ---- Home Assistant: plugs and measured power (read-only) ----
+    from .hass import HA, SECRET as HA_SECRET
+    hass = engine.hass = getattr(engine, "hass", None) or HA(engine, sync)
+
+    @app.get("/api/ha", dependencies=[Depends(authed)])
+    async def ha_info():
+        from .litellm_sync import load_secrets
+        return {"url": engine.s("ha_url") or "", "url_auto": await hass.mcp_base(), "url_used": await hass.base(),
+                "has_token": bool(load_secrets(cfg).get(HA_SECRET)),
+                "now": {str(k): v for k, v in hass.now.items()}}
+
+    @app.put("/api/secrets/ha", dependencies=[Depends(authed)])
+    def put_ha_secret(body: dict):
+        tok = str(body.get("token", "")).strip()
+        if not tok:
+            raise HTTPException(400, "Token fehlt")
+        save_secret(cfg, HA_SECRET, tok); return {"ok": True}
+
+    @app.post("/api/ha/test", dependencies=[Depends(authed)])
+    async def ha_test():
+        return await hass.test()
+
+    @app.get("/api/ha/plugs", dependencies=[Depends(authed)])
+    async def ha_plugs():
+        try:
+            out = await hass.plugs()
+        except Exception as ex:
+            raise HTTPException(502, str(ex) or type(ex).__name__)
+        out["assigned"] = {r["ha_switch_entity"] or r["ha_power_entity"]: {"id": r["id"], "name": r["display_name"]}
+                           for r in db.q("SELECT id, display_name, ha_switch_entity, ha_power_entity FROM devices WHERE (ha_switch_entity!='' OR ha_power_entity!='') AND state!='seen'")}
+        return out
 
     @app.get("/api/client-info", dependencies=[Depends(authed)])
     def client_info(request: Request):
@@ -481,7 +545,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
         model, wait = body["model"], min(int(body.get("wait", 120)), 120)
         r = engine.route_check(model)
         for w in r["wake"]:
-            net.wake_on_lan(w["mac"]); db.log(w["did"], "auto-wake", model)
+            d = db.one("SELECT * FROM devices WHERE id=?", (w["did"],))
+            db.log(w["did"], "auto-wake", model)
+            asyncio.create_task(power.wake(d, f"Anfrage für {model}"))
         if not r["wake"]:
             return {"woke": False}
         end = time.time() + wait
@@ -494,7 +560,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
             if engine.route_check(model)["online"]:
                 sync.dirty.set(); await asyncio.sleep(2)
                 return {"woke": True}
-        return {"woke": False}
+        notes = [n for n in [await power.diagnose_no_server(db.one("SELECT * FROM devices WHERE id=?", (w["did"],))) for w in r["wake"]] if n]
+        return {"woke": False, "note": " ".join(notes)}
 
     @app.get("/api/setup/bausteine", dependencies=[Depends(authed)])
     def bausteine():
@@ -1015,15 +1082,24 @@ def create_app(engine, sync: Sync) -> FastAPI:
             out["allowed_tools"] = list(body["allowed_tools"])
         return out
 
+    def _keep_ha_token(body: dict):
+        """The Home Assistant MCP token also opens HA's REST API: keep a copy for the plug readings (LiteLLM does not give it back)."""
+        from .hass import looks_like_ha
+        if body.get("token") and looks_like_ha(str(body.get("name", "")), str(body.get("url", ""))):
+            save_secret(cfg, HA_SECRET, str(body["token"]).strip())
+            hass._mcp_base["t"] = 0.0
+
     @app.post("/api/mcp", dependencies=[Depends(authed)])
     async def mcp_create(body: dict):
         sv = await _mcp("POST", "/v1/mcp/server", json=_mcp_body(body, True))
+        _keep_ha_token(body)
         db.log(None, "mcp-added", sv.get("alias") or sv.get("server_name") or "")
         return {"id": sv["server_id"]}
 
     @app.put("/api/mcp/{sid}", dependencies=[Depends(authed)])
     async def mcp_update(sid: str, body: dict):
         await _mcp("PUT", "/v1/mcp/server", json={**_mcp_body(body, False), "server_id": sid})
+        _keep_ha_token(body)
         return {"ok": True}
 
     @app.delete("/api/mcp/{sid}", dependencies=[Depends(authed)])
@@ -1419,6 +1495,37 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(404, "unknown device")
         return res
 
+    @app.post("/api/devices/{did}/agent", dependencies=[Depends(authed)])
+    async def agent_install(did: int):
+        """Install or update the agent over SSH and check that its first report arrives."""
+        from . import agentinstall
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d:
+            raise HTTPException(404, "unknown device")
+        if not d["ssh_user"]:
+            raise HTTPException(400, "Erst oben einen SSH-Nutzer eintragen")
+        try:
+            r = await agentinstall.install(engine, d, agent_token())
+        except PermissionError as ex:
+            raise HTTPException(409, "Den SSH-Fingerabdruck dieses Rechners erst bestätigen (Terminal öffnen)" if "unconfirmed" in str(ex) else str(ex))
+        except Exception as ex:
+            raise HTTPException(502, str(ex) or type(ex).__name__)
+        engine.bus.publish("devices")
+        return r
+
+    @app.delete("/api/devices/{did}/agent", dependencies=[Depends(authed)])
+    async def agent_remove(did: int):
+        from . import agentinstall
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d or not d["ssh_user"]:
+            raise HTTPException(400, "Kein SSH-Nutzer")
+        try:
+            r = await agentinstall.remove(engine, d)
+        except Exception as ex:
+            raise HTTPException(502, str(ex) or type(ex).__name__)
+        engine.bus.publish("devices")
+        return r
+
     @app.get("/api/tailscale", dependencies=[Depends(authed)])
     async def tailscale_peers():
         return await ts.peers()
@@ -1488,6 +1595,21 @@ def create_app(engine, sync: Sync) -> FastAPI:
         except Exception as ex:
             raise HTTPException(500, f"SSH-Schlüssel nicht lesbar: {type(ex).__name__}")
         return {"public_key": pub + " melli", "fingerprint": k.get_fingerprint()}
+
+    # ---- Melli as an MCP server (/mcp, registered in LiteLLM's gateway by the switch in the settings) ----
+    import httpx as _httpx
+    from . import mcp_server
+
+    async def _self_call(method: str, path: str, body=None):
+        """Run one web UI route in-process with a short-lived session: the MCP tools get exactly the UI's checks."""
+        tok = secrets.token_urlsafe(24); sessions[tok] = time.time() + 300
+        try:
+            async with _httpx.AsyncClient(transport=_httpx.ASGITransport(app=app), base_url="http://melli", cookies={"melli_session": tok}, timeout=120) as c:
+                return await c.request(method, path, json=body)
+        finally:
+            sessions.pop(tok)
+
+    mcp_server.mount(app, engine, authed, _self_call, _mcp)
 
     # ---- static UI ----
     static = os.path.join(os.path.dirname(__file__), "static")

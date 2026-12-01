@@ -2,6 +2,7 @@
 import asyncio, json, logging, time
 import httpx
 from . import net, oui, plugins
+from .power import can_wake
 from .db import DB
 
 log = logging.getLogger("melli")
@@ -396,13 +397,13 @@ class Engine:
 
     def route_check(self, model, need=None):
         """Used by the LiteLLM pre-call hook (F4.4/F5.2). -> dict(online:[...], offline:[...], wake:[...])"""
-        rows = self.db.q("""SELECT d.id did, d.display_name name, d.mac, d.auto_wake, d.wol_enabled, d.state, d.usage_state, e.status, o.loaded, o.loaded_context, o.context_length
+        rows = self.db.q("""SELECT d.id did, d.display_name name, d.mac, d.auto_wake, d.wol_enabled, d.ha_switch_entity, d.wake_via, d.state, d.usage_state, e.status, o.loaded, o.loaded_context, o.context_length
                             FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                             WHERE o.model_id=? AND d.state IN ('active','paused')""", (model,))
         alias = self.db.one("SELECT * FROM aliases WHERE name=?", (model,))
         if alias:
             for mid in json.loads(alias["models"]):
-                rows += self.db.q("""SELECT d.id did, d.display_name name, d.mac, d.auto_wake, d.wol_enabled, d.state, d.usage_state, e.status, o.loaded
+                rows += self.db.q("""SELECT d.id did, d.display_name name, d.mac, d.auto_wake, d.wol_enabled, d.ha_switch_entity, d.wake_via, d.state, d.usage_state, e.status, o.loaded
                             FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                             WHERE o.model_id=? AND d.state IN ('active','paused')""", (mid,))
         ok = lambda r: r["status"] == "online" and r["state"] == "active" and r["usage_state"] in ("frei", "pool-modus") and not self.is_bad(r["name"], model)
@@ -420,7 +421,7 @@ class Engine:
         return {"limits": self.s("request_limits") or {}, "alias_strategy": al["strategy"] if al else None, "has_remote": remote, "context_short": ctx, "online": [r["name"] for r in rows if ok(r)], "rule": rule, "has_external": bool(ext),
                 "known_external": bool(ext),
                 "offline": sorted({r["name"] for r in rows if not ok(r)}),
-                "wake": [r for r in rows if not ok(r) and r["auto_wake"] and r["mac"] and r["wol_enabled"] and r["state"] == "active"],
+                "wake": [r for r in rows if not ok(r) and r["auto_wake"] and can_wake(r) and r["state"] == "active"],
                 "known": bool(rows) or bool(ext)}
 
     # ---------- loops ----------

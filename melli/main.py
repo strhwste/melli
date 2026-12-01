@@ -46,6 +46,8 @@ def build():
         from . import ha, jobs
         asyncio.create_task(jobs.run(engine))
         asyncio.create_task(ha.run(engine, engine.devices_view))
+        asyncio.create_task(engine.hass.run())
+        asyncio.create_task(engine.power.run())
     return app
 
 

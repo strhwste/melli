@@ -32,6 +32,8 @@ CREATE TABLE IF NOT EXISTS calls(id TEXT PRIMARY KEY, ts REAL, end_ts REAL, clie
   duration_ms INTEGER, ttft_ms INTEGER, tps REAL, ok INTEGER, external INTEGER, error TEXT, why TEXT DEFAULT '');
 CREATE INDEX IF NOT EXISTS calls_ts ON calls(ts);
 CREATE TABLE IF NOT EXISTS clients(ip TEXT PRIMARY KEY, name TEXT, note TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS power_samples(device_id INTEGER, ts REAL, watts REAL);
+CREATE INDEX IF NOT EXISTS power_samples_dev_ts ON power_samples(device_id, ts);
 CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, model TEXT, device TEXT, reason TEXT, external INTEGER DEFAULT 0);
 """
 
@@ -50,7 +52,7 @@ class DB:
         if ccols and "why" not in ccols:
             self.c.execute("ALTER TABLE calls ADD COLUMN why TEXT DEFAULT ''")
         dcols = {r[1] for r in self.c.execute("PRAGMA table_info(devices)")}
-        for col, typ in (("hardware", "TEXT DEFAULT ''"), ("watts_idle", "REAL"), ("watts_load", "REAL")):
+        for col, typ in (("hardware", "TEXT DEFAULT ''"), ("watts_idle", "REAL"), ("watts_load", "REAL"), ("ha_switch_entity", "TEXT DEFAULT ''"), ("wake_via", "TEXT DEFAULT 'wol'")):
             if col not in dcols:
                 self.c.execute(f"ALTER TABLE devices ADD COLUMN {col} {typ}")
         self.c.commit()

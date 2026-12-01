@@ -261,9 +261,24 @@ def stats(engine, range_key="24h", now=None) -> dict:
         online = max(online_seconds(db, d, since, now), active)
         idle_w, load_w = watts_for(d)
         wh = None if idle_w is None else (active * load_w + (online - active) * idle_w) / 3600.0
+        # a plug with a power meter (Home Assistant) beats the estimate wherever it has samples; the estimate only fills the rest
+        from .hass import measured_wh
+        smp = [(r["ts"], r["watts"]) for r in db.q("SELECT ts, watts FROM power_samples WHERE device_id=? AND ts>=? AND ts<=? ORDER BY ts",
+                                                  (d["id"], since - 300, now))]
+        m_wh, covered = measured_wh(smp, since, now) if smp else (0.0, 0.0)
+        source = "geschätzt"
+        if covered > 0:
+            rest = max(0.0, 1.0 - covered / span)
+            if rest < 0.05:
+                wh, source = m_wh + (wh or 0.0) * rest, "gemessen"
+            elif wh is not None:
+                wh, source = m_wh + wh * rest, "teils gemessen"
+            else:
+                wh, source = None, "teils gemessen"      # no hardware to estimate the unmeasured part: honest unknown, not "the rest was 0 W"
         devices.append({"device": d["display_name"], "hardware": d["hardware"], "active_s": round(active), "idle_s": round(online - active), "online_s": round(online),
                         "idle_w": idle_w, "load_w": load_w, "kwh": None if wh is None else round(wh / 1000.0, 4),
-                        "cost": None if wh is None else round(wh / 1000.0 * kwh_price, 4)})
+                        "cost": None if wh is None else round(wh / 1000.0 * kwh_price, 4), "source": source,
+                        "measured_pct": round(100 * covered / span) if covered else 0})
     known = [d for d in devices if d["kwh"] is not None]
     kwh = sum(d["kwh"] for d in known); ecost = sum(d["cost"] for d in known)
     return {"range": range_key, "since": since, "now": now, "asked_since": asked_since, "observed_since": observed_since, "clamped": asked_since < observed_since,

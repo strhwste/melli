@@ -37,8 +37,10 @@ def abort_running(report: dict, s: dict | None = None) -> bool:
 def apply_report(engine, report: dict) -> dict | None:
     db = engine.db
     d = None
-    if report.get("mac"):
-        d = db.one("SELECT * FROM devices WHERE mac=?", (report["mac"].lower(),))
+    for mac in ([report["mac"]] if report.get("mac") else []) + list(report.get("macs") or []):
+        d = db.one("SELECT * FROM devices WHERE mac=? AND state!='seen'", (str(mac).lower(),)) or db.one("SELECT * FROM devices WHERE mac=?", (str(mac).lower(),))
+        if d:
+            break
     if not d and report.get("hostname"):
         d = db.one("SELECT * FROM devices WHERE hostname=? OR display_name=?", (report["hostname"], report["hostname"]))
     if not d:
@@ -59,6 +61,7 @@ def apply_report(engine, report: dict) -> dict | None:
         import json
         upd["gpu_stats"] = json.dumps(report["gpu"])
     db.update("devices", "id", d["id"], **upd)
+    db.put(f"report_at:{d['id']}", now)          # the idle switch-off only trusts "frei" while the agent keeps reporting
     if state != prev:
         db.log(d["id"], "usage", f"{prev} -> {state} {reason}")
         engine.changed(); engine.bus.publish("devices")
