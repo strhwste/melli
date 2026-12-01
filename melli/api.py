@@ -741,10 +741,11 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not name:                                     # find the container that publishes this port
             d = db.one("SELECT * FROM devices WHERE id=?", (e["device_id"],))
             try:
-                res = await ssh.run(cfg, d, f"docker ps -a --filter publish={int(e['port'])} --format '{{{{.Names}}}}'", timeout=20)
+                # the configured port bindings, not `--filter publish`: that one only sees running containers
+                res = await ssh.run(cfg, d, "docker ps -aq | xargs -r docker inspect -f '{{.Name}} {{json .HostConfig.PortBindings}}'", timeout=20)
             except Exception as ex:
                 raise HTTPException(502, f"{d['display_name']}: SSH nicht erreichbar ({type(ex).__name__}).")
-            names = [x.strip() for x in res["stdout"].splitlines() if x.strip()]
+            names = engine.ondemand.containers_on_port(res["stdout"], int(e["port"]))
             if len(names) != 1:
                 raise HTTPException(400, f"Kein eindeutiger Docker-Container auf Port {e['port']} gefunden" + (f" ({', '.join(names)})" if names else "") + ". Bitte den Namen eintragen.")
             name = names[0]

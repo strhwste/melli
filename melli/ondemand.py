@@ -55,6 +55,20 @@ class OnDemand:
             self.last_used.setdefault(int(eid), time.time())
         self.e.db.put(KEY, raw)
 
+    @staticmethod
+    def containers_on_port(inspect_out: str, port: int) -> list[str]:
+        """Lines of `docker inspect -f '{{.Name}} {{json .HostConfig.PortBindings}}'` -> containers publishing that host port."""
+        out = []
+        for line in (inspect_out or "").splitlines():
+            name, _, js = line.strip().partition(" ")
+            try:
+                binds = json.loads(js) or {}
+            except Exception:
+                continue
+            if any(str(b.get("HostPort")) == str(port) for bl in binds.values() for b in (bl or [])):
+                out.append(name.lstrip("/"))
+        return out
+
     # ---------- which servers does a request need ----------
     def endpoints_for(self, model: str) -> list[dict]:
         on = self.ids()

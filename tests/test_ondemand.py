@@ -45,6 +45,11 @@ class T(unittest.TestCase):
         e.ondemand.configure(eid, None)
         self.assertEqual(e.ondemand.ids(), set())
 
+    def test_find_container_by_port_also_when_stopped(self):
+        out = '/melli-whisper {"8000/tcp":[{"HostIp":"","HostPort":"8001"}]}\n/melli-hermes {"8642/tcp":[{"HostIp":"","HostPort":"8642"}]}\n/x null\n'
+        self.assertEqual(od_mod.OnDemand.containers_on_port(out, 8001), ["melli-whisper"])
+        self.assertEqual(od_mod.OnDemand.containers_on_port(out, 9999), [])
+
     def test_model_lookup(self):
         db, e, eid = setup_pool()
         e.ondemand.configure(eid, "melli-whisper", 10)
