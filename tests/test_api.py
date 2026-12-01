@@ -300,6 +300,81 @@ class T7(unittest.TestCase):
         self.assertEqual(r["model"], "small-0.8b"); self.assertIn("nicht erreichbar", r["reason"])
 
 
+class T7Smart(unittest.TestCase):
+    """auto_mode "klug": a small loaded model judges the request, load_aware still picks the machine, never longer than the hook allows."""
+    def setUp(self):
+        import json, threading, time
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        self.seen = []; self.reply = {"kategorie": "gross", "grund": "größere Programmierung"}; self.delay = 0; self.prefix = ""
+        t = self
+
+        class H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                t.seen.append((self.path, body))
+                time.sleep(t.delay)
+                try:
+                    self.send_response(200); self.send_header("content-type", "application/json"); self.end_headers()
+                    self.wfile.write(json.dumps({"choices": [{"message": {"content": t.prefix + json.dumps(t.reply)}}]}).encode())
+                except Exception:
+                    pass
+            def log_message(self, *a): pass
+        self.srv = HTTPServer(("127.0.0.1", 0), H); threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        from melli import auto
+        auto.STICKY.clear()
+        self.c, self.e, self.db = make()
+        url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        for i, name in enumerate(["big-27b", "small-4b", "tiny-0.8b"]):
+            d, _ = self.e.device_for(f"10.0.1.{i+5}", f"dc:a6:32:cc:bb:0{i}")
+            self.db.update("devices", "id", d["id"], state="active", priority=5, display_name=f"m{i}")
+            eid = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], "lmstudio", 1234, url, "online"))
+            self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context) VALUES(?,?,?,?,?)", (eid, name, 1, 32768, 32768))
+        self.db.put("auto_mode", "klug")
+
+    def tearDown(self):
+        self.srv.shutdown()
+
+    def test_smart_picks_by_category_and_uses_small_loaded_decider(self):
+        import asyncio
+        from melli import auto
+        r = asyncio.run(auto.decide(self.e, {"messages": [{"role": "user", "content": "Schreib mir einen Compiler in Rust"}]}))
+        self.assertEqual(r["model"], "big-27b"); self.assertIn("Kluge Wahl", r["reason"]); self.assertIn("Programmierung", r["reason"])
+        path, body = self.seen[0]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(body["model"], "small-4b")                  # smallest loaded model from 2B up, not the 0.8B one
+        self.assertEqual(body["response_format"]["json_schema"]["schema"]["properties"]["kategorie"]["enum"], ["klein", "mittel", "gross"])
+        auto.STICKY.clear()
+        self.reply = {"kategorie": "klein", "grund": "Smalltalk"}; self.prefix = "<think>hm</think>\n"   # thinking models: thoughts are stripped
+        r = asyncio.run(auto.decide(self.e, {"messages": [{"role": "user", "content": "hallo"}]}))
+        self.assertIn(r["model"], ("tiny-0.8b", "small-4b")); self.assertNotEqual(r["model"], "big-27b")
+
+    def test_smart_too_slow_falls_back_within_hook_limit(self):
+        import asyncio
+        from melli import auto
+        self.delay = 6
+        r = asyncio.run(auto.decide(self.e, {"messages": [{"role": "user", "content": "irgendwas"}]}))
+        self.assertTrue(r["model"]); self.assertIn("zu langsam", r["reason"]); self.assertLess(r["ms"], 4000)
+
+    def test_smart_bad_answer_and_no_decider(self):
+        import asyncio
+        from melli import auto
+        self.reply = {"kategorie": "riesig", "grund": ""}
+        r = asyncio.run(auto.decide(self.e, {"messages": [{"role": "user", "content": "a"}]}))
+        self.assertTrue(r["model"]); self.assertIn("nicht nutzbar", r["reason"])
+        auto.STICKY.clear()
+        self.db.put("decision_model", {"model": "gibt-es-nicht"})
+        r = asyncio.run(auto.decide(self.e, {"messages": [{"role": "user", "content": "b"}]}))
+        self.assertTrue(r["model"]); self.assertIn("kein Entscheidungsmodell", r["reason"])
+
+    def test_try_endpoint_is_dry(self):
+        from melli import auto
+        self.c.post("/api/login", json={"password": "pw-test"})
+        self.assertEqual(self.c.get("/api/auto/decider").json()["model"], "small-4b")
+        r = self.c.post("/api/auto/try", json={"text": "Schreib mir einen Compiler"}).json()
+        self.assertEqual(r["model"], "big-27b"); self.assertEqual(auto.STICKY, {})
+        self.assertEqual(self.c.post("/api/auto/try", json={"text": " "}).status_code, 400)
+
+
 class T8(unittest.TestCase):
     def test_t27_batch_pauses_when_busy_and_resumes(self):
         import asyncio, json, threading

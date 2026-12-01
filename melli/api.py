@@ -226,7 +226,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
-    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
@@ -645,6 +645,22 @@ def create_app(engine, sync: Sync) -> FastAPI:
                 ok += cat == truth; rows.append({"text": text[:70], "expected": truth, "got": cat, "ms": ms})
         ms_sorted = sorted(r["ms"] for r in rows)
         return {"accuracy": round(ok / len(rows), 3), "n": len(rows), "median_ms": ms_sorted[len(ms_sorted) // 2], "rows": rows}
+
+    @app.get("/api/auto/decider", dependencies=[Depends(authed)])
+    def auto_decider():
+        """Which model would judge requests in mode "klug" right now (only loaded models count)."""
+        from . import auto
+        t = auto.decision_target(engine, engine.s("decision_model"))
+        return {"model": t[0] if t else None}
+
+    @app.post("/api/auto/try", dependencies=[Depends(authed)])
+    async def auto_try(body: dict):
+        """Dry run: what `auto` would pick for this text, with the reason. Remembers nothing, sends nothing to the chosen model."""
+        from . import auto
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "Bitte einen Text eingeben")
+        return await auto.decide(engine, {"messages": [{"role": "user", "content": text[:8000]}]}, dry=True)
 
     @app.post("/internal/decide", dependencies=[Depends(internal)])
     async def internal_decide(body: dict):

@@ -233,7 +233,66 @@ def rule_choice(f: dict, avail: list[dict]) -> tuple[str | None, str]:
     return None, ""
 
 
+SMART_DEADLINE = 3.0          # the LiteLLM hook waits 5 s for /internal/decide; the whole decision must stay well below that
+SMART_SYS = ("Du teilst Anfragen an einen Pool lokaler Sprachmodelle ein. Antworte nur mit JSON.\n"
+             "klein = kurze Frage, Smalltalk, Umformulieren, einfache Fakten.\n"
+             "mittel = normale Texte, Zusammenfassungen, kleine Code-Schnipsel, Erklärungen.\n"
+             "gross = schwieriges Denken, Mathematik, größere Programmierung, lange Dokumente, Agenten mit Werkzeugen.\n"
+             "grund: höchstens 12 Wörter auf Deutsch. /no_think")
+
+
+def decision_target(engine, dm) -> tuple[str, str] | None:
+    """Where the decision model runs -> (model, base_url incl. /v1). A configured base_url wins (old setting).
+    Otherwise it is taken from the pool, LOADED only (never load a model on someone's PC just to decide), idle machines first
+    (LM Studio works requests one by one, a machine busy with a long agent job would make every decision time out)."""
+    if dm and dm.get("base_url"):
+        return dm["model"], dm["base_url"].rstrip("/")
+    rows = engine.db.q("""SELECT o.model_id m, o.size_bytes size, e.base_url, d.display_name dn FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
+                          WHERE o.loaded=1 AND d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus')""")
+    rows = [r for r in rows if not NOT_CHAT.search(r["m"]) and r["base_url"]]
+    want = (dm or {}).get("model")
+    if want:
+        rows = [r for r in rows if r["m"] == want]
+    if not rows:
+        return None
+    infl = engine.flow.inflight()
+    def key(r):
+        b = param_b(r["m"]) or ((r["size"] or 0) / 0.6e9) or 8.0
+        return (infl.get(r["dn"], 0) > 0, b < 2, b)      # idle first; tiny (<2B) models judge badly, so the smallest model from 2B up
+    r = min(rows, key=key)
+    return r["m"], r["base_url"].rstrip("/") + "/v1"
+
+
+def _content_json(r) -> dict:
+    txt = (r.json()["choices"][0]["message"].get("content") or "")
+    txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()        # thinking models put their thoughts first
+    if not txt:
+        raise ValueError("leere Antwort")
+    m = re.search(r"\{.*\}", txt, re.S)
+    return json.loads(m.group(0) if m else txt)
+
+
+async def smart_category(target: tuple[str, str], f: dict) -> tuple[str, str]:
+    """Ask the decision model for a size class plus a short reason. It never names a concrete model:
+    which machine actually gets the request stays with load_aware (queue, failures, context, fixed tiers)."""
+    body = {"model": target[0], "max_tokens": 150, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{"role": "system", "content": SMART_SYS},
+                         {"role": "user", "content": f"Eckdaten: ca. {f['tokens']} Token, Code={'ja' if f['code'] else 'nein'}, Werkzeuge={'ja' if f['tools'] else 'nein'}, Bilder={'ja' if f['image'] else 'nein'}\nAnfrage:\n{f['head']}"}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "einstufung", "strict": True, "schema": {
+                "type": "object", "properties": {"kategorie": {"type": "string", "enum": ["klein", "mittel", "gross"]}, "grund": {"type": "string"}},
+                "required": ["kategorie", "grund"]}}}}
+    async with httpx.AsyncClient(timeout=SMART_DEADLINE + 1) as c:
+        r = await c.post(target[1] + "/chat/completions", json=body)
+        r.raise_for_status()
+    out = _content_json(r)
+    cat = out.get("kategorie")
+    if cat not in ("klein", "mittel", "gross"):
+        raise ValueError(f"unbekannte Kategorie {cat!r}")
+    return cat, str(out.get("grund") or "").strip()[:120]
+
+
 async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: bool = False, candidates: list[str] | None = None) -> dict:
+    import asyncio
     t0 = time.time()
     detail = ""
     rows_all = available_rows(engine)
@@ -253,40 +312,68 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     choice, reason = rule_choice(f, ready)
     if not choice:
         choice, reason = rule_choice(f, avail)                # a request that no READY model can hold may still need a model that has to be loaded
+    tiers = engine.s("auto_tiers")
+    dm = engine.s("decision_model")                                     # {"model": "..."} (address from the pool) or old style {"model", "base_url"}
+    smart = engine.s("auto_mode") == "klug"
+    prefix = ""
+    if not choice and smart and len(names) > 1:                         # "klug": a small language model reads the request and says how hard it is
+        target = decision_target(engine, dm)
+        if target:
+            t1 = time.time()
+            try:
+                cat, why = await asyncio.wait_for(smart_category(target, f), timeout=min(float(engine.s("smart_timeout", SMART_DEADLINE)), SMART_DEADLINE))
+                trace: list[str] = []
+                m, note = load_aware(engine, ready_rows, cat, f, tiers, trace)
+                if m:
+                    choice = m
+                    reason = f"Kluge Wahl: „{CAT_LABEL.get(cat, cat)}“" + (f", {why}" if why else "") + f" ({target[0]}, {int((time.time() - t1) * 1000)} ms)" + (f" · {note}" if note else "")
+                    detail = " | ".join(trace)
+            except asyncio.TimeoutError:
+                prefix = f"Entscheidungsmodell zu langsam (über {SMART_DEADLINE:g} s) · "
+            except Exception as ex:
+                prefix = f"Entscheidungsmodell nicht nutzbar ({type(ex).__name__}) · "
+        else:
+            prefix = "kein Entscheidungsmodell geladen · "
     emb = engine.s("decision_embedding")                                # {"model": "text-embedding-...", "base_url": "http://host:1234/v1"}
-    if not choice and emb and len(names) > 1:
+    if not choice and emb and len(names) > 1 and time.time() - t0 < SMART_DEADLINE + 0.4:     # no time left after a slow decision model: straight to the load rule
         try:
-            http = http or httpx.AsyncClient(timeout=float(engine.s("decision_timeout", 1.5)))
-            cat, score = await classify(http, emb, f["head"])
-            trace: list[str] = []
-            m, note = load_aware(engine, ready_rows, cat, f, engine.s("auto_tiers"), trace)
+            async def _cls():
+                if http:
+                    return await classify(http, emb, f["head"])
+                async with httpx.AsyncClient(timeout=float(engine.s("decision_timeout", 1.5))) as c:
+                    return await classify(c, emb, f["head"])
+            cat, score = await asyncio.wait_for(_cls(), timeout=1.2 if prefix else 5.0)
+            trace = []
+            m, note = load_aware(engine, ready_rows, cat, f, tiers, trace)
             if m:
-                choice, reason = m, f"Aufgabe eingestuft als „{CAT_LABEL.get(cat, cat)}“ ({round(score * 100)} % sicher, ~{f['tokens']} Token{', Code' if f['code'] else ''}{', Werkzeuge' if f['tools'] else ''}{', Bild' if f['image'] else ''})" + (f" · {note}" if note else "")
+                choice, reason = m, prefix + f"Aufgabe eingestuft als „{CAT_LABEL.get(cat, cat)}“ ({round(score * 100)} % sicher, ~{f['tokens']} Token{', Code' if f['code'] else ''}{', Werkzeuge' if f['tools'] else ''}{', Bild' if f['image'] else ''})" + (f" · {note}" if note else "")
                 detail = " | ".join(trace)
         except Exception as ex:
-            reason = f"Klassifikator nicht erreichbar ({type(ex).__name__}), Strategie"
-    dm = engine.s("decision_model")                                     # {"model": "...", "base_url": "http://host:1234/v1"}
-    if not choice and dm and len(names) > 1:
+            reason = prefix + f"Klassifikator nicht erreichbar ({type(ex).__name__}), Strategie"
+    if not choice and not smart and dm and len(names) > 1:              # old path: the decision model names a model directly (only when no classifier answered)
         try:
-            http = http or httpx.AsyncClient(timeout=float(engine.s("decision_timeout", 2.0)))
+            target = decision_target(engine, dm)
+            if not target:
+                raise LookupError("nicht geladen")
             desc = engine.s("model_descriptions", {}) or {}
             listing = "\n".join(f"- {n}: {desc.get(n, '')}" for n in names)
-            body = {"model": dm["model"], "max_tokens": 40, "temperature": 0,
+            body = {"model": target[0], "max_tokens": 40, "temperature": 0,
                     "messages": [{"role": "system", "content": "Wähle das beste Modell für die Anfrage. Verfügbar:\n" + listing},
                                  {"role": "user", "content": f"Eckdaten: Tokens={f['tokens']}, Code={f['code']}, Tools={f['tools']}, Bilder={f['image']}\nAnfrage: {f['head']}"}],
                     "response_format": {"type": "json_schema", "json_schema": {"name": "pick", "strict": True, "schema": {
                         "type": "object", "properties": {"model": {"type": "string", "enum": names}}, "required": ["model"]}}}}
-            r = await http.post(dm["base_url"].rstrip("/") + "/chat/completions", json=body)
-            pick = json.loads(r.json()["choices"][0]["message"]["content"])["model"]
+            async with httpx.AsyncClient(timeout=float(engine.s("decision_timeout", 2.0))) as c:
+                r = await c.post(target[1] + "/chat/completions", json=body)
+            pick = _content_json(r)["model"]
             if pick in names:
                 choice, reason = pick, "Entscheidungsmodell"
         except Exception as ex:
             reason = f"Entscheidungsmodell nicht erreichbar ({type(ex).__name__}), Regeln/Strategie"
     if not choice and names:                                             # no classifier: still respect the load
         trace = []
-        m, note = load_aware(engine, ready_rows, "mittel", f, engine.s("auto_tiers"), trace)
+        m, note = load_aware(engine, ready_rows, "mittel", f, tiers, trace)
         if m:
-            choice, reason = m, (reason or "Strategie Schnell: geladen vor Prioritaet") + (f" · {note}" if note else "")
+            choice, reason = m, (reason or prefix + "Strategie Schnell: geladen vor Priorität") + (f" · {note}" if note else "")
             detail = " | ".join(trace)
     if choice and not dry:                                   # a dry run must not remember anything
         STICKY[key] = (choice, time.time())

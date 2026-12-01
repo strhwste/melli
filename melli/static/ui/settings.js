@@ -136,12 +136,38 @@ function Routing({ models }) {
         <button class="btn sm danger" onClick=${() => setRows(rows.filter((_, j) => j !== i))} aria-label="Alias entfernen"><${Icon} name="trash-2" size=${13}/></button></div>${open === i ? html`<${StrategyPanel} strategy=${r.strategy || 'schnell'} models=${r.models.split(',').map((x) => x.trim()).filter(Boolean).join(',')}/>` : ''}`)}
       ${rows.length ? '' : html`<div class="dim">Noch kein Alias.</div>`}<div class="row" style="margin-top:10px"><button class="btn pri" onClick=${saveAliases}><${Icon} name="save"/> Aliase speichern</button></div><//>
     <${AutoTuning} s=${s} reload=${loadS}/>
+    <${AutoMode} s=${s} reload=${loadS} names=${(models || []).map((m) => m.model)}/>
     <${Section} title="Automatische Modellwahl (auto)" sub="Der Name „auto“ lässt Melli das Modell aus der Anfrage wählen: kleine Fragen ans kleine Modell, Code ans große. Dafür braucht es ein kleines Embedding-Modell auf irgendeiner Maschine (z. B. nomic-embed), das ist schnell (rund 100 ms).">
       <div class="fgrid"><${Field} label="Embedding-Modell"><input value=${emb.model} onInput=${(e) => setEmb({ ...emb, model: e.target.value })} placeholder="text-embedding-nomic-embed-text-v1.5" list="modelnames"/><//>
         <${Field} label="Adresse des Servers"><input value=${emb.base_url} onInput=${(e) => setEmb({ ...emb, base_url: e.target.value })} placeholder="http://192.168.178.175:1234/v1"/><//></div>
       <h4 style="margin:14px 0 6px">Feste Zuordnung (optional)</h4><div class="fgrid">${tier('klein', 'Kleine Aufgaben')}${tier('mittel', 'Mittlere Aufgaben')}${tier('gross', 'Schwere Aufgaben')}</div>
       <div class="row" style="margin-top:12px"><button class="btn pri" onClick=${saveAuto}><${Icon} name="save"/> Speichern</button><button class="btn" disabled=${!emb.model} onClick=${evaluate}><${Icon} name="check"/> Trefferquote prüfen</button></div>
       ${ev === '…' ? html`<div class="dim" style="margin-top:8px">Prüfe …</div>` : ev ? html`<div class="attn ${ev.accuracy >= .8 ? '' : 'busy'}" style="margin:12px 0 0"><${Icon} name=${ev.accuracy >= .8 ? 'circle-check' : 'triangle-alert'} size=${20}/><div class="sp"><b>${Math.round(ev.accuracy * 100)} % richtig</b> bei ${ev.n} Testsätzen, Median ${ev.median_ms} ms<div class="dim">Ziel: mindestens 80 %. ${ev.rows.filter((r) => r.expected !== r.got).map((r) => `„${r.text.slice(0, 40)}“ → ${r.got} statt ${r.expected}`).join(' · ')}</div></div></div>` : ''}<//></div>`;
+}
+
+/* How `auto` reads a request: fast (embedding, ~0.1 s) or smart (a small language model judges it, ~1-3 s, once per conversation). */
+function AutoMode({ s, reload, names }) {
+  const [mode, setMode] = useState(s.auto_mode === 'klug' ? 'klug' : 'schnell'), [dm, setDm] = useState(s.decision_model?.model || '');
+  const [decider, setDecider] = useState(undefined), [txt, setTxt] = useState(''), [res, setRes] = useState(null), [busy, setBusy] = useState(false);
+  const loadDecider = () => api('/api/auto/decider').then((r) => setDecider(r.model)).catch(() => setDecider(null));
+  useEffect(() => { loadDecider(); }, [s]);
+  const chat = names.filter((n) => !/embed|rerank|whisper|tts|comfy/i.test(n));
+  const save = async () => {
+    try { await api('/api/settings', { method: 'PUT', body: { auto_mode: mode, decision_model: dm ? { model: dm } : null } }); toast('Gespeichert'); reload(); } catch (e) { errMsg(e); }
+  };
+  const tryIt = async () => { setBusy(true); setRes(null); try { setRes(await api('/api/auto/try', { method: 'POST', body: { text: txt } })); } catch (e) { errMsg(e); } setBusy(false); };
+  const opt = (k, title, sub) => html`<label class="row" style="gap:8px;margin:8px 0;align-items:flex-start"><input type="radio" name="automode" checked=${mode === k} onChange=${() => setMode(k)}/><span><b>${title}</b><div class="dim">${sub}</div></span></label>`;
+  return html`<${Section} title="Wie gründlich soll „auto“ entscheiden?" sub="Gilt für den Namen „auto“ und für Aliase mit der Strategie „Automatisch“. Melli merkt sich die Wahl für die ganze Unterhaltung, entschieden wird nur bei der ersten Nachricht.">
+    ${opt('schnell', 'Schnell (empfohlen)', 'Melli vergleicht die Anfrage mit Beispielen (Embedding-Modell unten). Rund 0,1 Sekunden.')}
+    ${opt('klug', 'Klug', 'Ein kleines Sprachmodell liest die Anfrage und schätzt ein, wie schwer sie ist, mit kurzer Begründung. Dauert 1 bis 3 Sekunden. Braucht es länger als 3 Sekunden, entscheidet Melli wie bei „Schnell“.')}
+    ${mode === 'klug' ? html`<div class="fgrid" style="margin-top:6px"><label class="field"><span class="fl">Welches Modell entscheidet?</span>
+      <select value=${dm} onChange=${(e) => setDm(e.target.value)}><option value="">Automatisch: ein kleines, gerade geladenes Modell auf einer freien Maschine</option>${chat.map((n) => html`<option value=${n} key=${n}>${shortModel(n)}</option>`)}</select>
+      <span class="dim fh">${decider === undefined ? 'Prüfe …' : decider ? html`Gerade würde <b>${shortModel(decider)}</b> entscheiden.` : 'Gerade ist kein passendes Modell geladen. Dann entscheidet Melli wie bei „Schnell“.'} Melli lädt dafür nie ein Modell nach.</span></label></div>` : ''}
+    <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div>
+    <h4 style="margin:16px 0 6px">Ausprobieren</h4>
+    <div class="dim" style="margin-bottom:6px">Schreiben Sie eine Beispiel-Anfrage. Melli zeigt, welches Modell gewählt würde und warum. Es wird nichts gesendet und nichts gemerkt. (Erst speichern, wenn Sie die neue Einstellung testen wollen.)</div>
+    <div class="row"><input class="sp" value=${txt} onInput=${(e) => setTxt(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && txt.trim()) tryIt(); }} placeholder="z. B. Schreib mir ein Python-Programm, das …"/><button class="btn" disabled=${busy || !txt.trim()} onClick=${tryIt}><${Icon} name="play"/> ${busy ? 'Prüfe …' : 'Prüfen'}</button></div>
+    ${res ? html`<div class="card" style="background:var(--bg);margin-top:10px">${res.model ? html`<div><b>${shortModel(res.model)}</b> <span class="dim">· ${res.ms} ms</span></div>` : html`<div><b>Kein Modell verfügbar</b></div>`}<div class="dim">${res.reason}</div></div>` : ''}<//>`;
 }
 
 /* Fine-tuning of `auto` and protection against jams: everything here is optional and explained. */
