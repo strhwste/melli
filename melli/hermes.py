@@ -8,7 +8,7 @@ import re
 IMAGE = "nousresearch/hermes-agent:stable"
 CONTAINER = "melli-hermes"
 API_PORT, DASH_PORT = 8642, 9119
-MEMORY = "1g"                       # the pool machine runs other things too: Hermes must not take them down
+MEMORY = "2g"                       # 1g was too tight: its own tool processes got OOM-killed. Still capped so the pool machine survives
 DATA = "$HOME/melli-hermes"         # Hermes' own folder (memory, skills, config) -> /opt/data in the container
 ENVFILE = "$HOME/melli-hermes.env"  # secrets, readable only by the SSH user, not visible inside /opt/data
 
@@ -49,7 +49,7 @@ def _heredoc(path: str, body: str) -> str:
 
 def _run_cmd() -> str:
     return (f"docker rm -f {CONTAINER} >/dev/null 2>&1 || true\n"
-            f"docker run -d --name {CONTAINER} --restart unless-stopped --memory {MEMORY} "
+            f"docker run -d --name {CONTAINER} --restart unless-stopped --memory {MEMORY} --memory-swap {MEMORY} "
             f"-p {API_PORT}:{API_PORT} -p {DASH_PORT}:{DASH_PORT} --env-file \"{ENVFILE}\" "
             f"-e HERMES_UID=\"$(id -u)\" -e HERMES_GID=\"$(id -g)\" -v \"{DATA}:/opt/data\" {IMAGE} gateway run\n")
 
