@@ -8,7 +8,7 @@ import re
 IMAGE = "nousresearch/hermes-agent:stable"
 CONTAINER = "melli-hermes"
 API_PORT, DASH_PORT = 8642, 9119
-MEMORY = "2g"                       # 1g was too tight: its own tool processes got OOM-killed. Still capped so the pool machine survives
+MEMORY = "1400m"                    # 1g: its own tool processes got OOM-killed; 2g: more than HOAS has free, the whole host swapped to a halt
 DATA = "$HOME/melli-hermes"         # Hermes' own folder (memory, skills, config) -> /opt/data in the container
 ENVFILE = "$HOME/melli-hermes.env"  # secrets, readable only by the SSH user, not visible inside /opt/data
 

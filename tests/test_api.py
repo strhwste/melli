@@ -1764,7 +1764,7 @@ class T48(unittest.TestCase):
             self.assertIn("lang-genug-123", script); self.assertIn("MELLI_API_KEY=sk-hermes-1", script)
             self.assertIn("base_url: http://10.0.0.7:4000/v1", script); self.assertIn("url: http://10.0.0.7:4000/mcp", script)
             self.assertIn('if [ ! -f "$HOME/melli-hermes/config.yaml" ]', script)                     # the user's later changes stay
-            self.assertIn("--memory 2g", script); self.assertIn("gateway run", script)
+            self.assertIn("--memory 1400m", script); self.assertIn("gateway run", script)
             self.assertNotIn("lang-genug-123", _j.dumps(db.get("hermes")))                             # the password is not kept
             self.assertEqual(cl.post("/api/hermes/start", json={"device_id": d["id"], "username": "severin", "password": "lang-genug-123"}).status_code, 409)
             st = cl.get("/api/hermes").json()
