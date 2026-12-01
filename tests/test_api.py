@@ -1385,6 +1385,23 @@ class T38(unittest.TestCase):
         db.x("INSERT INTO clients(ip,name) VALUES('192.168.178.79','Arbeitszimmer')")
         self.assertEqual(calllog.resolve_name(db, "100.64.1.2"), "MacBook"); self.assertEqual(calllog.resolve_name(db, "192.168.178.79"), "Arbeitszimmer")   # an explicit name always wins
 
+    def test_hermes_is_named_by_its_key_whatever_docker_address_it_gets(self):
+        from melli import calllog
+        import time
+        c, e, db = make()
+        self.assertEqual(calllog.detect_app("OpenAI/Python 2.54.0", key_alias="hermes"), "Hermes")                    # its User-Agent only says "OpenAI SDK"
+        self.assertEqual(calllog.detect_app("OpenAI/Python 2.54.0", tag="mein-bot", key_alias="hermes"), "mein-bot")  # the header still wins
+        self.assertEqual(calllog.resolve_name(db, "172.17.0.3"), "HOAS (dieser Rechner)")                            # a container on the pool host
+        self.assertEqual(calllog.resolve_name(db, "172.17.0.11"), "HOAS (dieser Rechner)")                           # ... the same one after a restart
+        now = time.time()
+        for i, ip in enumerate(("172.17.0.11", "172.17.0.3")):                                                       # stored before Hermes was known by its key
+            db.x("INSERT INTO calls(id,ts,end_ts,client_ip,client_app,client_tag,ua,key_alias,model_req,model_served,device,prompt_tokens,completion_tokens,ok,external)"
+                 " VALUES(?,?,?,?,'OpenAI-SDK (Python)','','OpenAI/Python 2.54.0','hermes','auto','m','',10,5,1,0)", (f"h{i}", now - 60, now - 59, ip))
+        st = calllog.stats(e, "1h", now=now)
+        hermes = [x for x in st["clients"] if x["app"] == "Hermes"]
+        self.assertEqual(len(hermes), 1); self.assertEqual(hermes[0]["label"], "Hermes · HOAS (dieser Rechner)"); self.assertEqual(hermes[0]["calls"], 2)
+        self.assertTrue(all(r["client"] == "Hermes · HOAS (dieser Rechner)" for r in calllog.recent(e)))
+
     def test_stats_merge_one_sender_over_two_addresses_and_report_shares(self):
         from melli import calllog
         c, e, db = make()

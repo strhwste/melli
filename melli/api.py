@@ -685,7 +685,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     async def internal_flow(body: dict):             # async: flow events and admits must not change the flow from two threads at once
         from . import calllog
         if body.get("kind") == "start":
-            app_ = calllog.detect_app(body.get("ua", ""), body.get("tag", ""), engine.s("app_patterns", None) or calllog.DEFAULT_APP_PATTERNS)
+            app_ = calllog.detect_app(body.get("ua", ""), body.get("tag", ""), engine.s("app_patterns", None) or calllog.DEFAULT_APP_PATTERNS, body.get("key_alias", ""))
             body["client"] = calllog.client_label(db, body.get("ip", ""), app_) if body.get("ip") else (body.get("key_alias") or "client")
         engine.flow.event(body)
         if body.get("kind") == "end":

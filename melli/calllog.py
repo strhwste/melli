@@ -12,10 +12,16 @@ DEFAULT_APP_PATTERNS = [
 ]
 
 
-def detect_app(ua: str, tag: str = "", patterns=None) -> str:
-    """The X-Melli-Client header wins (the user decides), then the User-Agent patterns, otherwise unknown."""
+# keys Melli made for its own services: the key says who is asking, their User-Agent only says "OpenAI SDK"
+KEY_APPS = {"hermes": "Hermes"}
+
+
+def detect_app(ua: str, tag: str = "", patterns=None, key_alias: str = "") -> str:
+    """The X-Melli-Client header wins (the user decides), then a key Melli made for one of its services, then the User-Agent patterns, otherwise unknown."""
     if tag:
         return tag.strip()[:40]
+    if (key_alias or "") in KEY_APPS:
+        return KEY_APPS[key_alias]
     u = (ua or "").lower()
     for pat, name in (patterns or DEFAULT_APP_PATTERNS):
         try:
@@ -41,7 +47,21 @@ def resolve_name(db, ip: str) -> str:
     except ValueError:
         pass
     d = db.one("SELECT display_name FROM devices WHERE (last_ip=? OR tailscale_ip=?) AND state IN ('active','paused','proposed')", (ip, ip))
-    return d["display_name"] if d else ip
+    if d:
+        return d["display_name"]
+    try:
+        if ipaddress.ip_address(ip) in ipaddress.ip_network("172.16.0.0/12"):
+            return "HOAS (dieser Rechner)"          # a container on the pool host (Hermes, MCP servers): Docker hands out a new address on every restart
+    except ValueError:
+        pass
+    return ip
+
+
+def app_of(r: dict) -> str:
+    """The app of a stored call; rows from before KEY_APPS was known are named by their key too."""
+    if not r.get("client_tag") and (r.get("key_alias") or "") in KEY_APPS:
+        return KEY_APPS[r["key_alias"]]
+    return r["client_app"]
 
 
 def client_label(db, ip: str, app: str) -> str:
@@ -96,7 +116,7 @@ def record(engine, req: dict, end: dict, now=None):
     patterns = engine.s("app_patterns", None) or DEFAULT_APP_PATTERNS
     ip = req.get("ip") or end.get("ip") or ""                 # fall back to what the end event saw
     ua = req.get("ua") or end.get("ua") or ""
-    app = detect_app(ua, req.get("tag", ""), patterns)
+    app = detect_app(ua, req.get("tag", ""), patterns, req.get("key_alias", ""))
     if not req.get("stream"):
         ttft = None                                           # without streaming there is no first token: the answer arrives in one piece
     reason = req.get("reason") or ""
@@ -195,8 +215,8 @@ def stats(engine, range_key="24h", now=None) -> dict:
     by_client, name_of = {}, {}
     for r in rows:
         nm = name_of.setdefault(r["client_ip"], resolve_name(db, r["client_ip"]))
-        k = (nm, r["client_app"])
-        c = by_client.setdefault(k, {"ip": r["client_ip"], "ips": [], "app": r["client_app"], "name": nm, "calls": 0, "ok": 0, "tin": 0, "tout": 0, "last": 0, "tps": []})
+        k = (nm, app_of(r))
+        c = by_client.setdefault(k, {"ip": r["client_ip"], "ips": [], "app": k[1], "name": nm, "calls": 0, "ok": 0, "tin": 0, "tout": 0, "last": 0, "tps": []})
         if r["client_ip"] and r["client_ip"] not in c["ips"]:
             c["ips"].append(r["client_ip"])
         c["calls"] += 1; c["ok"] += r["ok"]; c["tin"] += r["prompt_tokens"]; c["tout"] += r["completion_tokens"]; c["last"] = max(c["last"], r["ts"]); c["tps"].append(r["tps"])
@@ -263,6 +283,7 @@ def recent(engine, limit=100, client="", model="", device=""):
             q += f" AND {col}=?"; a.append(v)
     out = []
     for r in db.q(q + " ORDER BY ts DESC LIMIT ?", (*a, int(limit))):
+        r["client_app"] = app_of(r)
         r["client"] = client_label(db, r["client_ip"], r["client_app"])
         r["reason"], r["error"] = umlaute(r.get("reason")), umlaute(r.get("error"))
         out.append(r)
