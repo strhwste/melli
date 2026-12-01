@@ -231,6 +231,14 @@ class MelliHandler(CustomLogger):
             data.setdefault("metadata", {})["melli_req"] = rid
             who = client_identity(data, user_api_key_dict)
             asyncio.create_task(post_flow({"kind": "start", "id": rid, "model": model, "stream": False, "client": who["key_alias"] or "client", **who}))
+            try:                                              # LiteLLM calls no per-deployment hook for these calls: look the server up ourselves so the flow shows where it runs
+                from litellm.proxy.proxy_server import llm_router
+                deps = [d for d in (llm_router.get_model_list(model_name=model) or []) if (d.get("model_info") or {}).get("mode")]
+                one = pick(deps)
+                if len(one) == 1:
+                    self._dispatch({"litellm_call_id": rid, "model_info": one[0]["model_info"], "model": model, "litellm_params": {"metadata": data["metadata"]}}, "media")
+            except Exception as ex:
+                print(f"[melli-hook] media dispatch failed: {type(ex).__name__}: {ex}", flush=True)
             return data
         if not model or call_type not in {"completion", "acompletion", "text_completion", "atext_completion", "anthropic_messages", "embeddings", "aembedding", "responses", "aresponses"}:
             return data
