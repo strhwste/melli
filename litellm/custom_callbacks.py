@@ -174,7 +174,7 @@ class MelliHandler(CustomLogger):
             ACTIVE[cid] = (did, _time.time())
             asyncio.create_task(post_flow({"kind": "dispatch", "id": cid, "device": info.get("device") or info.get("partner") or ("extern" if info.get("external") else ""),
                                            "loaded": bool(info.get("loaded")), "deployment": did, "served": kwargs.get("model", ""), "external": bool(info.get("external")),
-                                           "reason": "Modell geladen" if info.get("loaded") else "Modell verfuegbar",
+                                           "reason": "Modell geladen" if info.get("loaded") else "Modell verfügbar",
                                            "decision": md.get("melli_reason", ""), "why": WHY.pop(did, "") + (" · Auswahl: " + md["melli_detail"] if md.get("melli_detail") else "")}))
         except Exception as ex:
             print(f"[melli-hook] dispatch failed: {type(ex).__name__}: {ex}", flush=True)
@@ -283,7 +283,7 @@ class MelliHandler(CustomLogger):
                         data["fallbacks"] = list(d["fallbacks"])          # LiteLLM tries these next if the chosen model fails
                     data.setdefault("metadata", {})["melli_reason"] = d.get("reason", ""); data["metadata"]["melli_detail"] = d.get("detail", "")
                 else:
-                    raise HTTPException(status_code=503, detail="auto: kein Modell im Pool verfuegbar.")
+                    raise HTTPException(status_code=503, detail="auto: kein Modell im Pool verfügbar.")
             except HTTPException:
                 raise
             except Exception as ex:
@@ -293,8 +293,8 @@ class MelliHandler(CustomLogger):
                 r = (await c.get(f"{CP}/internal/route-check", params={"model": model, "need": estimate_tokens(data)}, headers=H)).json()
                 cs = r.get("context_short")
                 if cs and call_type in ("completion", "acompletion", "anthropic_messages"):
-                    extra = " (das Modell koennte mit groesserem Kontext neu geladen werden, das passiert noch nicht automatisch)" if cs.get("reload_possible") else ""
-                    raise HTTPException(status_code=413, detail=f"Anfrage braucht ca. {cs['need']} Token Kontext, verfuegbar sind {cs['have']}{extra}.")
+                    extra = " (das Modell könnte mit größerem Kontext neu geladen werden, das passiert noch nicht automatisch)" if cs.get("reload_possible") else ""
+                    raise HTTPException(status_code=413, detail=f"Anfrage braucht ca. {cs['need']} Token Kontext, verfügbar sind {cs['have']}{extra}.")
                 apply_limits(data, r)
                 if r.get("alias_strategy") == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
                     dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
@@ -307,7 +307,7 @@ class MelliHandler(CustomLogger):
                 local_only = bool((getattr(user_api_key_dict, "metadata", None) or {}).get("local_only"))
                 rule = r.get("rule", "lokal")
                 if local_only and rule == "extern":
-                    raise HTTPException(status_code=503, detail=f"Modell {model} ist nur extern verfuegbar; dieser Schluessel ist auf lokal beschraenkt.")
+                    raise HTTPException(status_code=503, detail=f"Modell {model} ist nur extern verfügbar; dieser Schlüssel ist auf lokal beschränkt.")
                 if local_only and (rule == "lokal-sonst-extern" or r.get("has_remote")) and not model.startswith("local/"):
                     data["model"] = "local/" + model          # F9.6: only local deployments are candidates
                 if r.get("online") or not r.get("known"):
@@ -324,7 +324,7 @@ class MelliHandler(CustomLogger):
             return data  # scheduler unreachable -> LiteLLM decides
         names = ", ".join(r.get("offline") or ["unbekannt"])
         verb = "ist" if len(r.get("offline") or []) <= 1 else "sind"
-        raise HTTPException(status_code=503, detail=f"Modell {model} liegt nur auf {names}, und der {verb} aus." if r.get("offline") else f"Modell {model} ist gerade nicht verfuegbar.")
+        raise HTTPException(status_code=503, detail=f"Modell {model} liegt nur auf {names}, und der {verb} aus." if r.get("offline") else f"Modell {model} ist gerade nicht verfügbar.")
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self._done(kwargs, True, "", response_obj, start_time, end_time)

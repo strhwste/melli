@@ -2,6 +2,8 @@
 Fed by the LiteLLM hook through /internal/flow. 'waiting' is an estimate: more requests on a device than it can run at once."""
 import time
 
+from .calllog import umlaute
+
 KEEP_DONE_S = 12
 STALE_S = 900
 
@@ -21,9 +23,9 @@ class Flow:
                               **{k: e.get(k) for k in ("ip", "ua", "tag", "key_alias", "tools", "max_tokens", "msgs", "chars")}}
         elif kind == "dispatch" and r:
             r.update(state="running", device=e.get("device"), served=e.get("served"), loaded=e.get("loaded"), deployment=e.get("deployment"), t1=now,
-                     reason=e.get("reason") or r["reason"], external=bool(e.get("external")), decision=e.get("decision") or "", why=e.get("why") or "")
+                     reason=umlaute(e.get("reason")) or r["reason"], external=bool(e.get("external")), decision=umlaute(e.get("decision") or ""), why=e.get("why") or "")
         elif kind == "end" and r:
-            r.update(state="done" if e.get("ok") else "failed", t2=now, error=(e.get("error") or "")[:160])
+            r.update(state="done" if e.get("ok") else "failed", t2=now, error=umlaute(e.get("error") or "")[:160])
         self.gc(now)
 
     def gc(self, now=None):

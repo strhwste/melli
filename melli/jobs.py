@@ -20,7 +20,7 @@ def progress(db, jid):
 def can_run(engine, model) -> tuple[bool, str]:
     r = engine.route_check(model)
     if not r["online"]:
-        return False, "pausiert: kein freies Geraet" + (f" ({', '.join(r['offline'])} belegt/aus)" if r["offline"] else "")
+        return False, "pausiert: kein freies Gerät" + (f" ({', '.join(r['offline'])} belegt/aus)" if r["offline"] else "")
     return True, ""
 
 

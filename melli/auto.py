@@ -88,6 +88,7 @@ def tier_model(avail: list[dict], category: str, tiers: dict | None = None) -> s
         pick = order[lo:hi] or order
     return max(pick, key=lambda a: (a["loaded"], a["priority"]))["m"]
 STICKY_TTL = 3600
+CAT_LABEL = {"gross": "groß"}          # internal keys stay ASCII, people read real German
 
 
 def available_rows(engine) -> list[dict]:
@@ -224,11 +225,11 @@ def features(req: dict) -> dict:
 def rule_choice(f: dict, avail: list[dict]) -> tuple[str | None, str]:
     """clear cases decided without a model"""
     if not avail:
-        return None, "kein Modell verfuegbar"
+        return None, "kein Modell verfügbar"
     if f["tokens"] > 30000:
         fits = [a for a in avail if (a["lctx"] or a["ctx"] or 0) >= f["tokens"]]
         if fits:
-            return max(fits, key=lambda a: (a["lctx"] or a["ctx"] or 0))["m"], "Regel: ueber 30000 Token -> groesster Kontext"
+            return max(fits, key=lambda a: (a["lctx"] or a["ctx"] or 0))["m"], "Regel: über 30000 Token → größter Kontext"
     return None, ""
 
 
@@ -260,7 +261,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
             trace: list[str] = []
             m, note = load_aware(engine, ready_rows, cat, f, engine.s("auto_tiers"), trace)
             if m:
-                choice, reason = m, f"Aufgabe eingestuft als „{cat}“ ({round(score * 100)} % sicher, ~{f['tokens']} Token{', Code' if f['code'] else ''}{', Werkzeuge' if f['tools'] else ''}{', Bild' if f['image'] else ''})" + (f" · {note}" if note else "")
+                choice, reason = m, f"Aufgabe eingestuft als „{CAT_LABEL.get(cat, cat)}“ ({round(score * 100)} % sicher, ~{f['tokens']} Token{', Code' if f['code'] else ''}{', Werkzeuge' if f['tools'] else ''}{', Bild' if f['image'] else ''})" + (f" · {note}" if note else "")
                 detail = " | ".join(trace)
         except Exception as ex:
             reason = f"Klassifikator nicht erreichbar ({type(ex).__name__}), Strategie"
@@ -271,7 +272,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
             desc = engine.s("model_descriptions", {}) or {}
             listing = "\n".join(f"- {n}: {desc.get(n, '')}" for n in names)
             body = {"model": dm["model"], "max_tokens": 40, "temperature": 0,
-                    "messages": [{"role": "system", "content": "Waehle das beste Modell fuer die Anfrage. Verfuegbar:\n" + listing},
+                    "messages": [{"role": "system", "content": "Wähle das beste Modell für die Anfrage. Verfügbar:\n" + listing},
                                  {"role": "user", "content": f"Eckdaten: Tokens={f['tokens']}, Code={f['code']}, Tools={f['tools']}, Bilder={f['image']}\nAnfrage: {f['head']}"}],
                     "response_format": {"type": "json_schema", "json_schema": {"name": "pick", "strict": True, "schema": {
                         "type": "object", "properties": {"model": {"type": "string", "enum": names}}, "required": ["model"]}}}}

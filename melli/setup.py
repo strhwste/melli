@@ -8,7 +8,7 @@ if not os.path.isdir(PLAYBOOKS):
     PLAYBOOKS = "/app/playbooks"
 BAUSTEINE = {"opencode_config": "OpenCode auf den Pool-Endpunkt zeigen (ohne Administratorrechte)", "tmux": "tmux installieren (sudo)",
              "ollama": "Ollama installieren und im LAN lauschen lassen (sudo)", "wol": "Wake-on-LAN aktivieren (ethtool + systemd, sudo)",
-             "firewall": "Firewall: Inferenz-Ports nur fuer den Pool-Host (ufw, sudo)", "sleep_sudo": "Enger sudo-Eintrag nur fuer systemctl suspend (Auto-Schlaf)",
+             "firewall": "Firewall: Inferenz-Ports nur für den Pool-Host (ufw, sudo)", "sleep_sudo": "Enger sudo-Eintrag nur für systemctl suspend (Auto-Schlaf)",
              "tailscale": "Tailscale installieren (Anmeldung danach manuell, sudo)"}
 ROOT_BAUSTEINE = {"tmux", "ollama", "wol", "firewall", "sleep_sudo", "tailscale"}
 

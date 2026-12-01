@@ -122,8 +122,23 @@ def _med(xs):
     return round(statistics.median(xs), 1) if xs else None
 
 
+# Older hook/auto versions wrote German without umlauts ("verfuegbar"). Fixed at the source, and translated here for what is
+# already stored or still comes from a LiteLLM that has not been restarted yet.
+_UMLAUT = [("verfuegbar", "verfügbar"), ("Verfuegbar", "Verfügbar"), ("ueber ", "über "), ("groesster", "größter"), ("groesserem", "größerem"),
+           (" -> ", " → "), ("„gross“", "„groß“"), ("Klassifikator: gross", "Klassifikator: groß"), ("Geraete", "Geräte"), ("Geraet", "Gerät"),
+           ("Schluessel", "Schlüssel"), ("beschraenkt", "beschränkt"), ("koennte", "könnte")]
+
+
+def umlaute(s):
+    if not s or not isinstance(s, str):
+        return s
+    for a, b in _UMLAUT:
+        s = s.replace(a, b)
+    return s
+
+
 def _clean_reason(r: str) -> str:
-    return re.sub(r"\s*\(\d+\.\d+\)", "", r or "") or "ohne Angabe"
+    return umlaute(re.sub(r"\s*\(\d+\.\d+\)", "", r or "")) or "ohne Angabe"
 
 
 def merge_intervals(iv):
@@ -249,6 +264,7 @@ def recent(engine, limit=100, client="", model="", device=""):
     out = []
     for r in db.q(q + " ORDER BY ts DESC LIMIT ?", (*a, int(limit))):
         r["client"] = client_label(db, r["client_ip"], r["client_app"])
+        r["reason"], r["error"] = umlaute(r.get("reason")), umlaute(r.get("error"))
         out.append(r)
     return out
 

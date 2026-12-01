@@ -428,7 +428,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         try:
             conn = await ssh.connect(cfg, d)
         except PermissionError as ex:
-            await ws.send_text(f"\r\n[melli] {ex}. Host-Schluessel in der UI bestaetigen.\r\n"); await ws.close(); return
+            await ws.send_text(f"\r\n[melli] {ex}. Host-Schlüssel in der UI bestätigen.\r\n"); await ws.close(); return
         except Exception as ex:
             await ws.send_text(f"\r\n[melli] SSH fehlgeschlagen: {type(ex).__name__}: {ex}\r\n"); await ws.close(); return
         proc = await conn.create_process(term_type="xterm-256color", term_size=(120, 32), encoding=None)

@@ -54,7 +54,7 @@ def hook_decision(hops: int, key_meta: dict, hour: int) -> tuple[str, str]:
         return "deny", "zu viele Spruenge"
     if partner and not in_window(key_meta.get("window"), hour):
         return "deny", "ausserhalb des freigegebenen Zeitfensters"
-    return "local_only", "Anfrage eines Partners: nur lokale Geraete, nie weiterleiten"
+    return "local_only", "Anfrage eines Partners: nur lokale Geräte, nie weiterleiten"
 
 
 def deployments_for_grants(db, my_id: str) -> dict:

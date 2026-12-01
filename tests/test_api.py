@@ -796,7 +796,7 @@ class T22(unittest.TestCase):
         k = st["kpi"]
         self.assertEqual((k["calls"], k["ok"], k["tin"], k["tout"]), (3, 2, 1_000_500, 100_050))          # failed call carries no tokens
         self.assertAlmostEqual(k["saved_ref"], (1_000_500 * 3 + 100_050 * 15) / 1e6, places=2)             # what the reference API would have cost
-        self.assertEqual({r["reason"] for r in st["reasons"]}, {"Modell geladen", "Modell verfuegbar", "Modell geladen · Klassifikator: gross"})
+        self.assertEqual({r["reason"] for r in st["reasons"]}, {"Modell geladen", "Modell verfügbar", "Modell geladen · Klassifikator: groß"})     # old ASCII spellings read as real German
         self.assertEqual(sorted(x["ip"] for x in st["clients"]), ["192.168.178.108", "192.168.178.79"])
         m = st["models"][0]; self.assertEqual((m["model"], m["device"], m["hardware"], m["n"]), ("qwen", "Wohnzimmer", "RTX 3090", 3))
 
@@ -832,7 +832,7 @@ class T22(unittest.TestCase):
         c.post("/internal/flow", json={"kind": "end", "id": "z1", "ok": True, "device": "Wohnzimmer", "model": "qwen", "prompt_tokens": 100, "completion_tokens": 40, "duration_ms": 2000, "ttft_ms": 500}, headers=H)
         r = c.get("/api/calls").json()[0]
         self.assertEqual((r["client"], r["device"], r["prompt_tokens"], r["completion_tokens"], r["tps"]), ("OpenCode · 192.168.178.79", "Wohnzimmer", 100, 40, 26.7))
-        self.assertIn("Klassifikator: gross", r["reason"])
+        self.assertIn("Klassifikator: groß", r["reason"])        # stored as sent, read back with umlauts
 
 
 class T23(unittest.TestCase):

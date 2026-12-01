@@ -67,7 +67,7 @@ def parse(out: str) -> dict:
             d[k.lower()] = v
     d["notes"] = []
     if d["gpu"] or d["gpus"]:
-        d["notes"].append("GPU-Treiber/CUDA werden nur geprueft, nie installiert (F14.7)")
+        d["notes"].append("GPU-Treiber/CUDA werden nur geprüft, nie installiert (F14.7)")
     missing = [t for t, ok in d["tools"].items() if not ok]
     if missing:
         d["notes"].append("fehlt: " + ", ".join(missing))
