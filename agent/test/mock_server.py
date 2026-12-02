@@ -1,6 +1,6 @@
 """Tiny stand-in for the Melli control plane: accepts ONE agent report, validates it, exits 0 (valid) or 1 (invalid)/timeout.
 Used by CI to prove that the macOS and Windows builds actually run and send a sane report."""
-import json, sys, threading
+import json, socketserver, sys, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 TOKEN, PORT = sys.argv[1], int(sys.argv[2])
@@ -33,7 +33,16 @@ class H(BaseHTTPRequestHandler):
         pass
 
 
-srv = HTTPServer(("127.0.0.1", PORT), H)
+class Server(HTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind looks up the host name of 127.0.0.1 in DNS; on the macOS CI runners that takes
+        # longer than the agent waits, and the port is not listening yet, so the agent timed out. We need no name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+
+
+srv = Server(("127.0.0.1", PORT), H)
+open(sys.argv[3], "w").close() if len(sys.argv) > 3 else None   # tells CI that the port is listening
 t = threading.Timer(25, srv.shutdown); t.start()
 srv.serve_forever(); t.cancel()
 print(json.dumps({k: v for k, v in result.items() if k != "report"} | {"fields": sorted(result.get("report", {}))}))

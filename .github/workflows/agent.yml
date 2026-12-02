@@ -35,8 +35,8 @@ jobs:
       - name: run the agent once against a mock control plane
         shell: bash
         run: |
-          python agent/test/mock_server.py ci-token 18770 &
-          sleep 2
+          python agent/test/mock_server.py ci-token 18770 mock.ready &
+          for i in $(seq 100); do [ -f mock.ready ] && break; sleep 0.2; done
           MELLI_URL=http://127.0.0.1:18770 MELLI_AGENT_TOKEN=ci-token ./${{ matrix.exe }} --once
           wait %1
       - uses: actions/upload-artifact@v7
