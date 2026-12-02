@@ -1,0 +1,137 @@
+#!/bin/bash
+# nachtarbeit - Programmier-Auftraege fuer OpenCode im Hintergrund, einer nach dem anderen, jeder in einem eigenen Git-Zweig.
+# Laeuft auf dem Arbeitsrechner (WSL-Nutzer "agent"); Hermes ruft es per SSH auf. Nie auf main committen, nie pushen.
+#
+#   nachtarbeit projekte                       Projekte in ~/projekte
+#   nachtarbeit neu <projekt> [git-url]        Projekt anlegen (leer oder per git clone)
+#   nachtarbeit start <projekt> [stunden] < aufgabe.txt
+#                                              Auftrag einreihen (Standard 2 Stunden), gibt die Auftrags-Nummer aus
+#   nachtarbeit status                         alle Auftraege: wartet / laeuft / fertig / abgebrochen
+#   nachtarbeit bericht <nummer>               Aufgabe, Ergebnis, geaenderte Dateien, Ende des Protokolls
+#   nachtarbeit stopp <nummer>                 laufenden oder wartenden Auftrag abbrechen
+set -uo pipefail
+
+ROOT="${NACHTARBEIT_ROOT:-$HOME/projekte}"
+JOBS="${NACHTARBEIT_JOBS:-$HOME/nachtarbeit}"
+OPENCODE="${NACHTARBEIT_OPENCODE:-$HOME/.opencode/bin/opencode}"
+MAX_STUNDEN=8
+mkdir -p "$ROOT" "$JOBS"
+
+fail() { echo "Fehler: $*" >&2; exit 2; }
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; }
+job_state() {
+  local d="$JOBS/$1"
+  if [ -f "$d/ergebnis" ]; then sed -n 's/^zustand=//p' "$d/ergebnis"
+  elif [ -f "$d/stopp" ]; then echo abgebrochen
+  elif [ -f "$d/pid" ] && kill -0 "$(cat "$d/pid")" 2>/dev/null; then
+    [ -f "$d/begonnen" ] && echo laeuft || echo wartet
+  else echo abgebrochen; fi
+}
+base_branch() {   # the branch work starts from: the current one, unless that is an old night branch
+  local b; b="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  if [ -z "$b" ] || [ "$b" = HEAD ] || [[ "$b" == nacht/* ]]; then
+    for c in main master; do git show-ref -q --verify "refs/heads/$c" && { echo "$c"; return; }; done
+  fi
+  echo "${b:-main}"
+}
+
+cmd="${1:-hilfe}"; shift || true
+case "$cmd" in
+  projekte)
+    for d in "$ROOT"/*/; do [ -d "$d.git" ] && echo "$(basename "$d")  ($(git -C "$d" rev-parse --abbrev-ref HEAD 2>/dev/null))"; done
+    ;;
+
+  neu)
+    p="${1:-}"; url="${2:-}"
+    valid_name "$p" || fail "Projektname nur aus Buchstaben, Ziffern, Punkt, Strich, Unterstrich"
+    [ -e "$ROOT/$p" ] && fail "Projekt $p gibt es schon"
+    if [ -n "$url" ]; then git clone -q "$url" "$ROOT/$p" || fail "git clone hat nicht geklappt"
+    else mkdir -p "$ROOT/$p" && git -C "$ROOT/$p" init -q -b main && git -C "$ROOT/$p" commit -q --allow-empty -m "Neues Projekt"; fi
+    echo "Projekt $p angelegt: $ROOT/$p"
+    ;;
+
+  start)
+    p="${1:-}"; h="${2:-2}"
+    valid_name "$p" || fail "Projektname fehlt oder ist ungueltig"
+    [ -d "$ROOT/$p/.git" ] || fail "Projekt $p gibt es nicht (nachtarbeit neu $p)"
+    [[ "$h" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "Stunden als Zahl, z. B. 2 oder 1.5"
+    awk "BEGIN{exit !($h > 0 && $h <= $MAX_STUNDEN)}" || fail "Stunden zwischen 0 und $MAX_STUNDEN"
+    [ -x "$OPENCODE" ] || fail "OpenCode fehlt ($OPENCODE)"
+    task="$(cat)"; [ -n "${task//[[:space:]]/}" ] || fail "Aufgabe fehlt (als Eingabe uebergeben)"
+    stamp="$(date +%Y%m%d-%H%M%S)-$p"; id="$stamp"; n=1
+    until mkdir "$JOBS/$id" 2>/dev/null; do n=$((n + 1)); id="$stamp-$n"; [ "$n" -lt 100 ] || fail "keine freie Auftrags-Nummer"; done
+    d="$JOBS/$id"
+    printf '%s\n' "$task" > "$d/aufgabe"
+    printf 'projekt=%s\nstunden=%s\neingereiht=%s\n' "$p" "$h" "$(date '+%F %T')" > "$d/info"
+    setsid nohup "$0" _lauf "$id" >/dev/null 2>&1 < /dev/null &
+    echo $! > "$d/pid"
+    echo "$id"
+    ;;
+
+  _lauf)
+    id="$1"; d="$JOBS/$id"
+    p="$(sed -n 's/^projekt=//p' "$d/info")"; h="$(sed -n 's/^stunden=//p' "$d/info")"
+    exec 9>"$JOBS/.sperre"; flock 9                     # one job at a time; the others wait here
+    [ -f "$d/stopp" ] && { printf 'zustand=abgebrochen\nende=%s\ngrund=vor dem Start gestoppt\n' "$(date '+%F %T')" > "$d/ergebnis"; exit 0; }
+    date '+%F %T' > "$d/begonnen"
+    cd "$ROOT/$p" || { printf 'zustand=fehler\ngrund=Projektordner fehlt\n' > "$d/ergebnis"; exit 0; }
+    base="$(base_branch)"
+    git switch -q "$base" 2>/dev/null || true
+    if [ -n "$(git status --porcelain)" ]; then git stash push -q -u -m "vor Nachtarbeit $id" || true; fi
+    branch="nacht/$id"
+    git switch -q -c "$branch" || { printf 'zustand=fehler\ngrund=Zweig %s nicht anlegbar\n' "$branch" > "$d/ergebnis"; exit 0; }
+    secs="$(awk "BEGIN{printf \"%d\", $h*3600}")"
+    timeout --kill-after=60 "$secs" "$OPENCODE" run "$(cat "$d/aufgabe")" > "$d/protokoll" 2>&1
+    rc=$?
+    git add -A
+    git -c user.name="Nachtarbeit (Hermes)" -c user.email="nachtarbeit@localhost" commit -q -m "Nachtarbeit $id" -m "$(head -c 2000 "$d/aufgabe")" || true
+    changed="$(git diff --shortstat "$base" "$branch" | sed 's/^ //')"
+    git switch -q "$base" 2>/dev/null || true
+    if [ -f "$d/stopp" ]; then z=abgebrochen; g="gestoppt"
+    elif [ "$rc" = 124 ] || [ "$rc" = 137 ]; then z=zeit_um; g="Zeitlimit von $h Stunden erreicht"
+    elif [ "$rc" = 0 ]; then z=fertig; g=""
+    else z=fehler; g="OpenCode endete mit Code $rc"; fi
+    printf 'zustand=%s\nende=%s\nzweig=%s\nbasis=%s\naenderungen=%s\ngrund=%s\n' "$z" "$(date '+%F %T')" "$branch" "$base" "${changed:-keine}" "$g" > "$d/ergebnis"
+    ;;
+
+  status)
+    found=0
+    for d in $(ls -1d "$JOBS"/*/ 2>/dev/null | sort); do
+      id="$(basename "$d")"; found=1
+      z="$(job_state "$id")"; zw="$(sed -n 's/^zweig=//p' "$d/ergebnis" 2>/dev/null)"; ae="$(sed -n 's/^aenderungen=//p' "$d/ergebnis" 2>/dev/null)"
+      echo "$id  $z${zw:+  $zw}${ae:+  ($ae)}"
+    done
+    [ "$found" = 1 ] || echo "Keine Auftraege."
+    ;;
+
+  bericht)
+    id="${1:-}"; d="$JOBS/$id"
+    [[ "$id" =~ ^[0-9]{8}-[0-9]{6}-[A-Za-z0-9._-]+$ ]] && [ -d "$d" ] || fail "Auftrag $id gibt es nicht (nachtarbeit status)"
+    echo "== Auftrag $id: $(job_state "$id")"; cat "$d/info"; [ -f "$d/ergebnis" ] && cat "$d/ergebnis"
+    echo "== Aufgabe"; cat "$d/aufgabe"
+    zw="$(sed -n 's/^zweig=//p' "$d/ergebnis" 2>/dev/null)"; ba="$(sed -n 's/^basis=//p' "$d/ergebnis" 2>/dev/null)"
+    p="$(sed -n 's/^projekt=//p' "$d/info")"
+    if [ -n "$zw" ] && [ -n "$ba" ]; then echo "== Geaenderte Dateien ($ba..$zw)"; git -C "$ROOT/$p" diff --stat "$ba" "$zw" | tail -40; fi
+    echo "== Ende des Protokolls"; tail -n 60 "$d/protokoll" 2>/dev/null || echo "(noch kein Protokoll)"
+    ;;
+
+  stopp)
+    id="${1:-}"; d="$JOBS/$id"
+    [[ "$id" =~ ^[0-9]{8}-[0-9]{6}-[A-Za-z0-9._-]+$ ]] && [ -d "$d" ] || fail "Auftrag $id gibt es nicht"
+    touch "$d/stopp"
+    if [ -f "$d/pid" ] && kill -0 "$(cat "$d/pid")" 2>/dev/null; then pkill -TERM -s "$(cat "$d/pid")" 2>/dev/null || kill "$(cat "$d/pid")"; sleep 2; fi
+    p="$(sed -n 's/^projekt=//p' "$d/info")"; branch="nacht/$id"
+    if [ -f "$d/begonnen" ] && [ ! -f "$d/ergebnis" ] && cd "$ROOT/$p" 2>/dev/null && [ "$(git rev-parse --abbrev-ref HEAD)" = "$branch" ]; then
+      git add -A                                           # keep what was done so far on the job's branch, then leave it
+      git -c user.name="Nachtarbeit (Hermes)" -c user.email="nachtarbeit@localhost" commit -q -m "Nachtarbeit $id (abgebrochen)" || true
+      base="$(base_branch)"; git switch -q "$base" 2>/dev/null || true
+      printf 'zustand=abgebrochen\nende=%s\nzweig=%s\nbasis=%s\naenderungen=%s\ngrund=gestoppt\n' "$(date '+%F %T')" "$branch" "$base" \
+        "$(git diff --shortstat "$base" "$branch" | sed 's/^ //')" > "$d/ergebnis"
+    fi
+    echo "Auftrag $id abgebrochen."
+    ;;
+
+  *)
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+esac
