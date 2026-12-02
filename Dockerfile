@@ -1,5 +1,5 @@
 # The Melli agent for Linux, macOS and Windows, built here so Melli can install it over SSH (melli/agentinstall.py)
-FROM golang:1.22-alpine AS agent
+FROM --platform=$BUILDPLATFORM golang:1.22-alpine AS agent
 WORKDIR /src
 COPY agent/go/ .
 RUN for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do \
@@ -11,7 +11,8 @@ RUN for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
 FROM python:3.12-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir fastapi==0.* "uvicorn[standard]" httpx "asyncssh[bcrypt]" pyyaml argon2-cffi apprise aiomqtt ansible-core
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
 RUN ansible-galaxy collection install community.general -p /usr/share/ansible/collections 2>&1 | tail -1
 COPY melli /app/melli
 COPY scripts /app/scripts

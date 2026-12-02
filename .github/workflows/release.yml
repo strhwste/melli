@@ -1,0 +1,36 @@
+name: release
+
+# Push a tag like v0.2.0 (with a matching section in CHANGELOG.md) and this creates the GitHub release
+# with the agent programs for every system attached.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: "1.23", cache: false}
+      - name: build the agent for every system
+        working-directory: agent/go
+        run: |
+          mkdir -p ../../dist
+          for t in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64; do
+            os=${t%/*}; arch=${t#*/}; ext=""; fl="-s -w"
+            if [ "$os" = windows ]; then ext=.exe; fl="-s -w -H=windowsgui"; fi
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "$fl" -o ../../dist/melli-agent-$os-$arch$ext .
+          done
+          cd ../../dist && sha256sum * > SHA256SUMS
+      - name: release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {on=1; next} on && /^## \[/ {exit} on' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section for $v"; exit 1; }
+      - name: create the release
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Melli $GITHUB_REF_NAME" --notes-file notes.md --verify-tag

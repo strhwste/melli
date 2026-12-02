@@ -4,6 +4,9 @@
 
 <p align="center">
   <a href="https://github.com/strhwste/melli/actions/workflows/tests.yml"><img src="https://github.com/strhwste/melli/actions/workflows/tests.yml/badge.svg" alt="tests" height="20"></a>
+  <a href="https://github.com/strhwste/melli/releases/latest"><img src="https://img.shields.io/github/v/release/strhwste/melli?label=release" alt="latest release" height="20"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/strhwste/melli" alt="license AGPL-3.0" height="20"></a>
+  <a href="https://github.com/strhwste/melli/pkgs/container/melli"><img src="https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&logoColor=white" alt="container image on ghcr.io" height="20"></a>
   &nbsp;
   <a href="https://buymeacoffee.com/strhwste"><img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" alt="Buy Me A Coffee" height="32"></a>
 </p>
@@ -26,6 +29,8 @@ git clone https://github.com/strhwste/melli && cd melli
 cp .env.example .env        # put long random values into it
 docker compose -p melli --env-file .env up -d --build
 ```
+
+Prefer not to build? Put `MELLI_IMAGE=ghcr.io/strhwste/melli:latest` into `.env` (x86 and ARM, e.g. Raspberry Pi) and start without `--build`. The machine agent for Linux, macOS and Windows is attached to every [release](https://github.com/strhwste/melli/releases); Melli can also install it for you over SSH.
 
 Open `http://<pool-host>:8770`, sign in and accept the machines Melli found. Then point your tools at the pool:
 
@@ -56,7 +61,7 @@ With `model: "auto"`, Melli classifies the task as small, medium or large and pi
 
 ## Status
 
-Melli runs every day on one home pool and is still changing. [ABNAHME.md](ABNAHME.md) lists, test by test, what was measured on real hardware and what so far only has automated tests. Not built yet: image generation through Melli, reloading a model with a larger context, a tray icon for the agent.
+Melli runs every day on one home pool and is still changing. Every feature is checked against real machines before it counts as done; what has only automated tests so far is marked as such in the [changelog](CHANGELOG.md). The full specification (German) is in [docs/lastenheft.md](docs/lastenheft.md). Not built yet: image generation through Melli, reloading a model with a larger context, a tray icon for the agent.
 
 ## Safety
 
@@ -87,5 +92,10 @@ After **Melli Beese** (1886–1925), the first woman in Germany with a pilot's l
 | `agent/go/` | agent for Linux, macOS, Windows (busy, battery, GPU) |
 | `playbooks/` | Ansible setup for machines |
 | `deploy/` | `update.sh`: pull, rebuild, health check |
+| `docs/lastenheft.md` | specification (German) |
 | `docs/readme/` | images for this page; `make_hero.py` and `make_auto.py` rebuild the animations |
 | `tests/` | `pytest tests` |
+
+## License
+
+Copyright © 2026 strhwste. Melli is free software under the [GNU Affero General Public License v3.0](LICENSE): you may use, change and share it, also commercially, but anyone who passes on a changed version or runs it as a service for others has to publish their source code under the same license.

@@ -28,7 +28,7 @@ services:
     mem_limit: 1500m
   control:
     build: .
-    image: melli-control:0.1.0
+    image: "${MELLI_IMAGE:-melli-control:0.1.0}"   # ready-made: ghcr.io/strhwste/melli:latest
     restart: unless-stopped
     network_mode: host          # ARP table + Wake-on-LAN broadcasts need the host network (N7)
     environment:

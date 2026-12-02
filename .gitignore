@@ -5,3 +5,9 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 agent/bin/
+
+# local notes (contain addresses of the home network)
+CLAUDE.md
+CLAUDE.local.md
+ABNAHME.md
+.claude/settings.local.json

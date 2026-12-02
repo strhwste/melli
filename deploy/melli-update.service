@@ -1,6 +1,8 @@
+# Copy to /etc/systemd/system/, replace YOUR_USER with the account that owns ~/melli,
+# then: sudo systemctl enable --now melli-update.timer
 [Unit]
 Description=Update Melli from GitHub
 [Service]
 Type=oneshot
-User=severin
-ExecStart=/home/severin/melli/deploy/update.sh
+User=YOUR_USER
+ExecStart=/home/YOUR_USER/melli/deploy/update.sh

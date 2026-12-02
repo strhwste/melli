@@ -1,0 +1,36 @@
+name: Fehler melden / Bug report
+description: Etwas funktioniert nicht wie erwartet. Something does not work as expected.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Danke! Bitte keine Passwörter, Schlüssel oder Tokens einfügen. Please do not paste passwords, keys or tokens.
+        Sicherheitslücken bitte nicht hier, sondern privat melden: [SECURITY.md](https://github.com/strhwste/melli/blob/main/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: Was ist passiert? / What happened?
+      description: Und was hättest du erwartet? And what did you expect?
+    validations: {required: true}
+  - type: textarea
+    id: steps
+    attributes:
+      label: Wie kann man es nachstellen? / Steps to reproduce
+      placeholder: "1. Geräte öffnen\n2. …"
+  - type: input
+    id: version
+    attributes:
+      label: Melli-Version
+      description: "Release (z. B. v0.1.0) oder Git-Commit: `git -C ~/melli log -1 --oneline`"
+  - type: textarea
+    id: setup
+    attributes:
+      label: Umgebung / Setup
+      description: Pool-Host (Betriebssystem), Server in deinem Pool (LM Studio, Ollama, Whisper …), Werkzeug (OpenCode, Claude Code …)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Protokoll / Logs
+      description: "Zum Beispiel `docker compose -p melli logs --tail 100 control`"
+      render: text

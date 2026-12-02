@@ -1,0 +1,10 @@
+# Python packages of the control plane (Dockerfile and CI install from here)
+fastapi==0.*
+uvicorn[standard]
+httpx
+asyncssh[bcrypt]
+pyyaml
+argon2-cffi
+apprise
+aiomqtt
+ansible-core

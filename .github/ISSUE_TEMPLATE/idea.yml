@@ -1,0 +1,14 @@
+name: Idee / Feature request
+description: Ein Vorschlag, was Melli können sollte. Something Melli should be able to do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Was möchtest du erreichen? / What do you want to achieve?
+      description: Beschreib die Lage, nicht nur die Lösung. Describe the situation, not only the solution.
+    validations: {required: true}
+  - type: textarea
+    id: idea
+    attributes:
+      label: Wie könnte es aussehen? / How could it work?

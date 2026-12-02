@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Frage / Question
+    url: https://github.com/strhwste/melli/discussions
+    about: Fragen zur Einrichtung und Nutzung bitte in den Discussions. Questions about setup and use go to Discussions.
