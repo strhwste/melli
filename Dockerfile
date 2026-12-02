@@ -8,7 +8,7 @@ RUN for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
       CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags "$fl" -o /out/melli-agent-$os-$arch$ext . || exit 1; \
     done
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-client && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /app/requirements.txt
