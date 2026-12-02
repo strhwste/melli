@@ -1,5 +1,5 @@
 # The Melli agent for Linux, macOS and Windows, built here so Melli can install it over SSH (melli/agentinstall.py)
-FROM --platform=$BUILDPLATFORM golang:1.22-alpine AS agent
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS agent
 WORKDIR /src
 COPY agent/go/ .
 RUN for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do \
