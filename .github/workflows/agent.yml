@@ -19,8 +19,8 @@ jobs:
           - {os: macos-latest,   goos: darwin,  exe: melli-agent}
           - {os: windows-latest, goos: windows, exe: melli-agent.exe}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with: {go-version: "1.23", cache: false}
       - name: vet
         working-directory: agent/go
@@ -30,7 +30,7 @@ jobs:
         run: go build -trimpath -ldflags="-s -w" -o ../../${{ matrix.exe }} .
         env: {CGO_ENABLED: "0"}
       # The point of CI: the binary must RUN on the real OS and send a valid report (battery/media commands differ per OS).
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with: {python-version: "3.12"}
       - name: run the agent once against a mock control plane
         shell: bash
@@ -39,7 +39,7 @@ jobs:
           sleep 2
           MELLI_URL=http://127.0.0.1:18770 MELLI_AGENT_TOKEN=ci-token ./${{ matrix.exe }} --once
           wait %1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: melli-agent-${{ matrix.goos }}
           path: ${{ matrix.exe }}
@@ -48,8 +48,8 @@ jobs:
     name: cross-compile the other targets
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with: {go-version: "1.23", cache: false}
       - name: build all
         working-directory: agent/go
@@ -59,5 +59,5 @@ jobs:
             os=${t%/*}; arch=${t#*/}; ext=""; [ "$os" = windows ] && ext=".exe"
             CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -ldflags="-s -w" -o ../../dist/melli-agent-$os-$arch$ext .
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: {name: melli-agent-all, path: dist/}
