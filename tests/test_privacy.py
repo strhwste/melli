@@ -165,3 +165,63 @@ class Api(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Keep(unittest.TestCase):
+    """The decision model is loaded explicitly by Melli (LM Studio drops on-demand loads at the next on-demand load), never at the cost of anything."""
+    def setUp(self):
+        auto._KEEP_TRIED.clear()
+        self.c, self.e, self.db = make()
+        self.did = self.db.x("INSERT INTO devices(display_name,state,mac,usage_state,hardware) VALUES('Surface','active','aa:bb:cc:dd:ee:09','frei','GTX 1060 Mobile')")
+        self.eid = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (self.did, "lmstudio", 1234, "http://s:1234", "online"))
+        self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,kind,size_bytes) VALUES(?,?,0,'decision',1200000000)", (self.eid, "d1-2b"))
+        self.chat = self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,kind,size_bytes) VALUES(?,?,1,'',2400000000)", (self.eid, "nemotron-4b"))
+
+    def plan(self):
+        return auto.decision_keep_plan(self.e)
+
+    def test_loads_next_to_what_is_loaded(self):
+        p = self.plan()                                                    # 6 GB, 2.4 loaded, d1 needs 1.2*1.1+1
+        self.assertEqual((p["m"], p["dn"], p["base_url"]), ("d1-2b", "Surface", "http://s:1234"))
+
+    def test_never_when_it_does_not_fit_or_sizes_are_unknown(self):
+        self.db.x("UPDATE offers SET size_bytes=4000000000 WHERE model_id='nemotron-4b'")
+        self.assertIsNone(self.plan())                                     # 6 - 4 = 2 GB < 2.32 GB: would need unloading, Melli does not
+        self.db.x("UPDATE offers SET size_bytes=NULL WHERE model_id='nemotron-4b'")
+        self.assertIsNone(self.plan())
+
+    def test_never_when_loaded_busy_off_or_just_tried(self):
+        self.db.put("decision_keep", False); self.assertIsNone(self.plan()); self.db.put("decision_keep", True)
+        auto._KEEP_TRIED["Surface"] = __import__("time").time(); self.assertIsNone(self.plan()); auto._KEEP_TRIED.clear()
+        self.db.x("UPDATE devices SET usage_state='belegt'"); self.assertIsNone(self.plan()); self.db.x("UPDATE devices SET usage_state='frei'")
+        self.db.x("UPDATE offers SET loaded=1 WHERE model_id='d1-2b'"); self.assertIsNone(self.plan())
+
+    def test_load_call_is_explicit(self):
+        sent = []
+        def h(req):
+            sent.append((req.url.path, json.loads(req.content)))
+            return httpx.Response(200, json={"type": "decision", "instance_id": "d1-2b", "status": "loaded"})
+        orig = auto.httpx.AsyncClient
+        auto.httpx.AsyncClient = lambda *a, **k: orig(transport=httpx.MockTransport(h))
+        try:
+            p = asyncio.run(auto.keep_decision_model(self.e))
+        finally:
+            auto.httpx.AsyncClient = orig
+        self.assertEqual(p["m"], "d1-2b"); self.assertEqual(sent, [("/api/v1/models/load", {"model": "d1-2b"})])
+        self.assertIsNone(self.plan())                                     # cool-down: no second attempt right away
+
+    def test_klug_request_without_a_loaded_decision_model_starts_the_load(self):
+        self.db.put("auto_mode", "klug")
+        called = []
+        orig = auto.keep_decision_model
+        async def fake(engine):
+            called.append(1)
+        auto.keep_decision_model = fake
+        try:
+            async def go():
+                await auto.decide(self.e, {"messages": [{"role": "user", "content": "Hallo"}]})
+                await asyncio.sleep(0)
+            asyncio.run(go())
+        finally:
+            auto.keep_decision_model = orig
+        self.assertEqual(called, [1])

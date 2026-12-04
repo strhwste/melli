@@ -156,13 +156,13 @@ function Routing({ models }) {
 
 /* How `auto` reads a request: fast (embedding, ~0.1 s) or smart (a small language model judges it, ~1-3 s, once per conversation). */
 function AutoMode({ s, reload, names }) {
-  const [mode, setMode] = useState(s.auto_mode === 'klug' ? 'klug' : 'schnell'), [dm, setDm] = useState(s.decision_model?.model || '');
+  const [mode, setMode] = useState(s.auto_mode === 'klug' ? 'klug' : 'schnell'), [dm, setDm] = useState(s.decision_model?.model || ''), [keep, setKeep] = useState(s.decision_keep !== false);
   const [decider, setDecider] = useState(undefined), [txt, setTxt] = useState(''), [res, setRes] = useState(null), [busy, setBusy] = useState(false);
   const loadDecider = () => api('/api/auto/decider').then((r) => setDecider(r.model)).catch(() => setDecider(null));
   useEffect(() => { loadDecider(); }, [s]);
   const chat = names.filter((n) => !/embed|rerank|whisper|tts|comfy/i.test(n));
   const save = async () => {
-    try { await api('/api/settings', { method: 'PUT', body: { auto_mode: mode, decision_model: dm ? { model: dm } : null } }); toast('Gespeichert'); reload(); } catch (e) { errMsg(e); }
+    try { await api('/api/settings', { method: 'PUT', body: { auto_mode: mode, decision_model: dm ? { model: dm } : null, decision_keep: keep } }); toast('Gespeichert'); reload(); } catch (e) { errMsg(e); }
   };
   const tryIt = async () => { setBusy(true); setRes(null); try { setRes(await api('/api/auto/try', { method: 'POST', body: { text: txt } })); } catch (e) { errMsg(e); } setBusy(false); };
   const opt = (k, title, sub) => html`<label class="row" style="gap:8px;margin:8px 0;align-items:flex-start"><input type="radio" name="automode" checked=${mode === k} onChange=${() => setMode(k)}/><span><b>${title}</b><div class="dim">${sub}</div></span></label>`;
@@ -171,7 +171,8 @@ function AutoMode({ s, reload, names }) {
     ${opt('klug', 'Klug', 'Ein kleines Sprachmodell liest die Anfrage und schätzt ein, wie schwer sie ist, mit kurzer Begründung. Dauert 1 bis 3 Sekunden. Braucht es länger als 3 Sekunden, entscheidet Melli wie bei „Schnell“.')}
     ${mode === 'klug' ? html`<div class="fgrid" style="margin-top:6px"><label class="field"><span class="fl">Welches Modell entscheidet?</span>
       <select value=${dm} onChange=${(e) => setDm(e.target.value)}><option value="">Automatisch: ein kleines, gerade geladenes Modell auf einer freien Maschine</option>${chat.map((n) => html`<option value=${n} key=${n}>${shortModel(n)}</option>`)}</select>
-      <span class="dim fh">${decider === undefined ? 'Prüfe …' : decider ? html`Gerade würde <b>${shortModel(decider)}</b> entscheiden.` : 'Gerade ist kein passendes Modell geladen. Dann entscheidet Melli wie bei „Schnell“.'} Melli lädt dafür nie ein Modell nach.</span></label></div>` : ''}
+      <span class="dim fh">${decider === undefined ? 'Prüfe …' : decider ? html`Gerade würde <b>${shortModel(decider)}</b> entscheiden.` : 'Gerade ist kein passendes Modell geladen. Dann entscheidet Melli wie bei „Schnell“.'} Ein Chat-Modell lädt Melli dafür nie.</span></label></div>` : ''}
+    <label class="row" style="gap:8px;margin:10px 0 0;align-items:flex-start"><input type="checkbox" checked=${keep} onChange=${(e) => setKeep(e.target.checked)}/><span class="sp" style="min-width:0"><b>Decision-Modell geladen halten</b><div class="dim">Ist ein Decision-Modell installiert (Seite Modelle → Empfehlungen), lädt Melli es selbst, sobald ein Rechner frei ist und es neben den anderen Modellen in den Speicher passt. Sonst würde LM Studio es beim nächsten Chat-Modell wieder hinauswerfen. Melli entlädt dafür nichts.</div></span></label>
     <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div>
     <h4 style="margin:16px 0 6px">Ausprobieren</h4>
     <div class="dim" style="margin-bottom:6px">Schreiben Sie eine Beispiel-Anfrage. Melli zeigt, welches Modell gewählt würde und warum. Es wird nichts gesendet und nichts gemerkt. (Erst speichern, wenn Sie die neue Einstellung testen wollen.)</div>

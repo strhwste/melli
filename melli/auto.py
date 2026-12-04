@@ -308,6 +308,65 @@ def decision_target(engine, dm) -> tuple[str, str, str] | None:
     return r["m"], r["base_url"].rstrip("/") + "/v1", r.get("kind") or ""
 
 
+KEEP_COOLDOWN = 300                    # after a load attempt on a machine, wait this long before the next one
+_KEEP_TRIED: dict[str, float] = {}
+_KEEP_TASKS: set = set()
+
+
+def decision_keep_plan(engine) -> dict | None:
+    """Which installed decision model Melli should load ITSELF, and where. LM Studio throws out models it loaded on demand („JIT“) as soon as
+    the next one is loaded on demand (seen live on the Surface: d1-2B gone after one chat request), but keeps a model loaded explicitly.
+    Only on a machine that runs nothing right now and has room for it NEXT TO what is loaded (memory budget minus the loaded models,
+    every size known). Never unloads anything. -> {m, base_url, dn, did, gb} or None (one is loaded, none installed, nothing fits, switched off)."""
+    if not engine.s("decision_keep", True):
+        return None
+    q = """FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
+           WHERE o.kind='decision' AND d.state='active' AND e.status='online'"""
+    if engine.db.q("SELECT 1 " + q + " AND o.loaded=1"):
+        return None
+    from .recommend import budget
+    want = (engine.s("decision_model") or {}).get("model")
+    cands = engine.db.q("SELECT o.model_id m, o.size_bytes, e.base_url, d.id did, d.display_name dn, d.hardware, d.mem_gb, d.gpu_stats " + q +
+                        " AND o.loaded=0 AND e.server_type='lmstudio' AND d.usage_state IN ('frei','pool-modus')")
+    if want and any(c["m"] == want for c in cands):
+        cands = [c for c in cands if c["m"] == want]
+    infl = engine.flow.inflight()
+    out = []
+    for c in cands:
+        if infl.get(c["dn"], 0) or not c["size_bytes"] or not c["base_url"] or time.time() - _KEEP_TRIED.get(c["dn"], 0) < KEEP_COOLDOWN:
+            continue
+        gb = budget(c)["gb"]
+        loaded = engine.db.q("""SELECT o.size_bytes FROM offers o JOIN endpoints e ON e.id=o.endpoint_id WHERE e.device_id=? AND o.loaded=1""", (c["did"],))
+        if not gb or any(not r["size_bytes"] for r in loaded):
+            continue                                                    # unknown memory or an unknown loaded size: do not guess
+        free = gb - sum(r["size_bytes"] for r in loaded) / 1e9
+        if free >= c["size_bytes"] / 1e9 * 1.1 + 1.0:
+            out.append({"m": c["m"], "base_url": c["base_url"], "dn": c["dn"], "did": c["did"], "gb": round(c["size_bytes"] / 1e9, 1)})
+    return min(out, key=lambda x: x["gb"]) if out else None
+
+
+async def keep_decision_model(engine) -> dict | None:
+    """Load the decision model explicitly (see decision_keep_plan). Runs in the background; the request that noticed waits for nothing."""
+    from . import modelctl
+    p = decision_keep_plan(engine)
+    if not p:
+        return None
+    _KEEP_TRIED[p["dn"]] = time.time()
+    try:
+        async with httpx.AsyncClient() as c:
+            await modelctl.load(c, "lmstudio", p["base_url"], p["m"])
+        engine.db.log(p["did"], "decision_keep", f"{p['m']} geladen, damit auto entscheiden kann")
+    except Exception as ex:
+        engine.db.log(p["did"], "decision_keep_failed", f"{p['m']}: {str(ex)[:200]}")
+    return p
+
+
+def _keep_in_background(engine):
+    import asyncio
+    t = asyncio.get_running_loop().create_task(keep_decision_model(engine))
+    _KEEP_TASKS.add(t); t.add_done_callback(_KEEP_TASKS.discard)
+
+
 def _content_json(r) -> dict:
     txt = (r.json()["choices"][0]["message"].get("content") or "")
     txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()        # thinking models put their thoughts first
@@ -403,6 +462,10 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         private, pwhy = True, f"Datenschutz: {hit} erkannt, bleibt lokal"
     s = STICKY.get(key)
     o = opts(engine); infl = engine.flow.inflight()
+    if not dry and (engine.s("auto_mode") == "klug" or (gate and o.get("allow_external"))):
+        dt = decision_target(engine, engine.s("decision_model"))
+        if not dt or len(dt) < 3 or dt[2] != "decision":
+            _keep_in_background(engine)                                 # none loaded: load one for the NEXT request (this one does without)
     sticky_busy = bool(s) and o["overflow"] and all(infl.get(r["dn"], 0) >= o["max_queue"] for r in rows_all if r["m"] == s[0]) if s else False
     if s and not dry and s[0] in names and time.time() - s[1] < STICKY_TTL and not sticky_busy:          # same conversation, same model (unless its machine is jammed)
         if private is not False:
