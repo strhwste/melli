@@ -354,6 +354,43 @@ Auf denselben Rechnern laufen oft mehr als Sprachmodelle. Das Tool findet und ro
 
 Die Ports sind Standardwerte und in der Konfiguration erweiterbar. Batch-Jobs nutzen die Strategie „Sparsam“ und laufen nur auf Geräten, die frei und am Strom sind. Fortschritt und Abbruch sind in der UI sichtbar. Ein Beispiel ist die Auswertung mehrerer Tausend Datensätze über Nacht.
 
+## Machbarkeitsbericht: Verteilte Inferenz ([#7](https://github.com/strhwste/melli/issues/7))
+
+**Empfehlung:** Erst zwei vorhandene Rechner im isolierten Heimnetz testen, danach genau ein Android-Gerät hinzunehmen. Ziel ist, ein größeres Modell nutzbar zu machen, das nicht auf einen Rechner passt. Mehr Geräte bedeuten nicht automatisch mehr Tempo: Bei der Token-Erzeugung muss die Berechnung über die beteiligten Modellteile laufen. Ein langsamer Rechner oder ein instabiler WLAN-Link kann jede Antwort bremsen.
+
+Melli verteilt heute **ganze Anfragen** an Server mit einem vollständigen Modell. Auch Stinson (F16) vermittelt Anfragen, keine Modellteile. Für einen Versuch mit geteilter Berechnung bleibt das so:
+
+`Client → Melli/LiteLLM → llama-server (Koordinator) → Rechenknoten`
+
+Melli nimmt nur den Koordinator als vorhandenen llama.cpp-Server in den Pool auf. Der Koordinator lädt das GGUF-Modell und verteilt Rechenarbeit, Gewichte und je nach Aufteilung den KV-Cache; die Rechenknoten sind keine eigenen Chat-Endpunkte. Dafür ist zunächst kein neuer Melli-Code nötig, sofern der Koordinator die unter „Erkennung der Servertypen“ beschriebenen Endpunkte wie gewohnt anbietet. Automatische Knotenauswahl, Messwerte pro Knoten und Wiederanlauf wären separate Arbeiten.
+
+### Welche Engine?
+
+| Option | Eignung |
+| --- | --- |
+| [Petals](https://petals.dev/) | Verteilt Transformer-Blöcke über einen öffentlichen oder [privaten Schwarm](https://github.com/bigscience-workshop/petals/wiki/Launch-your-own-swarm). Der jüngste [GitHub-Release v2.2.0](https://github.com/bigscience-workshop/petals/releases/tag/v2.2.0) ist vom 6. September 2023. Das Release-Datum allein sagt nichts über die heutige Verfügbarkeit des Schwarms. Modellarchitektur, Lizenz und aktive Peers vorher prüfen. Für Melli bräuchte der Petals-Client einen separaten OpenAI-kompatiblen Gateway; kein direkter Ersatz für `llama-server`. |
+| [llama.cpp RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | Naheliegendster Test für vorhandene Rechner und GGUF-Modelle: Ein `llama-server` nutzt fest konfigurierte CPU- oder GPU-Rechenknoten. Upstream bezeichnet RPC als fragilen und unsicheren Proof of Concept: aktuelle, gepatchte Builds verwenden, nur isoliert mit eigenen Geräten und Testdaten erproben, nicht öffentlich oder in einer sensiblen Umgebung betreiben. |
+| [exo](https://github.com/exo-explore/exo) | Neuere Alternative für einen lokalen Cluster, besonders mit Apple Silicon. Bietet automatische Aufteilung und eine OpenAI-kompatible API. Interessant bei passender Hardware, aber kein belegter Weg für Android-TV, ESP32 oder einen offenen Petals-Schwarm. |
+
+### Was können Fernseher, Handy und ESP32 beitragen?
+
+- **Android-TV oder Handy:** Das Gerät muss nicht selbst ein kleines Chatmodell anbieten. Denkbar ist ein nativer CPU-Rechenknoten für einen Teil desselben großen Modells. [llama.cpp dokumentiert Android-Builds mit Termux oder Android NDK](https://github.com/ggml-org/llama.cpp/blob/master/docs/android.md); das belegt noch nicht, dass der RPC-Worker auf dem konkreten Gerät läuft. Zuerst ABI, verfügbaren RAM und einen kompatiblen RPC-Build in derselben Version wie der Koordinator prüfen. Nicht mit GPU-/NPU-Beschleunigung rechnen, bis sie auf dem Gerät nachgewiesen ist. Beim Handy am Ladegerät und beim TV möglichst per Ethernet testen, jeweils auch bei ausgeschaltetem Bildschirm bzw. im Standby. Hintergrundlimits, thermische Drosselung und gleichzeitiges Streaming am TV können den Zusatznutzen zunichtemachen.
+- **ESP32:** Für einen ganzen Block eines interessanten LLMs sind Gewichtsspeicher, Speicherbandbreite und Rechenleistung zu knapp, auch wenn ein Board zusätzliches PSRAM hat. Sinnvoller als Sensor für Temperatur oder Verfügbarkeit (z. B. via Home Assistant), nicht als Rechenknoten. Winzige Demo-Modelle sind ein anderes Ziel.
+
+### Was schützt eine verschlüsselte Anfrage?
+
+- **Auf dem Transportweg:** HTTPS vom Client zu LiteLLM; auch der separate Hop von LiteLLM zum Koordinator muss über HTTPS oder einen vertrauenswürdigen verschlüsselten Netzpfad laufen. Für Koordinator und Worker ein isoliertes Testnetz mit Firewall-Regeln verwenden, die RPC-Zugriff auf den Koordinator beschränken. Muss der Testverkehr über ein gemeinsam genutztes Netz, kann ein restriktiv freigegebener WireGuard-/Tailscale-Tunnel diesen Abschnitt verschlüsseln. Der Tunnel macht den experimentellen RPC-Dienst nicht sicher für fremde Teilnehmer. Keine Portweiterleitung für RPC oder die Melli-Konsole.
+- **Während der Berechnung:** LiteLLM und der Koordinator können den Prompt im Klartext sehen. Worker erhalten je nach Engine promptabhängige Aktivierungen und ggf. Cache-Daten. Das sind keine anonymen Daten: Ein Peer kann unter Umständen Eingaben oder Ausgaben rekonstruieren oder Ergebnisse manipulieren ([Petals-Sicherheitshinweise](https://github.com/bigscience-workshop/petals/wiki/Security,-privacy,-and-AI-safety)). TLS oder VPN schützt vor Mitlesen auf der Leitung, nicht vor dem rechnenden Peer. Inferenz auf verschlüsselten Daten würde eine andere, eigens geprüfte Engine erfordern.
+- **Öffentlich beisteuern ist ein separates Projekt:** Wer Petals ausprobieren will, kann einen eigenen, isolierten Worker für ein unterstütztes Modell betreiben. Den Worker vom privaten Melli-Pool, privaten Daten und Zugangsdaten trennen, Bandbreite und Ressourcen begrenzen und Modelllizenz prüfen. Private Anfragen nicht an öffentliche Peers weiterleiten. Auch ein „nur lokal“-Schlüssel schützt nicht vor einem Gateway, das Melli als lokal sieht, das intern aber externe Worker nutzt; einen solchen Gateway nicht als lokales Backend registrieren.
+
+### Kleiner Versuch vor einer Integration
+
+1. Mit synthetischen Prompts und gleicher Quantisierung und Kontextlänge zuerst ein Modell messen, das auf den stärksten Rechner passt. Dann denselben Lauf mit einem zweiten PC wiederholen und prüfen, ob der Koordinator in Melli als **ein** Backend mit funktionierendem Chat-Streaming erscheint.
+2. Einen Android-Worker ergänzen und unter denselben Bedingungen vergleichen: Zeit bis zum ersten Token, Tokens/s, RAM/VRAM, Stabilität und Strombedarf. Separat ausprobieren, ob die zusätzlichen Speicherressourcen ein Modell ermöglichen, das der stärkste Rechner allein nicht laden kann.
+3. Einen Worker mitten im Stream trennen. Prüfen, ob der Stream sauber mit einem Fehler endet und ob eine **neue** Anfrage an ein unabhängiges, lokal verfügbares Backend geroutet werden kann. Nicht davon ausgehen, dass der laufende Stream oder sein KV-Cache übernommen wird.
+
+Erst wenn der Versuch ein größeres Modell bei brauchbarer Latenz ermöglicht oder bei gleicher Modellgröße einen messbaren Vorteil bringt, lohnt sich eine Melli-Integration für Clusterzustand und Knotenverwaltung. Android-Unterstützung und Hardware-Ergebnisse sind damit noch nicht zugesagt.
+
 ## Gestaltung der Oberfläche
 
 Die Oberfläche ist dunkel, ruhig und technisch, im Stil von OpenCode: fast schwarzer Grund, feine Linien, Monospace für alles Technische und eine einzige Akzentfarbe. Animationen zeigen, was gerade im Pool passiert, nicht nur Dekoration.
