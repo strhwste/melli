@@ -8,6 +8,9 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 Everything in this section is covered by automated tests only and was checked against the LiteLLM source (v1.83.14-stable and main); none of it has been tried on real machines yet.
 
+### Dashboard
+- The overview shows which Melli runs: version number, date and title of the last change, and a link to that change on GitHub. `deploy/update.sh` and the image workflow record it at build time (`melli/_build.json`); `/api/health` carries it as `build`.
+
 ### Pool and routing
 - `auto` may now load a better-fitting model when every loaded one is too small for the task (setting, on by default). Only for a request it has sized up, only on a machine that is "frei" or in pool mode, runs nothing and has the memory. The reason says "wird geladen auf …", and the maximum wait per request grows by 180 s for that request.
 

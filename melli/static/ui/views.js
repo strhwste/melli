@@ -73,7 +73,19 @@ export function Overview({ devices, proposals, flow, requests, client, reload, o
 
     <div class="only-desktop"><h2>Tools verbinden</h2><${Connect} client=${client}/></div>
     <div class="only-mobile" style="margin-top:20px"><a class="btn" style="width:100%;justify-content:center" href="#settings/general" onClick=${() => setTimeout(() => location.reload(), 0)}><${Icon} name="plug" size=${16}/> Tools und Handy verbinden</a></div>
+    <${Version}/>
   </div>`;
+}
+
+/* Which Melli runs: release number, then the exact change it was built from (date and title of the last change, link to GitHub). */
+export function Version() {
+  const [b, setB] = useState(null);
+  useEffect(() => { api('/api/health').then((h) => setB(h.build || { version: h.version })).catch(() => {}); }, []);
+  if (!b) return '';
+  const when = b.date ? new Date(b.date).toLocaleString('de-DE', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  return html`<div class="dim" style="margin-top:28px;font-size:13px;text-align:center;line-height:1.6">
+    Melli ${b.version}${b.commit ? html` · Stand ${when} · <a href=${b.url} target="_blank" rel="noopener" class="mono" title="Diese Änderung auf GitHub ansehen">${b.commit}</a>` : ''}
+    ${b.subject ? html`<div>Letzte Änderung: „${b.subject}“</div>` : ''}</div>`;
 }
 
 function Connect({ client }) {

@@ -37,7 +37,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
     from .notify import Notifier, EVENTS as notifier_events
     notifier = engine.notifier or Notifier(db)
     engine.notifier = notifier
-    app = FastAPI(title="Melli", version="0.1.0")
+    from . import __version__
+    app = FastAPI(title="Melli", version=__version__)
     import hashlib
 
     class Sessions:
@@ -101,7 +102,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "version": "0.1.0", "scan": engine.scan_stats,
+        from .version import info
+        return {"status": "ok", "version": info()["version"], "build": info(), "scan": engine.scan_stats,
                 "litellm": {"last_ok": sync.last_ok, "error": sync.last_error}}
 
     # ---- devices / proposals ----

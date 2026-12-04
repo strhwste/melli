@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 agent/bin/
+melli/_build.json
 
 # local notes (contain addresses of the home network)
 CLAUDE.md
