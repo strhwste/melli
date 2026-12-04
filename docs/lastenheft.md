@@ -16,7 +16,7 @@ Es übernimmt vier Aufgaben:
 **Rahmen:**
 
 - **Einsatzort:** Heimnetz mit einem Subnetz, z. B. 192.168.1.0/24, mit 2–10 Rechnern.
-- **Nutzer:** eine Person als Administrator, keine Mandanten.
+- **Nutzer:** eine Person als Administrator, keine Mandanten. Andere Personen im Haushalt oder kleinen Team bekommen eigene API-Schlüssel mit Zugangsprofil (F18), aber keinen Zugang zur Oberfläche.
 - **Geräte:** gemischt, z. B. ein PC mit RTX 3090, ein Mac und Laptops. Die Rechner sind oft aus und werden bei Bedarf eingeschaltet.
 - **Betrieb:** Das Tool läuft dauerhaft auf einem sparsamen Gerät, einem Mini-PC.
 - **Grundsatz:** Die API-Kompatibilität (OpenAI, Anthropic) wird **nicht selbst gebaut**, sondern von LiteLLM als Abhängigkeit übernommen. Eigener Code nur für Discovery, Pool-Logik und Oberfläche.
@@ -183,6 +183,7 @@ Nach X Minuten ohne große Anfragen wird wieder mit dem Standard-Kontext geladen
 - **Ersatz bei Ausfall:** Sind alle großen Rechner aus, kann das Entscheidungsmodell bzw. ein kleines Modell auf dem Mini-PC kurze, einfache Anfragen selbst beantworten (Strategie „Sparsam“).
 - **Prüfen, ob es gut entscheidet:** Ein Testsatz von 50–100 Beispielanfragen mit gewünschtem Modell liegt im Repo. Die UI zeigt die Trefferquote. Liegt sie unter 80 %, gibt es zwei Alternativen: ein Embedding-Modell mit einem einfachen Klassifikator (schneller und stabiler) oder ein kleines Feintuning auf eigenen Beispielen.
 - **Lernen aus der Nutzung (später):** Wird eine Antwort abgebrochen und mit einem größeren Modell wiederholt, landet die Anfrage als Beispiel im Testsatz.
+- **`auto` darf Modelle laden (Einstellung, Standard an):** Sind alle geladenen Modelle für eine eingestufte Aufgabe zu klein, darf `auto` ein installiertes, aber nicht geladenes Modell wählen. Bedingungen: Die Aufgabe wurde eingestuft (Klassifikator oder Entscheidungsmodell, nie bei „unbekannt“), der Rechner ist „frei“ oder im Pool-Modus, auf ihm läuft gerade keine Anfrage, und der freie Speicher reicht (F11.3). Laden kostet im Vergleich mehr als ein Modell eine Größenklasse zu groß und weniger als eins eine Klasse zu klein. Ein geladenes Modell, das passt oder etwas größer ist, gewinnt also immer. Die Begründung sagt „wird geladen auf …“, und die eingestellte maximale Wartezeit verlängert sich für diese Anfrage um 180 s.
 
 ### F5 Wake-on-LAN (Soll)
 
@@ -221,6 +222,7 @@ Nach X Minuten ohne große Anfragen wird wieder mit dem Standard-Kontext geladen
 - **F9.3** Reihenfolge bei „Lokal, sonst extern“: erst lokale Geräte, dann optional Wake-on-LAN mit einstellbarer Wartezeit (z. B. 60 s), erst danach der externe Anbieter.
 - **F9.4** Monatsbudget je Anbieter, abgebildet über LiteLLM-Budgets. Ist es erreicht, wird nur noch lokal geroutet.
 - **F9.5** Jede Antwort ist als lokal oder extern gekennzeichnet, im Protokoll der UI und per Antwort-Header. Die UI zeigt die externen Kosten pro Monat.
+- **F9.7** `auto` darf auf einen externen Anbieter ausweichen (Einstellung, Standard aus): nur wenn im Pool gar kein Modell verfügbar ist, und als letzter Ersatz in der Fallback-Liste. Nie für Schlüssel „nur lokal“, Kinder-Zugänge (F18), Stinson-Partner oder weitergeleitete Anfragen; der Hook sagt Melli das bei jeder Entscheidung. Kostenlose Modelle von OpenRouter (`:free`) lassen sich wie jeder andere Anbieter eintragen. Melli tut das bewusst nicht automatisch, weil solche Anbieter Anfragen oft speichern oder zum Training nutzen.
 - **F9.6** API-Schlüssel für Clients lassen sich als „nur lokal“ markieren. Anfragen mit so einem Schlüssel verlassen nie das Heimnetz, egal welche Regel für das Modell gilt. Gedacht ist das für sensible Daten.
 
 Umsetzung über LiteLLM-Bordmittel: Fallback-Ketten je Modellgruppe, Budgets und Schlüssel-Berechtigungen. Die genauen Konfigurationsfelder vor der Umsetzung in der LiteLLM-Doku prüfen.
@@ -353,6 +355,25 @@ Auf denselben Rechnern laufen oft mehr als Sprachmodelle. Das Tool findet und ro
 | Batch-Jobs | beliebig | – | – | Job-Warteschlange: große Mengen Anfragen, die nachts oder auf freien Geräten abgearbeitet werden |
 
 Die Ports sind Standardwerte und in der Konfiguration erweiterbar. Batch-Jobs nutzen die Strategie „Sparsam“ und laufen nur auf Geräten, die frei und am Strom sind. Fortschritt und Abbruch sind in der UI sichtbar. Ein Beispiel ist die Auswertung mehrerer Tausend Datensätze über Nacht.
+
+### F19 Websuche mit einem Knopf (Soll)
+
+Unter „Fertige Werkzeuge zum Starten“ startet Melli auf einer Maschine mit Docker und SSH die eigene Suchmaschine SearXNG (Port 9210) mit einer settings.yml, die das JSON-Format einschaltet, einen eigenen Schlüssel setzt und den Bot-Limiter abschaltet. Erst wenn eine echte Suche mit `format=json` antwortet, startet Melli den MCP-Wrapper (`mcp-searxng`, Port 9211, Werkzeuge `searxng_web_search` und `web_url_read`), trägt ihn in der Zugriffsgruppe „melli-alle“ ein und legt in LiteLLM das Suchwerkzeug „searxng“ für `/v1/search` an. Kennt LiteLLM `/search_tools` noch nicht, gibt es nur das MCP-Werkzeug und einen Hinweis. Entfernen löscht beide Container und das Suchwerkzeug. Für Kinder-Zugänge sind beide Werkzeuge vorausgewählt, weil sie nur lesen.
+
+### F18 Zugangsprofile für Familie und kleines Team (Soll)
+
+Nicht jeder Schlüssel darf alles. Melli setzt dafür LiteLLM-Bordmittel zusammen, die ohne Enterprise-Lizenz gehen, und zeigt sie in einem Formular statt in LiteLLMs eigener Oberfläche.
+
+- **F18.1 MCP-Rechte über eine Zugriffsgruppe:** Jeder MCP-Server, den Melli einträgt, hängt in der Zugriffsgruppe „melli-alle“ statt an `allow_all_keys` (solche Server sieht in LiteLLM jeder Schlüssel, auch einer mit eigener Serverliste). Normale Schlüssel bekommen die Gruppe. Bestehende Server und Schlüssel stellt Melli einmal um, erst die Schlüssel, dann die Server. Schlüssel von Stinson-Partnern bekommen keine Werkzeuge. Schlüssel, die jemand direkt in LiteLLM anlegt, sehen erst Werkzeuge, wenn sie die Gruppe bekommen.
+- **F18.2 Kinder-Zugang:** eigener Schlüssel mit ausgewählten Servern und Werkzeugen (`object_permission.mcp_servers`, `mcp_tool_permissions`). Vorausgewählt sind Werkzeuge, die nur lesen: nach der MCP-Angabe `readOnlyHint`, sonst nach dem Namen (get, list, search …). Später hinzugefügte Server sieht der Zugang nicht. Ein Kinder-Zugang ist immer „nur lokal“ (F9.6).
+- **F18.3 Schutzfilter:** LiteLLM bindet Guardrails an Schlüssel nur mit Lizenz, führt aber in der Anfrage genannte Guardrails frei aus. Der Schlüssel trägt seine Liste in den Metadaten, der Melli-Hook schreibt sie in jede Anfrage. Melli legt auf Knopfdruck „melli-kinderschutz“ an: LiteLLMs eingebauten Wortfilter mit den Kategorien Kinderschutz, Selbstverletzung, Gewalt, Waffen und der deutschen Schimpfwortliste, für die Frage parallel zur Antwort und für die Antwort selbst. Ein Wortfilter versteht keinen Zusammenhang, die meisten Listen sind englisch. Das sagt die UI auch so.
+- **F18.4 Kindgerechter Hinweis:** Der Hook stellt eine kurze System-Nachricht vor das Gespräch (altersgerecht antworten, bei Problemen an Eltern oder die Nummer gegen Kummer verweisen). Abschaltbar je Zugang.
+- **F18.6 Werkzeuge vorfiltern (je Schlüssel):** Schickt ein Programm sehr viele Werkzeuge mit (Home Assistant rund 70), gehen nur die zur Frage passenden ans Modell, höchstens eine einstellbare Zahl (Standard 12). Melli vergleicht die Frage per Embedding-Modell (dasselbe wie für `auto`) mit Name und Beschreibung jedes Werkzeugs. Werkzeuge, die im Gespräch schon aufgerufen wurden, bleiben immer. Fehlt das Embedding-Modell oder antwortet es nicht, gehen alle Werkzeuge durch. LiteLLMs eigener „MCP semantic tool filter“ wird bewusst nicht benutzt: Er gilt global und filtert alle Werkzeuge einer Anfrage, in v1.83 fallen dabei sogar die eigenen Werkzeuge von OpenCode weg.
+- **F18.5 Ändern:** Werkzeuge, Filter und Hinweis eines Kinder-Zugangs lassen sich jederzeit ändern. Budgets gibt es bewusst nicht, alles läuft lokal.
+
+### F20 Skills für alle Agenten (Kann)
+
+Anleitungen und Arbeitsweisen (Ordner mit einer SKILL.md), die alle Agenten im Haushalt oder Team nutzen. LiteLLM führt den Katalog, Melli zeigt ihn unter „Werkzeuge“ und füllt ihn. Claude Code holt ihn über `claude plugin marketplace add <LiteLLM>/claude-code/marketplace.json`. Melli erkennt die LiteLLM-Version: Mit dem neueren Skills Hub (`/skill-hub/skills`) lädt man eine ZIP-Datei hoch (bis 10 MB). Mit v1.83 (`/claude-code/plugins`) trägt man ein Claude-Code-Plugin aus einem Git-Repository ein (org/repo, Git-URL, optional Unterordner). Kennt LiteLLM keins von beiden, sagt Melli das. Melli prüft den Inhalt eines Skills nicht.
 
 ## Gestaltung der Oberfläche
 
