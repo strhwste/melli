@@ -738,9 +738,11 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not d:
             raise HTTPException(404, "device not found")
         es = [e for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND status='online' AND server_type IN ('lmstudio','ollama')", (did,))]
-        e = next((x for x in es if x["id"] == body.get("endpoint_id") or x["server_type"] == body.get("server")), None) or (es[0] if es else None)
+        want = body.get("endpoint_id") or body.get("server")
+        e = next((x for x in es if x["id"] == body.get("endpoint_id") or x["server_type"] == body.get("server")), None) if want else (es[0] if es else None)
         if not e:
-            raise HTTPException(400, f"{d['display_name']} ist aus oder hat kein LM Studio/Ollama. Erst einschalten.")
+            name = {"lmstudio": "LM Studio", "ollama": "Ollama"}.get(str(body.get("server")), "")
+            raise HTTPException(400, f"{name} auf {d['display_name']} läuft gerade nicht." if name else f"{d['display_name']} ist aus oder hat kein LM Studio/Ollama. Erst einschalten.")
         if downloads.running_on(did, repo):
             raise HTTPException(409, "Läuft schon.")
         size = (last["models"][repo] or {}).get("size_gb")

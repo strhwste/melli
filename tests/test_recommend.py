@@ -131,6 +131,12 @@ class Routes(unittest.TestCase):
             downloads.start = orig
         self.assertEqual(started, [("PC", "ollama", "u/M-GGUF", "Q4_K_M")])
 
+    def test_download_never_switches_to_another_server(self):
+        self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (self.did, "lmstudio", 1234, "http://pc:1234", "online"))
+        self.db.put("recommend_last", {"models": {"u/M-GGUF": {"size_gb": 5.0}}})
+        r = self.c.post(f"/api/devices/{self.did}/download", json={"repo": "u/M-GGUF", "server": "ollama"})   # Ollama is off, LM Studio runs
+        self.assertEqual(r.status_code, 400); self.assertIn("Ollama auf PC", r.json()["detail"])
+
     def test_ranker_never_uses_a_model_that_could_leave_the_house(self):
         self.db.x("UPDATE endpoints SET status='online' WHERE id=?", (self.eid,))
         self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded) VALUES(?,?,1)", (self.eid, "qwen3-32b"))
