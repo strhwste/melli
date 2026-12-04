@@ -253,11 +253,11 @@ class T6(unittest.TestCase):
 class T7(unittest.TestCase):
     def pool(self, e, db):
         out = {}
-        for i, (name, loaded, prio, ctx) in enumerate([("big-27b", 0, 9, 262144), ("small-0.8b", 1, 3, 8192)]):
+        for i, (name, loaded, prio, ctx, size) in enumerate([("big-27b", 0, 9, 262144, 8e9), ("small-0.8b", 1, 3, 8192, 1e9)]):
             d, _ = e.device_for(f"10.0.0.{i+5}", f"dc:a6:32:aa:bb:0{i}")
             db.update("devices", "id", d["id"], state="active", priority=prio, display_name=f"d{i}")
             eid = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], "lmstudio", 1234, "http://x", "online"))
-            db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context) VALUES(?,?,?,?,?)", (eid, name, loaded, ctx, ctx if loaded else None))
+            db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context,size_bytes) VALUES(?,?,?,?,?,?)", (eid, name, loaded, ctx, ctx if loaded else None, int(size)))
 
     def test_t23_rules_sticky_and_fallback(self):
         import asyncio
@@ -309,6 +309,20 @@ class T7(unittest.TestCase):
     def test_auto_never_loads_on_a_machine_that_is_working(self):
         c, e, db = make(); self.pool(e, db)
         e.flow.inflight = lambda: {"d0": 1}
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b")
+
+    def test_auto_never_loads_a_model_of_unknown_size(self):
+        """live 2026-12-04: bonsai-27b (no size known) was loaded on the 6 GB Surface and crashed LM Studio twice"""
+        c, e, db = make(); self.pool(e, db)
+        db.x("UPDATE offers SET size_bytes=NULL WHERE model_id='big-27b'")
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b"); self.assertFalse(r["loading"])
+
+    def test_a_model_that_failed_to_load_is_out_at_once(self):
+        c, e, db = make(); self.pool(e, db)
+        e.report_result("d0", "big-27b", False, 'litellm.BadRequestError: OpenAIException - Failed to load model "big-27b". Error: Engine protocol runtime llama-server exited')
+        self.assertTrue(e.is_bad("d0", "big-27b"))
         r = self._sized(e, db, "gross")
         self.assertEqual(r["model"], "small-0.8b")
 

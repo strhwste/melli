@@ -46,7 +46,7 @@ class Verdict(unittest.TestCase):
 
 class Decide(unittest.TestCase):
     def setUp(self):
-        auto.STICKY.clear()
+        auto.STICKY.clear(); P._SEEN.clear()
         self.c, self.e, self.db = make()
         did = self.db.x("INSERT INTO devices(display_name,state,mac,usage_state) VALUES('Surface','active','aa:bb:cc:dd:ee:09','frei')")
         eid = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (did, "lmstudio", 1234, "http://s:1234", "online"))
@@ -222,7 +222,7 @@ class Keep(unittest.TestCase):
             p = asyncio.run(auto.keep_decision_model(self.e))
         finally:
             auto.httpx.AsyncClient = orig
-        self.assertEqual(p["m"], "d1-2b"); self.assertEqual(sent, [("/api/v1/models/load", {"model": "d1-2b"})])
+        self.assertEqual(p["m"], "d1-2b"); self.assertEqual(sent, [("/api/v1/models/load", {"model": "d1-2b", "eval_batch_size": 2048, "physical_batch_size": 2048})])
         self.assertIsNone(self.plan())                                     # cool-down: no second attempt right away
 
     def test_klug_request_without_a_loaded_decision_model_starts_the_load(self):
@@ -240,3 +240,81 @@ class Keep(unittest.TestCase):
         finally:
             auto.keep_decision_model = orig
         self.assertEqual(called, [1])
+
+
+class WholeRequest(unittest.TestCase):
+    """The privacy check reads everything: system prompt, tool definitions, tool calls, tool results, every turn. Parts already judged are not asked again."""
+    def setUp(self):
+        P._SEEN.clear()
+
+    def req(self, last="Und jetzt?"):
+        return {"system": "Du bist ein Assistent. " + "Regeln. " * 900,                                  # ~7 KB system prompt, like agent apps send
+                "tools": [{"type": "function", "function": {"name": "kalender_suche", "description": "Sucht Termine im Familienkalender"}}],
+                "messages": [{"role": "user", "content": "Wann ist der Zahnarzt?"},
+                             {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "kalender_suche", "arguments": '{"q": "Zahnarzt Lina"}'}}]},
+                             {"role": "tool", "content": "Termin: Kieferorthopäde für Lina, Do 15 Uhr"},
+                             {"role": "user", "content": last}]}
+
+    def test_everything_is_read(self):
+        t = P.text_of(self.req())
+        for bit in ("Regeln.", "kalender_suche", "Familienkalender", "Zahnarzt Lina", "Kieferorthopäde", "Und jetzt?"):
+            self.assertIn(bit, t)
+        self.assertEqual(P.rule_hit({**CFG, "words": ["Lina"]}, t), "eigene Wortliste")       # a name only in a tool call still counts
+        parts = P.chunks(self.req())
+        self.assertGreater(len(parts), 1); self.assertTrue(all(len(p) <= 6000 for p in parts))
+        self.assertEqual("".join(parts).replace("\n", ""), t.replace("\n", ""))
+
+    def run_check(self, req, answer, deadline=3.0):
+        asked = []
+        async def ask(text):
+            asked.append(text); return answer(text)
+        return asyncio.run(P.model_check(ask, req, CFG, deadline)), asked
+
+    def test_one_private_part_is_enough_and_is_remembered(self):
+        ok = {"choice": "unbedenklich", "probabilities": {"unbedenklich": 0.97}}
+        bad = {"choice": "privat", "probabilities": {"privat": 0.9, "unbedenklich": 0.1}}
+        (private, why), asked = self.run_check(self.req(), lambda t: bad if "Kieferorthopäde" in t else ok)
+        self.assertTrue(private); self.assertIn("privat", why)
+        (private, why), asked = self.run_check(self.req(), lambda t: ok)
+        self.assertTrue(private); self.assertEqual(asked, [])                                  # same request again: known private, no question at all
+        (private, why), asked = self.run_check(self.req("Noch was?"), lambda t: bad if "Kieferorthopäde" in t else ok)
+        self.assertTrue(private); self.assertEqual(asked, [])                                  # the private tool result is its own part, still known: no question
+
+    def test_known_parts_are_not_asked_again(self):
+        ok = {"choice": "unbedenklich", "probabilities": {"unbedenklich": 0.97}}
+        (private, _), first = self.run_check(self.req(), lambda t: ok)
+        self.assertFalse(private)
+        (private, _), second = self.run_check(self.req("Danke, und morgen?"), lambda t: ok)
+        self.assertFalse(private); self.assertEqual(len(second), 1); self.assertIn("morgen", second[0])   # only the part that changed
+
+    def test_running_out_of_time_means_private(self):
+        async def slow(text):
+            await asyncio.sleep(0.4); return {"choice": "unbedenklich", "probabilities": {"unbedenklich": 0.99}}
+        private, why = asyncio.run(P.model_check(slow, self.req(), CFG, 0.5))
+        self.assertTrue(private); self.assertIn("in der Zeit geprüft", why)
+
+    def test_the_rest_is_read_in_the_background_for_the_next_turn(self):
+        ok = {"choice": "unbedenklich", "probabilities": {"unbedenklich": 0.99}}
+        async def slow(text):
+            await asyncio.sleep(0.3); return ok
+        async def go():
+            first = await P.model_check(slow, self.req(), CFG, 0.35)        # time for one part only
+            await asyncio.sleep(1.5)                                          # background reads the rest
+            async def fast(text):
+                return ok
+            second = await P.model_check(fast, self.req(), CFG, 3)
+            return first, second
+        (p1, w1), (p2, w2) = asyncio.run(go())
+        self.assertTrue(p1); self.assertIn("nächste Nachricht", w1)
+        self.assertFalse(p2)
+
+    def test_small_batch_model_reads_in_pieces(self):
+        import httpx
+        calls = []
+        async def ask(text):
+            calls.append(len(text))
+            if len(text) > P.SMALL:
+                raise httpx.HTTPStatusError("500", request=httpx.Request("POST", "http://s"), response=httpx.Response(500, text='{"error": "input (921 tokens) is too large to process"}'))
+            return {"choice": "unbedenklich", "probabilities": {"unbedenklich": 0.99}}
+        private, why = asyncio.run(P.model_check(ask, {"messages": [{"role": "user", "content": "Erklär mir das. " * 200}]}, CFG, 5))
+        self.assertFalse(private); self.assertGreater(len(calls), 2); self.assertTrue(all(n <= P.SMALL for n in calls[1:]))

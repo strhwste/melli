@@ -6,7 +6,7 @@ Two steps, both over the WHOLE request (system text and every message, not only 
    in the "klug" mode.
 Fail-closed: if the model is missing, too slow, unsure or says "privat", the request stays local. Privacy only ever tightens: a key that is local
 already (children, partners, forwarded requests) is never checked and never opened up. Results name the category, never the matched text."""
-import re
+import hashlib, json, re, time
 
 KEY = "privacy"
 CATEGORIES = {
@@ -37,22 +37,156 @@ def settings(engine) -> dict:
     return out
 
 
-def text_of(req: dict) -> str:
-    """All text of a request: system prompt, every message (user, assistant, tool results)."""
-    parts = []
-    def add(c):
-        if isinstance(c, str):
-            parts.append(c)
-        elif isinstance(c, list):
-            for p in c:
-                if isinstance(p, dict):
-                    add(p.get("text") or p.get("content"))
-                elif isinstance(p, str):
-                    parts.append(p)
-    add(req.get("system"))
+def _flat(c) -> list[str]:
+    out = []
+    if isinstance(c, str):
+        if c.strip():
+            out.append(c)
+    elif isinstance(c, list):
+        for p in c:
+            out += _flat(p.get("text") or p.get("content")) if isinstance(p, dict) else _flat(p)
+    elif isinstance(c, dict):
+        out.append(json.dumps(c, ensure_ascii=False))
+    return out
+
+
+def sections(req: dict) -> list[list[str]]:
+    """The request in sections that stay the same from turn to turn: [system prompt + tool definitions], then one section per message
+    (its text, the arguments of tool calls it made, a tool result). Nothing is left out."""
+    head = _flat(req.get("system"))
+    for t in req.get("tools") or []:
+        fn = (t or {}).get("function") or t or {}
+        head += _flat(" ".join(str(fn.get(k) or "") for k in ("name", "description")))
+    out = [head] if head else []
     for m in req.get("messages") or []:
-        add(m.get("content"))
-    return "\n".join(parts)
+        sec = _flat(m.get("content"))
+        for tc in m.get("tool_calls") or []:
+            fn = (tc or {}).get("function") or {}
+            sec.append(f"{fn.get('name', '')}: {fn.get('arguments', '')}")
+        if sec:
+            out.append(sec)
+    return out
+
+
+def pieces(req: dict) -> list[str]:
+    return [p for sec in sections(req) for p in sec]
+
+
+def text_of(req: dict) -> str:
+    return "\n".join(pieces(req))
+
+
+def chunks(req: dict, size: int = 6000) -> list[str]:
+    """Parts the decision model reads one at a time. Sections are never mixed (a new message never changes an earlier part), so a part
+    judged once is known in the next turn too. Small pieces of one section are packed together, long ones split."""
+    out = []
+    for sec in sections(req):
+        cur = ""
+        for p in sec:
+            while len(p) > size:
+                if cur:
+                    out.append(cur); cur = ""
+                out.append(p[:size]); p = p[size:]
+            if cur and len(cur) + len(p) + 1 > size:
+                out.append(cur); cur = ""
+            cur = (cur + "\n" + p) if cur else p
+        if cur:
+            out.append(cur)
+    return out
+
+
+_SEEN: dict[str, tuple[float, bool]] = {}          # sha1 of a part -> (when, private). Only verdicts of the decision model, kept a day
+SEEN_S, SEEN_MAX = 24 * 3600, 5000
+
+
+def _key(cfg: dict, text: str) -> str:
+    return hashlib.sha1((json.dumps([cfg["categories"], cfg["min_conf"]]) + "\0" + text).encode()).hexdigest()
+
+
+def remember(cfg: dict, text: str, private: bool):
+    if len(_SEEN) > SEEN_MAX:
+        for k in sorted(_SEEN, key=lambda k: _SEEN[k][0])[:SEEN_MAX // 5]:
+            _SEEN.pop(k, None)
+    _SEEN[_key(cfg, text)] = (time.time(), private)
+
+
+def recall(cfg: dict, text: str) -> bool | None:
+    hit = _SEEN.get(_key(cfg, text))
+    return hit[1] if hit and time.time() - hit[0] < SEEN_S else None
+
+
+SMALL = 1400                         # characters per part when the decision model was loaded with LM Studio's default batch (512 tokens)
+_BG: set = set()
+
+
+async def _ask_part(ask, cfg: dict, t: str):
+    """-> answer for one part. A model loaded with the small default batch refuses long input: then the part is read in smaller pieces,
+    and the most private answer counts."""
+    try:
+        return await ask(t)
+    except Exception as ex:
+        if "too large" not in str(getattr(getattr(ex, "response", None), "text", "") or ex):
+            raise
+    worst = None
+    for i in range(0, len(t), SMALL):
+        a = await ask(t[i:i + SMALL])
+        if verdict(a, cfg)[0]:
+            return a
+        worst = a
+    return worst
+
+
+async def _finish(ask, cfg: dict, todo: list[str]):
+    """After the deadline: read the remaining parts in the background, so the next turn of this conversation knows them."""
+    for t in todo:
+        if recall(cfg, t) is not None:
+            continue
+        try:
+            a = await _ask_part(ask, cfg, t)
+        except Exception:
+            return
+        private, _ = verdict(a, cfg)
+        if private and (a or {}).get("choice") != "privat":
+            continue
+        remember(cfg, t, private)
+        if private:
+            return
+
+
+async def model_check(ask, req: dict, cfg: dict, deadline: float) -> tuple[bool, str]:
+    """Let the decision model read the WHOLE request, part by part. ask(text) -> answer of the „datenschutz“ question.
+    Parts it already judged (same system prompt, earlier turns) are not asked again. One private part = private.
+    Time is up before every part is read = private (fail-closed); the rest is read in the background for the next turn. -> (private, reason)"""
+    import asyncio
+    parts = chunks(req)
+    if any(recall(cfg, t) for t in parts):
+        return True, "Datenschutz: privat (früher erkannt), bleibt lokal"
+    todo = [t for t in reversed(parts) if recall(cfg, t) is None]          # newest first: that is where new private data comes in
+    end = time.time() + deadline
+    worst = None
+    for i, t in enumerate(todo):
+        left = end - time.time()
+        if left <= 0.2:
+            task = asyncio.get_running_loop().create_task(_finish(ask, cfg, todo[i:]))
+            _BG.add(task); task.add_done_callback(_BG.discard)
+            return True, f"Datenschutz: {i} von {len(todo)} neuen Teilen in der Zeit geprüft, bleibt lokal (der Rest wird für die nächste Nachricht geprüft)"
+        try:
+            a = await asyncio.wait_for(_ask_part(ask, cfg, t), timeout=left)
+        except asyncio.TimeoutError:
+            task = asyncio.get_running_loop().create_task(_finish(ask, cfg, todo[i:]))
+            _BG.add(task); task.add_done_callback(_BG.discard)
+            return True, f"Datenschutz: {i} von {len(todo)} neuen Teilen in der Zeit geprüft, bleibt lokal (der Rest wird für die nächste Nachricht geprüft)"
+        except Exception as ex:
+            return True, f"Datenschutz nicht prüfbar ({type(ex).__name__}), bleibt lokal"
+        private, why = verdict(a, cfg)
+        if private:
+            if (a or {}).get("choice") == "privat":
+                remember(cfg, t, True)                          # a clear „privat“ is remembered; unsure or no answer is asked again next time
+            return True, why
+        remember(cfg, t, False)
+        worst = why
+    n = len(parts)
+    return False, (worst or "Datenschutz: unbedenklich") + (f", {n} Teile geprüft" if n > 1 else "")
 
 
 def rule_hit(cfg: dict, text: str) -> str | None:
@@ -85,6 +219,7 @@ def question(cfg: dict) -> dict:
 
 
 def state(req: dict) -> str:
+    """One-part requests only (the combined question in „klug“); longer ones go through model_check."""
     t = text_of(req)
     return t[-STATE_CHARS:]
 
@@ -106,8 +241,7 @@ def verdict(answer, cfg: dict) -> tuple[bool, str]:
 
 
 async def check(engine, req: dict) -> dict:
-    """The whole check on its own (settings page „Ausprobieren“): rules, then a loaded decision model. -> {private, reason, by, ms}"""
-    import asyncio, time
+    """The whole check on its own (settings page „Ausprobieren“): rules, then a loaded decision model over the whole request. -> {private, reason, by, ms}"""
     from . import auto
     t0 = time.time()
     cfg = settings(engine)
@@ -117,9 +251,7 @@ async def check(engine, req: dict) -> dict:
     target = auto.decision_target(engine, engine.s("decision_model"))
     if not target or len(target) < 3 or target[2] != "decision":
         return {"private": True, "reason": "Kein Decision-Modell geladen. Ohne Prüfung bleibt alles lokal.", "by": "", "ms": int((time.time() - t0) * 1000)}
-    try:
-        a = await asyncio.wait_for(auto.systemone_ask(target, state(req), {"datenschutz": question(cfg)}), timeout=auto.SMART_DEADLINE)
-        private, why = verdict(a.get("datenschutz"), cfg)
-        return {"private": private, "reason": why + f" ({target[0]})", "by": "modell", "ms": int((time.time() - t0) * 1000)}
-    except Exception as ex:
-        return {"private": True, "reason": f"Prüfung nicht möglich ({type(ex).__name__}), bleibt lokal", "by": "", "ms": int((time.time() - t0) * 1000)}
+    async def ask(text):
+        return (await auto.systemone_ask(target, text, {"datenschutz": question(cfg)}, timeout=60)).get("datenschutz")
+    private, why = await model_check(ask, req, cfg, auto.SMART_DEADLINE)
+    return {"private": private, "reason": why + f" ({target[0]})", "by": "modell", "ms": int((time.time() - t0) * 1000)}

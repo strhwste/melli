@@ -85,3 +85,22 @@ class MakeRoom(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Speech(unittest.TestCase):
+    def test_speech_servers_get_room_but_are_never_counted_as_loaded(self):
+        c, e, db = make()
+        did = db.x("INSERT INTO devices(display_name,state,mac,usage_state,hardware) VALUES('Surface','active','aa:bb:cc:dd:ee:02','frei','GTX 1060 Mobile')")
+        lms = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (did, "lmstudio", 1234, "http://s:1234", "online"))
+        wh = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (did, "whisper", 8000, "http://s:8000", "online"))
+        for m in ("Systran/faster-whisper-small", "deepdml/faster-whisper-large-v3-turbo-ct2"):
+            db.x("INSERT INTO offers(endpoint_id,model_id,loaded) VALUES(?,?,1)", (wh, m))       # speech servers report every installed model as loaded
+        db.x("INSERT INTO offers(endpoint_id,model_id,loaded,size_bytes) VALUES(?,?,1,?)", (lms, "small-2b", int(1.2 * GB)))
+        db.x("INSERT INTO offers(endpoint_id,model_id,loaded,size_bytes) VALUES(?,?,0,?)", (lms, "mid-4b", int(2.4 * GB)))
+        self.assertEqual([x["m"] for x in auto._loaded_on(e, did)], ["small-2b"])
+        self.assertAlmostEqual(auto.speech_reserve(e, did), 1.6)                             # the biggest model of the one Whisper server
+        mid = next(r for r in auto.available_rows(e) if r["m"] == "mid-4b")
+        # 6 GB - 1.2 loaded - 1.6 kept for Whisper = 3.2 < 3.64 needed: the idle 2B has to make room, Whisper is never unloaded
+        self.assertEqual([x["m"] for x in auto.evict_plan(e, mid, auto.opts(e))], ["small-2b"])
+        db.x("DELETE FROM offers WHERE endpoint_id=?", (wh,))
+        self.assertEqual(auto.evict_plan(e, mid, auto.opts(e)), [])                          # without Whisper it fits next to the 2B

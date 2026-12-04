@@ -27,10 +27,11 @@ async def list_models(c: httpx.AsyncClient, server_type: str, base: str) -> list
     raise ValueError(f"{server_type}: Laden und Entladen wird für diesen Servertyp nicht unterstützt")
 
 
-async def load(c: httpx.AsyncClient, server_type: str, base: str, model: str, context: int | None = None) -> None:
+async def load(c: httpx.AsyncClient, server_type: str, base: str, model: str, context: int | None = None, extra: dict | None = None) -> None:
+    """extra: further LM Studio load settings, e.g. the batch sizes a decision model needs (it reads its whole input in one batch)."""
     base = base.rstrip("/")
     if server_type == "lmstudio":
-        body = {"model": model, **({"context_length": int(context)} if context else {})}
+        body = {"model": model, **({"context_length": int(context)} if context else {}), **(extra or {})}
         r = await c.post(base + "/api/v1/models/load", json=body, timeout=SLOW)
     elif server_type == "ollama":
         r = await c.post(base + "/api/generate", json={"model": model, "prompt": "", "keep_alive": -1, **({"options": {"num_ctx": int(context)}} if context else {})}, timeout=SLOW)

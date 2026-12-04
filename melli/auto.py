@@ -239,8 +239,8 @@ def loadable_rows(engine, rows: list[dict]) -> list[dict]:
     inflight = engine.flow.inflight()
     out = []
     for r in rows:
-        if r["loaded"] or inflight.get(r["dn"], 0):
-            continue
+        if r["loaded"] or inflight.get(r["dn"], 0) or not r.get("size_bytes"):
+            continue                                                    # unknown size: never loaded by `auto` (live: bonsai-27b, size unknown, crashed the Surface's LM Studio)
         plan = evict_plan(engine, r, o)
         if (plan == [] and fits_memory(r)) or (plan is None and fits_memory(r) and not memory_known(engine, r)):
             out.append(r)                                               # fits as it is (estimate), or nothing is known and the old check says yes
@@ -250,13 +250,31 @@ def loadable_rows(engine, rows: list[dict]) -> list[dict]:
 
 
 def _loaded_on(engine, did: int) -> list[dict]:
-    """Models loaded on a machine. An embedding model of unknown size counts as 0.5 GB (they are small); any other unknown size stays None."""
+    """Language models loaded on a machine (LM Studio, Ollama). An embedding model of unknown size counts as 0.5 GB (they are small);
+    any other unknown size stays None. Speech servers are not in here: they list every installed model as loaded, see speech_reserve."""
     rows = engine.db.q("""SELECT o.model_id m, o.size_bytes, COALESCE(o.kind,'') kind, e.server_type, e.base_url FROM offers o JOIN endpoints e ON e.id=o.endpoint_id
-                          WHERE e.device_id=? AND o.loaded=1""", (did,))
+                          WHERE e.device_id=? AND o.loaded=1 AND e.server_type IN ('lmstudio','ollama')""", (did,))
     for x in rows:
         if not x["size_bytes"] and re.search(r"embed", x["m"], re.I):
             x["size_bytes"] = 500_000_000
     return rows
+
+
+SPEECH_GB = [(r"parakeet|canary|nemotron", 1.3), (r"large|turbo|v3", 1.6), (r"medium", 0.8), (r"small", 0.3), (r"base|tiny", 0.15), (r"kokoro|tts|piper", 0.4)]
+
+
+def speech_gb(model: str) -> float:
+    return next((gb for pat, gb in SPEECH_GB if re.search(pat, model, re.I)), 1.0)
+
+
+def speech_reserve(engine, did: int) -> float:
+    """GB kept free for speech servers on a machine (Whisper/Speaches, TTS): they load a model when asked and drop it after a while by themselves,
+    so Melli neither unloads them nor counts them as loaded, but leaves room for the biggest model of each server."""
+    out: dict[int, float] = {}
+    for x in engine.db.q("""SELECT e.id eid, o.model_id m FROM offers o JOIN endpoints e ON e.id=o.endpoint_id
+                             WHERE e.device_id=? AND e.server_type IN ('whisper','tts')""", (did,)):
+        out[x["eid"]] = max(out.get(x["eid"], 0.0), speech_gb(x["m"]))
+    return sum(out.values())
 
 
 def memory_known(engine, r: dict) -> bool:
@@ -279,7 +297,7 @@ def evict_plan(engine, r: dict, o: dict) -> list[dict] | None:
     if not memory_known(engine, r):
         return None
     loaded = _loaded_on(engine, r["did"])
-    free = budget(r)["gb"] - sum(x["size_bytes"] for x in loaded) / 1e9
+    free = budget(r)["gb"] - sum(x["size_bytes"] for x in loaded) / 1e9 - speech_reserve(engine, r["did"])
     need = r["size_bytes"] / 1e9 * 1.1 + 1.0                             # same margin as fits_memory
     if free >= need:
         return []
@@ -394,6 +412,7 @@ def decision_target(engine, dm) -> tuple[str, str, str] | None:
     return r["m"], r["base_url"].rstrip("/") + "/v1", r.get("kind") or ""
 
 
+DECISION_LOAD = {"eval_batch_size": 2048, "physical_batch_size": 2048}   # LM Studio's default 512 refuses longer inputs (live: „input (921 tokens) is too large“)
 KEEP_COOLDOWN = 300                    # after a load attempt on a machine, wait this long before the next one
 _KEEP_TRIED: dict[str, float] = {}
 _KEEP_TASKS: set = set()
@@ -422,10 +441,10 @@ def decision_keep_plan(engine) -> dict | None:
         if infl.get(c["dn"], 0) or not c["size_bytes"] or not c["base_url"] or time.time() - _KEEP_TRIED.get(c["dn"], 0) < KEEP_COOLDOWN:
             continue
         gb = budget(c)["gb"]
-        loaded = engine.db.q("""SELECT o.size_bytes FROM offers o JOIN endpoints e ON e.id=o.endpoint_id WHERE e.device_id=? AND o.loaded=1""", (c["did"],))
+        loaded = _loaded_on(engine, c["did"])
         if not gb or any(not r["size_bytes"] for r in loaded):
             continue                                                    # unknown memory or an unknown loaded size: do not guess
-        free = gb - sum(r["size_bytes"] for r in loaded) / 1e9
+        free = gb - sum(r["size_bytes"] for r in loaded) / 1e9 - speech_reserve(engine, c["did"])
         if free >= c["size_bytes"] / 1e9 * 1.1 + 1.0:
             out.append({"m": c["m"], "base_url": c["base_url"], "dn": c["dn"], "did": c["did"], "gb": round(c["size_bytes"] / 1e9, 1)})
     return min(out, key=lambda x: x["gb"]) if out else None
@@ -440,7 +459,7 @@ async def keep_decision_model(engine) -> dict | None:
     _KEEP_TRIED[p["dn"]] = time.time()
     try:
         async with httpx.AsyncClient() as c:
-            await modelctl.load(c, "lmstudio", p["base_url"], p["m"])
+            await modelctl.load(c, "lmstudio", p["base_url"], p["m"], extra=DECISION_LOAD)
         engine.db.log(p["did"], "decision_keep", f"{p['m']} geladen, damit auto entscheiden kann")
     except Exception as ex:
         engine.db.log(p["did"], "decision_keep_failed", f"{p['m']}: {str(ex)[:200]}")
@@ -483,9 +502,10 @@ def systemone_choice(j: dict, key: str, options) -> str:
     raise ValueError(f"unklare Antwort {str(a)[:80]}")
 
 
-async def systemone_ask(target, state: str, questions: dict) -> dict:
-    """One /v1/systemone call, several questions at once -> {question id: answer}."""
-    async with httpx.AsyncClient(timeout=SMART_DEADLINE + 1) as c:
+async def systemone_ask(target, state: str, questions: dict, timeout: float = SMART_DEADLINE + 1) -> dict:
+    """One /v1/systemone call, several questions at once -> {question id: answer}. The privacy check passes a long timeout: a 6000-character
+    part takes several seconds on a small machine (live: Surface), and its background reading must not be cut off."""
+    async with httpx.AsyncClient(timeout=timeout) as c:
         r = await c.post(target[1] + "/systemone", json={"model": target[0], "state": state, "questions": questions})
         r.raise_for_status()
     return r.json().get("answers") or {}
@@ -498,7 +518,8 @@ def _eckdaten(f: dict) -> str:
 async def systemone_category(target, f: dict, extra: dict | None = None, answers: dict | None = None) -> tuple[str, str]:
     """extra: more questions for the same call (the privacy check, which then needs the whole conversation, not only the last message)."""
     text = f.get("_privacy_state") if extra else None
-    a = await systemone_ask(target, f"{_eckdaten(f)}\nAnfrage:\n{text or f['head']}", {"kategorie": SYSTEMONE_Q, **(extra or {})})
+    # at most ~1200 characters: a decision model loaded with LM Studio's default batch (512 tokens) refuses more
+    a = await systemone_ask(target, f"{_eckdaten(f)}\nAnfrage:\n{text or f['head'][:1200]}", {"kategorie": SYSTEMONE_Q, **(extra or {})})
     if answers is not None:
         answers.update(a)
     return systemone_choice({"answers": a}, "kategorie", ("klein", "mittel", "gross")), "Decision-Modell"
@@ -574,13 +595,23 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         target = decision_target(engine, dm)
         if target:
             t1 = time.time()
-            ask = {"datenschutz": privacy.question(pcfg)} if private is None else None
-            f["_privacy_state"] = privacy.state(req) if ask else None
+            parts = privacy.chunks(req) if private is None else []
+            whole = "\n".join(parts)                                   # a short conversation is read at once, together with the size question
+            if parts and privacy.recall(pcfg, whole) is not None:
+                private = privacy.recall(pcfg, whole)
+                pwhy = "Datenschutz: privat (schon geprüft), bleibt lokal" if private else "Datenschutz: unbedenklich (schon geprüft)"
+            ask = {"datenschutz": privacy.question(pcfg)} if private is None and parts and len(whole) <= privacy.SMALL else None   # longer: part by part, below
+            f["_privacy_state"] = whole if ask else None
             answers: dict = {}
             try:
                 cat, why = await asyncio.wait_for(smart_category(target, f, ask, answers), timeout=min(float(engine.s("smart_timeout", SMART_DEADLINE)), SMART_DEADLINE))
                 if "datenschutz" in answers:
                     private, pwhy = privacy.verdict(answers["datenschutz"], pcfg)
+                    if private is False or (answers["datenschutz"] or {}).get("choice") == "privat":
+                        privacy.remember(pcfg, whole, bool(private))
+                    if private is False:
+                        for p in parts:                                  # harmless as a whole: every part is, and next turn only the new message is read
+                            privacy.remember(pcfg, p, False)
                 trace: list[str] = []
                 m, note = load_aware(engine, sized_rows, cat, f, tiers, trace)
                 if m:
@@ -638,11 +669,10 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     if private is None and o.get("allow_external") and not choice:     # would go out (nothing local) and is not cleared yet: ask a decision model now
         target = decision_target(engine, dm)
         if target and len(target) > 2 and target[2] == "decision":
-            try:
-                a = await asyncio.wait_for(systemone_ask(target, f"{_eckdaten(f)}\nAnfrage:\n{privacy.state(req)}", {"datenschutz": privacy.question(pcfg)}), timeout=SMART_DEADLINE)
-                private, pwhy = privacy.verdict(a.get("datenschutz"), pcfg)
-            except Exception as ex:
-                pwhy = f"Datenschutz nicht prüfbar ({type(ex).__name__}), bleibt lokal"
+            async def ask(text):
+                return (await systemone_ask(target, text, {"datenschutz": privacy.question(pcfg)}, timeout=60)).get("datenschutz")
+            left = max(0.5, SMART_DEADLINE + 0.8 - (time.time() - t0))          # the hook waits 5 s for the whole decision
+            private, pwhy = await privacy.model_check(ask, req, pcfg, left)
         else:
             pwhy = "Datenschutz: kein Decision-Modell geladen, bleibt lokal"
     if private is not False:
@@ -669,7 +699,8 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     if choice and not dry:                                   # a dry run must not remember anything
         STICKY[key] = (choice, time.time())
     # second choices: other ready models, so a failure of the first does not end the request
-    others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -a["priority"])) if a["m"] != choice][:2]
+    # loaded first, among them the bigger ones: a model too big for the task beats a failed request
+    others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -(a.get("size") or 0), -a["priority"])) if a["m"] != choice][:2]
     others += [x for x in ext[:1] if x != choice]                       # external as the very last resort, if allowed
     return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others, "cat": cat_used, "loading": loading, "private": private is not False,
             "ms": int((time.time() - t0) * 1000)}
