@@ -5,6 +5,7 @@ from . import config
 from .db import DB
 from .engine import Engine
 from .litellm_sync import Sync
+from .profiles import FULL
 from .api import create_app
 
 
@@ -32,6 +33,15 @@ def build():
         asyncio.create_task(sync.run())
         asyncio.create_task(engine.ondemand.run())
         asyncio.create_task(ensure_client_key(db, cfg, sync))
+        async def access_loop():                   # #5: move MCP servers into the group "melli-alle" once LiteLLM answers
+            from .profiles import MIGRATED
+            while not db.get(MIGRATED):
+                await asyncio.sleep(20)
+                try:
+                    await app.state.ensure_access()
+                except Exception:
+                    pass
+        asyncio.create_task(access_loop())
         from . import auto as _auto
         asyncio.create_task(_auto.warmup(engine))
         asyncio.create_task(tailscale_loop(engine))
@@ -68,7 +78,7 @@ async def ensure_client_key(db, cfg, sync):
     for _ in range(60):
         try:
             r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(),
-                                     json={"key_alias": "melli-default-client", "metadata": {"created_by": "melli"}})
+                                     json={"key_alias": "melli-default-client", "metadata": {"created_by": "melli"}, "object_permission": dict(FULL)})
             if r.status_code < 300:
                 db.put("client_key", r.json()["key"]); return
         except Exception:

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
 import { Addresses, PhoneSignIn, PasswordForm, SshGuide, ShareGuide } from './access.js';
+import { KidAccess } from './profiles.js';
+import { Skills } from './skills.js';
 
 /* Settings live inside the app now (no more hidden classic page). Every section saves on its own and says so. */
 
@@ -72,6 +74,8 @@ function Access() {
   useEffect(() => { if (s && pat === null) setPat((s.app_patterns || []).map((p) => p.join(' => ')).join('\n')); }, [s]);
   const rename = async (c, name) => { try { await api('/api/clients/' + encodeURIComponent(c.ip), { method: 'PUT', body: { name, note: c.note || '' } }); toast('Name gespeichert'); loadC(); } catch (e) { errMsg(e); } };
   const create = async () => { try { const r = await api('/api/keys', { method: 'POST', body: { alias: alias || 'client', local_only: local } }); setNewKey(r.key); setAlias(''); loadK(); } catch (e) { errMsg(e); } };
+  const setFilter = async (k, on) => { try { await api('/api/keys/' + encodeURIComponent(k.id) + '/toolfilter', { method: 'PUT', body: { on } }); toast(on ? 'Vorfiltern an' : 'Vorfiltern aus'); loadK(); } catch (e) { errMsg(e); } };
+  const saveTopK = async (v) => { try { await api('/api/settings', { method: 'PUT', body: { tool_filter: { top_k: Math.min(64, Math.max(3, +v || 12)) } } }); toast('Gespeichert'); loadS(); } catch (e) { errMsg(e); } };
   const del = async (k) => { if (!confirm(`Schlüssel „${k.alias || k.token}“ löschen? Tools, die ihn nutzen, verlieren den Zugang.`)) return; try { await api('/api/keys/' + encodeURIComponent(k.id), { method: 'DELETE' }); toast('Schlüssel gelöscht'); loadK(); } catch (e) { errMsg(e); } };
   const savePat = async () => {
     const list = pat.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => l.split('=>').map((x) => x.trim()));
@@ -88,13 +92,17 @@ function Access() {
       <textarea rows="8" class="mono" style="width:100%" value=${pat ?? ''} onInput=${(e) => setPat(e.target.value)} placeholder="opencode => OpenCode"></textarea>
       <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${savePat}><${Icon} name="save"/> Speichern</button><button class="btn ghost" onClick=${() => { setPat(''); api('/api/settings', { method: 'PUT', body: { app_patterns: null } }).then(() => { loadS(); toast('Zurückgesetzt'); }); }}>Auf Standard zurücksetzen</button></div><//>
     <${Section} title="API-Schlüssel" sub="Jedes Tool oder jede Person kann einen eigenen Schlüssel haben. Ein Schlüssel „nur lokal“ verlässt nie das Heimnetz, auch wenn ein Modell einen externen Anbieter nutzt.">
-      <div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Name</th><th>Schlüssel</th><th>Art</th><th>angelegt</th><th></th></tr></thead><tbody>
-        ${(keys || []).map((k) => html`<tr key=${k.id}><td><b>${k.alias || '–'}</b></td><td class="mono dim">${k.token || '••••'}</td><td>${k.local_only ? html`<span class="pill ok"><${Icon} name="shield" size=${12}/> nur lokal</span>` : html`<span class="pill">normal</span>`}</td><td class="mono dim">${k.created ? new Date(k.created).toLocaleDateString('de-DE') : '–'}</td>
+      <div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Name</th><th>Schlüssel</th><th>Art</th><th title="Nur die Werkzeuge, die zur Frage passen, gehen ans Modell">Werkzeuge vorfiltern</th><th>angelegt</th><th></th></tr></thead><tbody>
+        ${(keys || []).map((k) => html`<tr key=${k.id}><td><b>${k.alias || '–'}</b></td><td class="mono dim">${k.token || '••••'}</td><td>${k.profile === 'kind' ? html`<span class="pill acc">Kind</span> ` : ''}${k.local_only ? html`<span class="pill ok"><${Icon} name="shield" size=${12}/> nur lokal</span>` : html`<span class="pill">normal</span>`}</td><td>${k.partner ? '' : html`<input type="checkbox" checked=${k.toolfilter} onChange=${(e) => setFilter(k, e.target.checked)} aria-label=${'Werkzeuge vorfiltern für ' + (k.alias || 'Schlüssel')}/>`}</td><td class="mono dim">${k.created ? new Date(k.created).toLocaleDateString('de-DE') : '–'}</td>
           <td class="r"><button class="btn sm danger" onClick=${() => del(k)} aria-label="Schlüssel löschen"><${Icon} name="trash-2" size=${13}/></button></td></tr>`)}
-        ${keys && !keys.length ? html`<tr><td colspan="5" class="empty">Keine Schlüssel.</td></tr>` : ''}</tbody></table></div>
+        ${keys && !keys.length ? html`<tr><td colspan="6" class="empty">Keine Schlüssel.</td></tr>` : ''}</tbody></table></div>
       <div class="row" style="margin-top:12px"><input placeholder="Name, z. B. hermes-desktop" value=${alias} onInput=${(e) => setAlias(e.target.value)}/><label class="row" style="gap:6px"><input type="checkbox" checked=${local} onChange=${(e) => setLocal(e.target.checked)}/> nur lokal</label><button class="btn pri" onClick=${create}><${Icon} name="key-round"/> Schlüssel anlegen</button></div>
       ${newKey ? html`<div class="attn" style="margin:12px 0 0"><${Icon} name="key-round" size=${20}/><div class="sp"><b>Neuer Schlüssel, nur jetzt sichtbar</b><div class="mono" style="word-break:break-all">${newKey}</div></div><button class="btn" onClick=${() => copy(newKey, 'Schlüssel kopiert')}><${Icon} name="copy" size=${14}/> Kopieren</button></div>` : ''}
-      <p class="dim" style="margin:10px 0 0">Schlüssel tauschen: neuen anlegen, im Tool eintragen, den alten löschen.</p><//></div>`;
+      <p class="dim" style="margin:10px 0 0">Schlüssel tauschen: neuen anlegen, im Tool eintragen, den alten löschen. Normale Schlüssel sehen alle Werkzeuge (MCP), die Melli eingetragen hat.</p>
+      <h4 style="margin:16px 0 4px">Werkzeuge vorfiltern</h4>
+      <p class="dim" style="margin:0 0 8px;font-size:13px">Manche Programme schicken bei jeder Frage sehr viele Werkzeuge mit, Home Assistant zum Beispiel rund 70. Kleine Modelle verlieren dabei den Überblick. Ist „vorfiltern“ beim Schlüssel an, gehen nur die Werkzeuge ans Modell, die zur Frage passen. Werkzeuge, die im Gespräch schon benutzt wurden, bleiben immer dabei. Dafür braucht es das Embedding-Modell aus „Modelle &amp; Routing → auto“. Fehlt es oder ist der Rechner aus, gehen alle Werkzeuge durch. Für Coding-Agenten wie OpenCode besser aus lassen.</p>
+      <label class="field" style="max-width:320px"><span class="fl">Höchstens so viele Werkzeuge je Frage</span><input type="number" min="3" max="64" value=${(s?.tool_filter || {}).top_k || 12} onChange=${(e) => saveTopK(e.target.value)}/></label><//>
+    <${KidAccess} keys=${keys} reloadKeys=${loadK}/></div>`;
 }
 
 /* ---------------------------------------------------------------- Modelle & Routing */
@@ -137,6 +145,7 @@ function Routing({ models }) {
       ${rows.length ? '' : html`<div class="dim">Noch kein Alias.</div>`}<div class="row" style="margin-top:10px"><button class="btn pri" onClick=${saveAliases}><${Icon} name="save"/> Aliase speichern</button></div><//>
     <${AutoTuning} s=${s} reload=${loadS}/>
     <${AutoMode} s=${s} reload=${loadS} names=${(models || []).map((m) => m.model)}/>
+    <${Privacy} reload=${loadS}/>
     <${Section} title="Automatische Modellwahl (auto)" sub="Der Name „auto“ lässt Melli das Modell aus der Anfrage wählen: kleine Fragen ans kleine Modell, Code ans große. Dafür braucht es ein kleines Embedding-Modell auf irgendeiner Maschine (z. B. nomic-embed), das ist schnell (rund 100 ms).">
       <div class="fgrid"><${Field} label="Embedding-Modell"><input value=${emb.model} onInput=${(e) => setEmb({ ...emb, model: e.target.value })} placeholder="text-embedding-nomic-embed-text-v1.5" list="modelnames"/><//>
         <${Field} label="Adresse des Servers"><input value=${emb.base_url} onInput=${(e) => setEmb({ ...emb, base_url: e.target.value })} placeholder="http://192.168.178.175:1234/v1"/><//></div>
@@ -147,13 +156,13 @@ function Routing({ models }) {
 
 /* How `auto` reads a request: fast (embedding, ~0.1 s) or smart (a small language model judges it, ~1-3 s, once per conversation). */
 function AutoMode({ s, reload, names }) {
-  const [mode, setMode] = useState(s.auto_mode === 'klug' ? 'klug' : 'schnell'), [dm, setDm] = useState(s.decision_model?.model || '');
+  const [mode, setMode] = useState(s.auto_mode === 'klug' ? 'klug' : 'schnell'), [dm, setDm] = useState(s.decision_model?.model || ''), [keep, setKeep] = useState(s.decision_keep !== false);
   const [decider, setDecider] = useState(undefined), [txt, setTxt] = useState(''), [res, setRes] = useState(null), [busy, setBusy] = useState(false);
   const loadDecider = () => api('/api/auto/decider').then((r) => setDecider(r.model)).catch(() => setDecider(null));
   useEffect(() => { loadDecider(); }, [s]);
   const chat = names.filter((n) => !/embed|rerank|whisper|tts|comfy/i.test(n));
   const save = async () => {
-    try { await api('/api/settings', { method: 'PUT', body: { auto_mode: mode, decision_model: dm ? { model: dm } : null } }); toast('Gespeichert'); reload(); } catch (e) { errMsg(e); }
+    try { await api('/api/settings', { method: 'PUT', body: { auto_mode: mode, decision_model: dm ? { model: dm } : null, decision_keep: keep } }); toast('Gespeichert'); reload(); } catch (e) { errMsg(e); }
   };
   const tryIt = async () => { setBusy(true); setRes(null); try { setRes(await api('/api/auto/try', { method: 'POST', body: { text: txt } })); } catch (e) { errMsg(e); } setBusy(false); };
   const opt = (k, title, sub) => html`<label class="row" style="gap:8px;margin:8px 0;align-items:flex-start"><input type="radio" name="automode" checked=${mode === k} onChange=${() => setMode(k)}/><span><b>${title}</b><div class="dim">${sub}</div></span></label>`;
@@ -162,7 +171,8 @@ function AutoMode({ s, reload, names }) {
     ${opt('klug', 'Klug', 'Ein kleines Sprachmodell liest die Anfrage und schätzt ein, wie schwer sie ist, mit kurzer Begründung. Dauert 1 bis 3 Sekunden. Braucht es länger als 3 Sekunden, entscheidet Melli wie bei „Schnell“.')}
     ${mode === 'klug' ? html`<div class="fgrid" style="margin-top:6px"><label class="field"><span class="fl">Welches Modell entscheidet?</span>
       <select value=${dm} onChange=${(e) => setDm(e.target.value)}><option value="">Automatisch: ein kleines, gerade geladenes Modell auf einer freien Maschine</option>${chat.map((n) => html`<option value=${n} key=${n}>${shortModel(n)}</option>`)}</select>
-      <span class="dim fh">${decider === undefined ? 'Prüfe …' : decider ? html`Gerade würde <b>${shortModel(decider)}</b> entscheiden.` : 'Gerade ist kein passendes Modell geladen. Dann entscheidet Melli wie bei „Schnell“.'} Melli lädt dafür nie ein Modell nach.</span></label></div>` : ''}
+      <span class="dim fh">${decider === undefined ? 'Prüfe …' : decider ? html`Gerade würde <b>${shortModel(decider)}</b> entscheiden.` : 'Gerade ist kein passendes Modell geladen. Dann entscheidet Melli wie bei „Schnell“.'} Ein Chat-Modell lädt Melli dafür nie.</span></label></div>` : ''}
+    <label class="row" style="gap:8px;margin:10px 0 0;align-items:flex-start"><input type="checkbox" checked=${keep} onChange=${(e) => setKeep(e.target.checked)}/><span class="sp" style="min-width:0"><b>Decision-Modell geladen halten</b><div class="dim">Ist ein Decision-Modell installiert (Seite Modelle → Empfehlungen), lädt Melli es selbst, sobald ein Rechner frei ist und es neben den anderen Modellen in den Speicher passt. Sonst würde LM Studio es beim nächsten Chat-Modell wieder hinauswerfen. Melli entlädt dafür nichts.</div></span></label>
     <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div>
     <h4 style="margin:16px 0 6px">Ausprobieren</h4>
     <div class="dim" style="margin-bottom:6px">Schreiben Sie eine Beispiel-Anfrage. Melli zeigt, welches Modell gewählt würde und warum. Es wird nichts gesendet und nichts gemerkt. (Erst speichern, wenn Sie die neue Einstellung testen wollen.)</div>
@@ -170,16 +180,45 @@ function AutoMode({ s, reload, names }) {
     ${res ? html`<div class="card" style="background:var(--bg);margin-top:10px">${res.model ? html`<div><b>${shortModel(res.model)}</b> <span class="dim">· ${res.ms} ms</span></div>` : html`<div><b>Kein Modell verfügbar</b></div>`}<div class="dim">${res.reason}</div></div>` : ''}<//>`;
 }
 
+/* Datenschutz for `auto`: what must never go to a cloud provider. Rules catch the clear cases, a decision model judges the rest; if unsure, local. */
+function Privacy({ reload }) {
+  const [d, setD] = useState(null), [txt, setTxt] = useState(''), [res, setRes] = useState(null), [busy, setBusy] = useState(false);
+  useEffect(() => { api('/api/privacy/categories').then((r) => setD({ ...r, words: r.settings.words.join('\n') })).catch(errMsg); }, []);
+  if (!d) return '';
+  const st = d.settings, set = (k, v) => setD({ ...d, settings: { ...st, [k]: v } });
+  const toggle = (k) => set('categories', st.categories.includes(k) ? st.categories.filter((c) => c !== k) : [...st.categories, k]);
+  const save = async () => {
+    try {
+      await api('/api/settings', { method: 'PUT', body: { privacy: { ...st, words: d.words.split(/[\n,]/).map((w) => w.trim()).filter(Boolean) } } });
+      toast('Gespeichert'); reload();
+    } catch (e) { errMsg(e); }
+  };
+  const tryIt = async () => { setBusy(true); setRes(null); try { setRes(await api('/api/privacy/try', { method: 'POST', body: { text: txt } })); } catch (e) { errMsg(e); } setBusy(false); };
+  return html`<${Section} title="Datenschutz: was bleibt im Haus?" sub="Bevor „auto“ eine Anfrage an einen Cloud-Anbieter (z. B. OpenRouter) gibt, prüft Melli, ob persönliche Daten drin sind. Dann bleibt sie bei Ihren Rechnern, auch wenn das Modell dort schwächer ist. Im Zweifel bleibt sie immer lokal.">
+    <label class="row" style="gap:8px;margin:4px 0 10px;align-items:flex-start"><input type="checkbox" checked=${st.enabled} onChange=${(e) => set('enabled', e.target.checked)}/><span class="sp" style="min-width:0"><b>Prüfung einschalten</b><div class="dim">Ohne Prüfung geht nichts in die Cloud. Freigeben kann nur ein Decision-Modell, die festen Regeln und das Embedding-Modell können nur „privat“ erkennen.</div></span></label>
+    <div class="dim" style="margin-bottom:6px">Was gilt für Sie als privat?</div>
+    ${d.categories.map((c) => html`<label class="row" key=${c.key} style="gap:8px;margin:6px 0;align-items:flex-start"><input type="checkbox" checked=${st.categories.includes(c.key)} onChange=${() => toggle(c.key)}/><span class="sp" style="min-width:0"><b>${c.label}</b><div class="dim">${c.hint}</div></span></label>`)}
+    <label class="field" style="margin-top:10px"><span class="fl">Wörter und Namen, die nie hinausgehen</span>
+      <textarea rows="3" value=${d.words} onInput=${(e) => setD({ ...d, words: e.target.value })} placeholder="ein Eintrag pro Zeile, z. B. Vornamen der Kinder, Straße, Firmenname"></textarea>
+      <span class="dim fh">Kommt eines davon in der Unterhaltung vor, bleibt sie lokal, ohne weitere Prüfung.</span></label>
+    <div class="dim" style="margin-top:8px">Fest eingebaut: Kontonummern (IBAN), Kreditkarten, E-Mail-Adressen, Telefonnummern, Passwörter und Zugangsschlüssel. Alles andere beurteilt ein geladenes Decision-Modell (Seite Modelle → Empfehlungen). Ist keins geladen, bleibt alles lokal.</div>
+    <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div>
+    <h4 style="margin:16px 0 6px">Ausprobieren</h4>
+    <div class="row"><input class="sp" value=${txt} onInput=${(e) => setTxt(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && txt.trim()) tryIt(); }} placeholder="z. B. Mein Sohn hat seit gestern Fieber, was tun?"/><button class="btn" disabled=${busy || !txt.trim()} onClick=${tryIt}><${Icon} name="play"/> ${busy ? 'Prüfe …' : 'Prüfen'}</button></div>
+    ${res ? html`<div class="attn ${res.private ? 'busy' : ''}" style="margin:10px 0 0"><${Icon} name=${res.private ? 'lock' : 'circle-check'} size=${20}/><div class="sp"><b>${res.private ? 'Bleibt im Haus' : 'Dürfte in die Cloud'}</b> <span class="dim">· ${res.ms} ms</span><div class="dim">${res.reason}</div></div></div>` : ''}
+    <div class="dim" style="margin-top:6px">Gespeicherte Einstellungen gelten fürs Ausprobieren. Der Text geht nur an Ihr eigenes Decision-Modell.</div><//>`;
+}
+
 /* Fine-tuning of `auto` and protection against jams: everything here is optional and explained. */
 const FIT = { strikt: { undersize_weight: 5, oversize_weight: 1.5, label: 'Strikt: kleine Aufgaben nur an kleine, schwere nur an große Modelle' }, ausgewogen: { undersize_weight: 3, oversize_weight: 0.8, label: 'Ausgewogen (empfohlen)' }, tempo: { undersize_weight: 1.5, oversize_weight: 0.3, label: 'Tempo zuerst: nimm, was gerade frei ist' } };
 function AutoTuning({ s, reload }) {
-  const o = { max_queue: 2, overflow: true, undersize_weight: 3, oversize_weight: 0.8, perf_aware: true, slow_s: 120, max_fail_rate: 0.5, ...(s.auto_opts || {}) }, lim = s.request_limits || {};
+  const o = { max_queue: 2, overflow: true, load_missing: true, make_room: true, evict_idle_min: 15, allow_external: false, undersize_weight: 3, oversize_weight: 0.8, perf_aware: true, slow_s: 120, max_fail_rate: 0.5, ...(s.auto_opts || {}) }, lim = s.request_limits || {};
   const fitKey = Object.entries(FIT).find(([, v]) => v.undersize_weight === o.undersize_weight)?.[0] || 'ausgewogen';
   const wr = { enabled: false, max_wait_s: 120, ...(s.waitroom || {}) };
-  const [f, setF] = useState({ max_queue: o.max_queue, overflow: o.overflow !== false, fit: fitKey, perf: o.perf_aware !== false, slow_s: o.slow_s, fail_pct: Math.round(o.max_fail_rate * 100), timeout_s: lim.timeout_s || '', cap: lim.max_tokens_cap || '', wr: wr.enabled, wr_s: wr.max_wait_s });
+  const [f, setF] = useState({ max_queue: o.max_queue, overflow: o.overflow !== false, load: o.load_missing !== false, room: o.make_room !== false, idle: o.evict_idle_min, ext: !!o.allow_external, fit: fitKey, perf: o.perf_aware !== false, slow_s: o.slow_s, fail_pct: Math.round(o.max_fail_rate * 100), timeout_s: lim.timeout_s || '', cap: lim.max_tokens_cap || '', wr: wr.enabled, wr_s: wr.max_wait_s });
   const save = async () => {
     try {
-      await api('/api/settings', { method: 'PUT', body: { auto_opts: { max_queue: Math.max(1, +f.max_queue || 2), overflow: f.overflow, perf_aware: f.perf, slow_s: Math.max(10, +f.slow_s || 120), max_fail_rate: Math.min(1, Math.max(0.1, (+f.fail_pct || 50) / 100)), undersize_weight: FIT[f.fit].undersize_weight, oversize_weight: FIT[f.fit].oversize_weight },
+      await api('/api/settings', { method: 'PUT', body: { auto_opts: { max_queue: Math.max(1, +f.max_queue || 2), overflow: f.overflow, load_missing: f.load, make_room: f.room, evict_idle_min: Math.min(240, Math.max(1, +f.idle || 15)), allow_external: f.ext, perf_aware: f.perf, slow_s: Math.max(10, +f.slow_s || 120), max_fail_rate: Math.min(1, Math.max(0.1, (+f.fail_pct || 50) / 100)), undersize_weight: FIT[f.fit].undersize_weight, oversize_weight: FIT[f.fit].oversize_weight },
         request_limits: { timeout_s: +f.timeout_s || null, max_tokens_cap: +f.cap || null }, waitroom: { enabled: f.wr, max_wait_s: Math.min(600, Math.max(10, +f.wr_s || 120)) } } });
       toast('Gespeichert'); reload();
     } catch (e) { errMsg(e); }
@@ -189,6 +228,10 @@ function AutoTuning({ s, reload }) {
       <label class="field"><span class="fl">Ab wie vielen laufenden Anfragen gilt eine Maschine als voll?</span><input type="number" min="1" max="20" value=${f.max_queue} onInput=${(e) => setF({ ...f, max_queue: e.target.value })}/><span class="dim fh">Dann bekommt sie von „auto“ keine weiteren Anfragen, solange ein anderes bereites Modell frei ist.</span></label>
       <label class="field"><span class="fl">Wie wichtig ist die passende Modellgröße?</span><select value=${f.fit} onChange=${(e) => setF({ ...f, fit: e.target.value })}>${Object.entries(FIT).map(([k, v]) => html`<option value=${k} key=${k}>${v.label}</option>`)}</select></label></div>
     <label class="row" style="gap:8px;margin:12px 0"><input type="checkbox" checked=${f.overflow} onChange=${(e) => setF({ ...f, overflow: e.target.checked })}/> <span>Bei Stau auf ein <b>anderes bereites Modell ausweichen</b> <span class="dim">(kann ein kleineres sein: schneller, aber weniger stark. In „Wer stand zur Wahl“ steht immer, warum.)</span></span></label>
+    <label class="row" style="gap:8px;margin:12px 0;align-items:flex-start"><input type="checkbox" checked=${f.load} onChange=${(e) => setF({ ...f, load: e.target.checked })}/> <span>„auto“ darf <b>ein passenderes Modell laden</b>, wenn alle geladenen für die Aufgabe zu klein sind <span class="dim">(nur wenn Melli die Aufgabe eingestuft hat, nur auf einem Rechner, der frei oder im Pool-Modus ist, gerade nichts zu tun hat und genug Speicher frei hat. Die erste Antwort dauert dann länger, im Live-Fluss steht „wird geladen“.)</span></span></label>
+    ${f.load ? html`<label class="row" style="gap:8px;margin:12px 0 12px 24px;align-items:flex-start"><input type="checkbox" checked=${f.room} onChange=${(e) => setF({ ...f, room: e.target.checked })}/> <span>Dafür darf „auto“ <b>andere Modelle entladen</b>, wenn der Speicher sonst nicht reicht <span class="dim">(nie ein Modell, das in letzter Zeit benutzt wurde, etwa von Hermes oder einem Agenten, nie das Embedding-Modell von „Schnell“, das Decision-Modell erst ganz zuletzt. Nur wenn die Größen aller geladenen Modelle bekannt sind. Im Live-Fluss steht, was entladen wurde.)</span></span></label>
+      ${f.room ? html`<div class="fgrid" style="margin-left:24px"><label class="field"><span class="fl">Als „in Benutzung“ gilt ein Modell, das in den letzten … Minuten gefragt wurde</span><input type="number" min="1" max="240" value=${f.idle} onInput=${(e) => setF({ ...f, idle: e.target.value })}/></label></div>` : ''}` : ''}
+    <label class="row" style="gap:8px;margin:12px 0;align-items:flex-start"><input type="checkbox" checked=${f.ext} onChange=${(e) => setF({ ...f, ext: e.target.checked })}/> <span>„auto“ darf auf einen <b>externen Anbieter ausweichen</b>, wenn im Pool gar kein Modell verfügbar ist <span class="dim">(nur Anbieter aus „Externe Anbieter“, der erste alphabetisch. Dann verlassen Daten das Haus. Schlüssel „nur lokal“ und Kinder-Zugänge bleiben immer im Heimnetz. <b>Nur mit geladenem Decision-Modell:</b> es muss jede Anfrage als unbedenklich freigeben, sonst bleibt sie im Haus, siehe „Datenschutz“. Standard: aus.)</span></span></label>
     <label class="row" style="gap:8px;margin:12px 0;align-items:flex-start"><input type="checkbox" checked=${f.wr} onChange=${(e) => setF({ ...f, wr: e.target.checked })}/> <span><b>Wartezimmer</b>: eine Anfrage erst absenden, wenn auf der Maschine ein Platz frei ist <span class="dim">(statt sie bei LM Studio hinten anzustellen). Solange sie wartet, kann sie noch woanders hin, sobald dort etwas frei wird, bei „auto“ auch zu einem anderen geladenen Modell, aber nie zu einem kleineren, als die Aufgabe braucht. Im Live-Fluss steht, wer wartet und wohin es gehen würde. Melli lädt dafür kein Modell.</span></span></label>
     ${f.wr ? html`<div class="fgrid"><label class="field"><span class="fl">Höchstens so lange warten (Sekunden)</span><input type="number" min="10" max="600" value=${f.wr_s} onInput=${(e) => setF({ ...f, wr_s: e.target.value })}/><span class="dim fh">Danach wird die Anfrage trotzdem gesendet und reiht sich bei der Maschine ein. Manche Programme brechen ab, wenn lange nichts zurückkommt, darum nicht zu hoch.</span></label></div>` : ''}
     <label class="row" style="gap:8px;margin:12px 0"><input type="checkbox" checked=${f.perf} onChange=${(e) => setF({ ...f, perf: e.target.checked })}/> <span>Modelle <b>meiden, die oft ausfallen oder sehr lange brauchen</b> <span class="dim">(Melli misst das an den letzten 24 Stunden echter Anfragen, in „Wer stand zur Wahl“ steht, wer übergangen wurde.)</span></span></label>
@@ -298,7 +341,8 @@ function McpServers() {
         <${Field} label="Adresse"><input class="mono" value=${f.url} onInput=${(e) => setF({ ...f, url: e.target.value })} placeholder="http://…"/><//>
         <${Field} label="Art"><select value=${f.transport} onChange=${(e) => setF({ ...f, transport: e.target.value })}><option value="http">HTTP (empfohlen)</option><option value="sse">SSE (älter)</option></select><//>
         <${Field} label="Schlüssel (optional)" hint="Wird als Bearer-Token mitgeschickt."><input type="password" autocomplete="off" value=${f.token} onInput=${(e) => setF({ ...f, token: e.target.value })}/><//></div>
-      <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//></div>`;
+      <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//>
+    <${Skills}/></div>`;
 }
 
 /* ---------------------------------------------------------------- Sprachdienste nur bei Bedarf */

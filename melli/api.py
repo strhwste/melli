@@ -19,12 +19,13 @@ from pydantic import BaseModel
 from . import net, ssh
 from .litellm_sync import Sync, save_secret
 from . import usage, tailscale as ts
+from . import profiles, skills
 
 log = logging.getLogger("melli")
 ph = PasswordHasher()
 SESSION_TTL = 12 * 3600
 PATCHABLE = {"display_name", "priority", "state", "wol_enabled", "auto_wake", "ssh_user", "ssh_port", "mac", "scan_policy",
-             "device_class", "sleep_after_min", "usage_state", "ha_power_entity", "ha_switch_entity", "wake_via", "hardware", "watts_idle", "watts_load"}
+             "device_class", "sleep_after_min", "usage_state", "ha_power_entity", "ha_switch_entity", "wake_via", "hardware", "watts_idle", "watts_load", "mem_gb"}
 
 
 class Login(BaseModel):
@@ -36,7 +37,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
     from .notify import Notifier, EVENTS as notifier_events
     notifier = engine.notifier or Notifier(db)
     engine.notifier = notifier
-    app = FastAPI(title="Melli", version="0.1.0")
+    from . import __version__
+    app = FastAPI(title="Melli", version=__version__)
     import hashlib
 
     class Sessions:
@@ -100,7 +102,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "version": "0.1.0", "scan": engine.scan_stats,
+        from .version import info
+        return {"status": "ok", "version": info()["version"], "build": info(), "scan": engine.scan_stats,
                 "litellm": {"last_ok": sync.last_ok, "error": sync.last_error}}
 
     # ---- devices / proposals ----
@@ -142,6 +145,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
             body["priority"] = max(1, min(10, int(body["priority"])))
         if "wake_via" in body and body["wake_via"] not in ("wol", "plug", "both"):
             raise HTTPException(400, "bad wake_via")
+        if "mem_gb" in body and body["mem_gb"] is not None:
+            body["mem_gb"] = max(0.0, min(2048.0, float(body["mem_gb"]))) or None
         if "sleep_after_min" in body and body["sleep_after_min"] is not None:
             body["sleep_after_min"] = max(0, int(body["sleep_after_min"])) or None
         for k in ("wol_enabled", "auto_wake"):
@@ -258,7 +263,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
-    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    SETTABLE = {"auto_opts", "tool_filter", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "decision_keep", "privacy", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
@@ -629,12 +634,29 @@ def create_app(engine, sync: Sync) -> FastAPI:
     async def device_model_action(did: int, action: str, body: dict):
         """Load or unload one model by hand. A machine that is busy gets a warning first: loading stalls what runs there (409 until confirm=true)."""
         from . import modelctl
-        if action not in ("load", "unload"):
+        if action not in ("load", "unload", "delete"):
             raise HTTPException(404, "unknown action")
         d, e = _model_endpoint(did, body.get("endpoint_id"))
         model = body.get("model") or ""
         if not model:
             raise HTTPException(400, "model fehlt")
+        if action == "delete":                                   # Issue #6: removes the files; the page asks before, and a loaded model is refused
+            if not body.get("confirm"):
+                raise HTTPException(409, f"{model} von {d['display_name']} löschen? Das Modell ist danach weg und müsste neu heruntergeladen werden. Trotzdem fortfahren?")
+            try:
+                ms = {m["id"]: m for m in await modelctl.list_models(engine.http, e["server_type"], e["base_url"])}
+            except Exception:
+                ms = {}
+            if (ms.get(model) or {}).get("loaded"):
+                raise HTTPException(400, f"{model} ist gerade geladen. Erst entladen.")
+            try:
+                await modelctl.delete(engine.http, e["server_type"], e["base_url"], model)
+            except ValueError as ex:
+                raise HTTPException(400, str(ex))
+            except Exception as ex:
+                raise HTTPException(502, f"{d['display_name']}: {ex}")
+            db.log(did, "model_delete", model)
+            return {"ok": True, "model": model, "action": action}
         busy = engine.flow.inflight().get(d["display_name"], 0)
         if busy and not body.get("confirm"):
             verb = "Laden bremst" if action == "load" else "Entladen bricht"
@@ -657,6 +679,127 @@ def create_app(engine, sync: Sync) -> FastAPI:
             pass
         return {"ok": True, "model": model, "action": action, "count": n}
 
+    # ---- Issue #6: stored models, memory per machine, recommendations, downloads ----
+    def _pool_machines():
+        from . import recommend
+        out = []
+        for d in db.q("SELECT * FROM devices WHERE state IN ('active','paused') ORDER BY display_name"):
+            eps = db.q("SELECT * FROM endpoints WHERE device_id=?", (d["id"],))
+            servers = sorted({e["server_type"] for e in eps if e["server_type"] in ("lmstudio", "ollama")})
+            if not servers:
+                continue                                            # a machine without LM Studio/Ollama cannot hold chat models
+            all_servers = sorted({e["server_type"] for e in eps})
+            inv = db.get(f"inventory:{d['id']}") or None
+            out.append({"id": d["id"], "name": d["display_name"], "hardware": d["hardware"] or "", "mem_gb": d["mem_gb"], "servers": servers, "all_servers": all_servers,
+                        "endpoints": {e["server_type"]: e["id"] for e in eps},
+                        "online": any(e["status"] == "online" for e in eps if e["server_type"] in servers),
+                        "budget": recommend.budget(d, inv), "disk_free_gb": (inv or {}).get("disk_free_gb"), "inventory_ts": (inv or {}).get("ts")})
+        return out
+
+    @app.get("/api/models/storage", dependencies=[Depends(authed)])
+    async def models_storage():
+        """What lies on each machine's disk. Machines that are off show what was there the last time they were on."""
+        from . import modelctl, recommend
+        res = []
+        for m in _pool_machines():
+            servers = []
+            for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND server_type IN ('lmstudio','ollama')", (m["id"],)):
+                key = f"storage:{e['id']}"
+                if e["status"] == "online":
+                    try:
+                        ms = await modelctl.list_models(engine.http, e["server_type"], e["base_url"])
+                        ms = [{k: x[k] for k in ("id", "name", "size_gb", "loaded", "kind")} for x in ms]
+                        db.put(key, {"ts": time.time(), "models": ms})
+                        servers.append({"server": e["server_type"], "live": True, "ts": time.time(), "models": ms}); continue
+                    except Exception as ex:
+                        err = f"{type(ex).__name__}"
+                else:
+                    err = ""
+                old = db.get(key) or {}
+                servers.append({"server": e["server_type"], "live": False, "ts": old.get("ts"), "models": old.get("models") or [], "error": err})
+            res.append({**m, "servers": servers, "total_gb": round(sum(recommend.total_gb(s["models"]) for s in servers), 1)})
+        return {"machines": res, "total_gb": round(sum(r["total_gb"] for r in res), 1)}
+
+    @app.get("/api/models/recommend", dependencies=[Depends(authed)])
+    def models_recommend_get():
+        return {"machines": _pool_machines(), "last": db.get("recommend_last") or None}
+
+    @app.post("/api/models/recommend", dependencies=[Depends(authed)])
+    async def models_recommend(body: dict | None = None):
+        """Look on Hugging Face and let a local model of the pool pick per use case (rules if none answers). Takes up to a few minutes."""
+        from . import recommend
+        body = body or {}
+        machines = _pool_machines()
+        if not any(m["budget"]["gb"] for m in machines):
+            raise HTTPException(400, "Für keine Maschine ist der Speicher bekannt. Trag beim Gerät die Hardware oder „Speicher für Modelle“ ein.")
+        await models_storage()                                       # fresh disk state of the machines that are on
+        stored: dict = {}
+        for m in machines:
+            for e in db.q("SELECT * FROM endpoints WHERE device_id=?", (m["id"],)):
+                if e["server_type"] in ("lmstudio", "ollama"):
+                    stored.setdefault(m["id"], []).extend({**x, "server": e["server_type"]} for x in ((db.get(f"storage:{e['id']}") or {}).get("models") or []))
+                elif e["server_type"] == "whisper":
+                    stored.setdefault(m["id"], []).extend({"id": r["model_id"], "server": "whisper", "size_gb": 0} for r in db.q("SELECT model_id FROM offers WHERE endpoint_id=?", (e["id"],)))
+        used = {(r["device"], r["model_served"]): r["n"] for r in db.q("SELECT device, model_served, COUNT(*) n FROM calls WHERE ts>? GROUP BY device, model_served", (time.time() - 30 * 86400,))}
+        try:
+            speech_bases = {m["id"]: e["base_url"] for m in machines for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND server_type='whisper' AND status='online'", (m["id"],))}
+            out = await recommend.recommend(engine, machines, stored, used, use_llm=body.get("llm", True), force=bool(body.get("refresh")), speech_bases=speech_bases)
+        except RuntimeError as ex:
+            raise HTTPException(502, str(ex))
+        db.put("recommend_last", out)
+        return {"machines": machines, "last": out}
+
+    @app.get("/api/models/downloads", dependencies=[Depends(authed)])
+    async def model_downloads():
+        from . import downloads
+        return await downloads.refresh(engine)
+
+    @app.post("/api/devices/{did}/download", dependencies=[Depends(authed)])
+    async def model_download(did: int, body: dict):
+        """Fetch one recommended model onto a machine. Only on a click; a busy machine or too little free disk asks first (409 until confirm=true)."""
+        from . import downloads, recommend
+        repo, quant = str(body.get("repo") or ""), str(body.get("quant") or recommend.QUANT)
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not re.fullmatch(r"[\w.-]+", quant):
+            raise HTTPException(400, "repo fehlt oder ist ungültig")
+        last = db.get("recommend_last") or {}
+        offered = {(m.get("speech") or {}).get("recommended", {}).get("id") for m in (last.get("machines") or []) if m.get("id") == did}
+        speech = repo in recommend.WHISPER_IDS or repo in offered
+        if repo not in (last.get("models") or {}) and not speech:
+            raise HTTPException(400, "nur Modelle aus der Empfehlungsliste")
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d:
+            raise HTTPException(404, "device not found")
+        types = ("whisper",) if speech else ("lmstudio", "ollama")
+        es = [e for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND status='online'", (did,)) if e["server_type"] in types]
+        want = body.get("endpoint_id") or body.get("server")
+        e = next((x for x in es if x["id"] == body.get("endpoint_id") or x["server_type"] == body.get("server")), None) if want else (es[0] if es else None)
+        if not e:
+            name = {"lmstudio": "LM Studio", "ollama": "Ollama", "whisper": "Whisper"}.get(str(body.get("server")), "")
+            if speech and not name:
+                raise HTTPException(400, f"Auf {d['display_name']} läuft kein Whisper-Server (oder der Rechner ist aus).")
+            raise HTTPException(400, f"{name} auf {d['display_name']} läuft gerade nicht." if name else f"{d['display_name']} ist aus oder hat kein LM Studio/Ollama. Erst einschalten.")
+        if not speech and (last["models"][repo] or {}).get("decision") and e["server_type"] != "lmstudio":
+            raise HTTPException(400, "Decision-Modelle laufen nur in LM Studio (/v1/systemone).")
+        if downloads.running_on(did, repo):
+            raise HTTPException(409, "Läuft schon.")
+        size = next((w["size_gb"] for w in recommend.WHISPER if w["id"] == repo), None) if speech else (last["models"][repo] or {}).get("size_gb")
+        if not body.get("confirm"):
+            inv = db.get(f"inventory:{did}") or {}
+            warn = []
+            if size and inv.get("disk_free_gb") is not None and inv["disk_free_gb"] < size * 1.1:
+                warn.append(f"Laut letzter Bestandsaufnahme sind nur {inv['disk_free_gb']} GB frei, das Modell braucht ca. {size:g} GB.")
+            busy = engine.flow.inflight().get(d["display_name"], 0)
+            if busy:
+                warn.append(f"Auf {d['display_name']} laufen gerade {busy} Anfragen; der Download kann sie bremsen.")
+            if warn:
+                raise HTTPException(409, " ".join(warn) + " Trotzdem herunterladen?")
+        try:
+            return await downloads.start(engine, d, e, repo, quant, size)
+        except (ValueError, RuntimeError) as ex:
+            raise HTTPException(502, f"{d['display_name']}: {ex}")
+        except Exception as ex:
+            raise HTTPException(502, f"{d['display_name']}: {type(ex).__name__}: {ex}")
+
     @app.post("/api/devices/{did}/inventory", dependencies=[Depends(authed)])
     async def inventory(did: int):
         from . import inventory as inv
@@ -672,7 +815,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
         except Exception as ex:
             raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
         db.log(did, "inventory")
-        return inv.parse(res["stdout"])
+        out = inv.parse(res["stdout"])
+        db.put(f"inventory:{did}", {k: out.get(k) for k in ("mem_total_mb", "disk_total_gb", "disk_free_gb", "gpu", "gpus", "cpu")} | {"ts": time.time()})   # Issue #6: memory and free disk for the Models page
+        return out
 
     # ---- F17 batch jobs ----
     @app.post("/api/jobs", dependencies=[Depends(authed)])
@@ -729,6 +874,20 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, "Bitte einen Text eingeben")
         return await auto.decide(engine, {"messages": [{"role": "user", "content": text[:8000]}]}, dry=True)
 
+    @app.post("/api/privacy/try", dependencies=[Depends(authed)])
+    async def privacy_try(body: dict):
+        """Would this text stay in the house? Rules first, then a loaded decision model. Sends the text nowhere else."""
+        from . import privacy
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "Bitte einen Text eingeben")
+        return await privacy.check(engine, {"messages": [{"role": "user", "content": text[:20000]}]})
+
+    @app.get("/api/privacy/categories", dependencies=[Depends(authed)])
+    async def privacy_categories():
+        from . import privacy
+        return {"categories": [{"key": k, "label": v[0], "hint": v[1]} for k, v in privacy.CATEGORIES.items()], "settings": privacy.settings(engine)}
+
     @app.post("/internal/decide", dependencies=[Depends(internal)])
     async def internal_decide(body: dict):
         from . import auto
@@ -737,6 +896,19 @@ def create_app(engine, sync: Sync) -> FastAPI:
             a = db.one("SELECT models FROM aliases WHERE name=?", (body["alias"],))
             cands = json.loads(a["models"]) if a else None
         return await auto.decide(engine, body, dry=bool(body.get("dry")), candidates=cands)
+
+    @app.post("/internal/toolfilter", dependencies=[Depends(internal)])
+    async def internal_toolfilter(body: dict):
+        """#5: which of the request's tools fit the question (keys with the tool filter on). No embedding model -> keep all."""
+        from . import toolfilter
+        tools = body.get("tools") or []
+        emb = engine.s("decision_embedding")
+        if not emb or not emb.get("model") or not emb.get("base_url"):
+            return {"keep": list(range(len(tools))), "of": len(tools), "note": "kein Embedding-Modell eingestellt"}
+        try:
+            return await toolfilter.select(engine.http, emb, str(body.get("query") or ""), tools, int(toolfilter.opts(engine)["top_k"]), body.get("used") or [])
+        except Exception as ex:
+            return {"keep": list(range(len(tools))), "of": len(tools), "note": f"Embedding nicht erreichbar ({type(ex).__name__})"}
 
     @app.post("/internal/admit", dependencies=[Depends(internal)])
     async def internal_admit(body: dict):          # async on purpose: runs on the event loop, one at a time, so no two admits hand out the same slot
@@ -758,6 +930,11 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if body.get("kind") == "end":
             engine.ondemand.end(str(body.get("id") or ""))
             engine.report_result(body.get("device", ""), body.get("model", ""), bool(body.get("ok")), body.get("error", ""))
+            if not body.get("ok") and "failed to load" in str(body.get("error") or "").lower() and body.get("device") and engine.s("load_retry", True) is not False:
+                import asyncio
+                from . import auto
+                t = asyncio.create_task(auto.retry_small_context(engine, body["device"], body.get("model", "")))   # in the background: the request has already failed over
+                auto._BG_TASKS.add(t); t.add_done_callback(auto._BG_TASKS.discard)
             r = engine.flow.reqs.get(body["id"])
             if r:
                 try:
@@ -854,12 +1031,14 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.post("/api/keys", dependencies=[Depends(authed)])
     async def make_key(body: dict):
-        """Per-client key (N5); local_only keys never leave the home network (F9.6)."""
-        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(),
-                                 json={"key_alias": body.get("alias", "client"), "metadata": {"local_only": bool(body.get("local_only"))}})
+        """Per-client key (N5); local_only keys never leave the home network (F9.6). profile "kind": a child's key (#5, profiles.py)."""
+        kb = profiles.key_body(body)
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json=kb)
         if r.status_code >= 300:
             raise HTTPException(502, r.text[:200])
-        return {"key": r.json()["key"], "local_only": bool(body.get("local_only"))}
+        if kb["metadata"].get("profile"):
+            db.log(None, "key-made", f"{kb['key_alias']} ({kb['metadata']['profile']})")
+        return {"key": r.json()["key"], "local_only": bool(kb["metadata"].get("local_only")), **profiles.describe(kb["metadata"])}
 
     # ---- MCP gateway (LiteLLM's built-in one; Melli only manages the list) ----
     import re as _re
@@ -878,6 +1057,10 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.get("/api/mcp", dependencies=[Depends(authed)])
     async def mcp_list(request: Request):
+        try:
+            await app.state.ensure_access()        # #5: servers move from allow_all_keys to the group "melli-alle" (once)
+        except Exception:
+            pass
         servers = await _mcp("GET", "/v1/mcp/server")
         try:
             health = {h["server_id"]: h.get("status") for h in await _mcp("GET", "/v1/mcp/server/health")}
@@ -902,7 +1085,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
         {"key": "time", "name": "Uhrzeit und Zeitzonen", "port": 9201, "pip": "mcp-server-time", "cmd": "mcp-server-time --local-timezone=Europe/Berlin",
          "text": "Aktuelle Uhrzeit und Umrechnung zwischen Zeitzonen. Modelle wissen sonst nicht, wie spät es ist."},
         {"key": "fetch", "name": "Webseiten lesen", "port": 9202, "pip": "mcp-server-fetch", "cmd": "mcp-server-fetch",
-         "text": "Holt eine Webseite und gibt den Text an das Modell. Die Anfrage geht von diesem Rechner ins Internet."}]
+         "text": "Holt eine Webseite und gibt den Text an das Modell. Die Anfrage geht von diesem Rechner ins Internet."},
+        {"key": "searxng", "name": "Websuche (eigene Suchmaschine)", "port": 9211, "special": "searxng",
+         "text": "Startet SearXNG, eine eigene Suchmaschine, dazu das Werkzeug „Websuche“ für alle Tools und die Suche von LiteLLM (/v1/search). Die Suchbegriffe gehen von diesem Rechner an Suchmaschinen wie DuckDuckGo, ohne Konto und ohne Werbeprofil."}]
 
     def _launched() -> dict:
         return db.get("mcp_launched", {}) or {}
@@ -920,7 +1105,6 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"entries": [{**{k: v for k, v in c.items() if k not in ("pip", "cmd")}, "running": next((r for r in run.values() if r.get("key") == c["key"]), None) is not None} for c in MCP_CATALOG],
                 "hosts": hosts, "ideas": [
                     {"name": "Home Assistant", "text": "Geräte und Szenen steuern: oben unter „Server hinzufügen“ (braucht einen Zugriffstoken)."},
-                    {"name": "SearXNG", "text": "Websuche über deine eigene Suchmaschine. Dafür gibt es MCP-Wrapper aus der Community, die du wie „Eigener MCP-Server“ eintragen kannst."},
                     {"name": "Context7 (Fremddienst)", "text": "Aktuelle Programmierdokumentation. Läuft bei einem Anbieter im Internet, deine Suchbegriffe verlassen also dein Netz."}]}
 
     @app.post("/api/mcp/launch", dependencies=[Depends(authed)])
@@ -933,6 +1117,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, "Maschine mit SSH-Zugang wählen")
         if any(r.get("key") == c["key"] for r in _launched().values()):
             raise HTTPException(409, "läuft schon")
+        if c.get("special") == "searxng":
+            return await _launch_searxng(d)
         name = "melli-mcp-" + c["key"]
         host = d["last_ip"]
         cmd = (f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped -p {c['port']}:8080 --memory 300m python:3.12-slim "
@@ -947,10 +1133,44 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
         if res["exit"] != 0:
             raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-200:])
-        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": c["key"], "alias": c["key"], "transport": "http", "url": f"http://{host}:{c['port']}/mcp", "auth_type": "none", "allow_all_keys": True, "description": c["text"]})
+        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": c["key"], "alias": c["key"], "transport": "http", "url": f"http://{host}:{c['port']}/mcp", "auth_type": "none", **profiles.SERVER_OPEN, "description": c["text"]})
         run = _launched(); run[sv["server_id"]] = {"key": c["key"], "device_id": d["id"], "container": name}; db.put("mcp_launched", run)
         db.log(d["id"], "mcp-started", c["key"])
         return {"id": sv["server_id"], "note": "Der Server braucht etwa eine halbe Minute zum Starten, dann steht er als erreichbar da."}
+
+    async def _docker(d, cmd: str, timeout: int):
+        try:
+            res = await ssh.run(cfg, d, cmd, timeout=timeout)
+        except PermissionError as ex:
+            raise HTTPException(409, str(ex))
+        except OSError as ex:
+            raise HTTPException(502, f"{d['display_name']}: SSH nicht erreichbar ({type(ex).__name__}). Dort ist SSH nicht eingerichtet oder der Rechner ist aus. Wähle den Pool-Rechner oder richte SSH ein.")
+        except Exception as ex:
+            raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
+        if res["exit"] != 0:
+            raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-200:])
+        return res
+
+    async def _launch_searxng(d):
+        """#5: SearXNG + MCP wrapper + LiteLLM search tool, see searxng.py. Checked with a real JSON search before anything is registered."""
+        from . import searxng as sx
+        host = d["last_ip"]
+        await _docker(d, sx.start_cmd(), 300)
+        ok, why = await sx.ready(engine.http, host)
+        if not ok:
+            raise HTTPException(502, f"SearXNG wurde gestartet, beantwortet aber keine Suche: {why}. Container „{sx.CONTAINER}“ auf {d['display_name']} ansehen.")
+        await _docker(d, _container_cmd(sx.MCP_CONTAINER, sx.MCP_PORT, host, "npm", ["npx", "-y", sx.MCP_PACKAGE], {"SEARXNG_URL": sx.base_url(host)}), 300)
+        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": "searxng", "alias": "searxng", "transport": "http", "url": f"http://{host}:{sx.MCP_PORT}/mcp", "auth_type": "none",
+                                                         **profiles.SERVER_OPEN, "description": "Websuche über die eigene Suchmaschine (SearXNG)"})
+        tool_id, extra = None, ""
+        try:
+            tool_id = (await _mcp("POST", "/search_tools", json=sx.search_tool_spec(host))).get("search_tool_id")
+        except HTTPException:
+            extra = " Die Suche über /v1/search kennt diese LiteLLM-Version noch nicht, das Werkzeug „Websuche“ geht trotzdem."
+        run = _launched(); run[sv["server_id"]] = {"key": "searxng", "device_id": d["id"], "container": f"{sx.MCP_CONTAINER} {sx.CONTAINER}", "port": sx.MCP_PORT, "search_tool_id": tool_id}
+        db.put("mcp_launched", run)
+        db.log(d["id"], "mcp-started", "searxng")
+        return {"id": sv["server_id"], "note": "Suchmaschine läuft. Das Werkzeug „Websuche“ startet noch (beim ersten Mal 1–2 Minuten)." + extra}
 
     # ---- search the official MCP registry and install from it ----
     REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
@@ -1042,7 +1262,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
         if res["exit"] != 0:
             raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-200:])
-        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": name, "alias": name, "transport": "http", "url": f"http://{d['last_ip']}:{port}/mcp", "auth_type": "none", "allow_all_keys": True, "description": str(body.get("description", ""))[:300]})
+        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": name, "alias": name, "transport": "http", "url": f"http://{d['last_ip']}:{port}/mcp", "auth_type": "none", **profiles.SERVER_OPEN, "description": str(body.get("description", ""))[:300]})
         run[sv["server_id"]] = {"key": name, "device_id": d["id"], "container": cname, "port": port}; db.put("mcp_launched", run)
         db.log(d["id"], "mcp-started", name)
         return {"id": sv["server_id"], "note": "Der Server startet gerade (bis zu 1–2 Minuten beim ersten Mal) und steht dann als erreichbar da."}
@@ -1070,7 +1290,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, "Adresse muss mit http:// oder https:// beginnen")
         if body.get("transport", "http") not in ("http", "sse"):
             raise HTTPException(400, "Art: http oder sse")
-        out = {"transport": body.get("transport", "http"), "allow_all_keys": True}
+        out = {"transport": body.get("transport", "http"), **profiles.SERVER_OPEN}
         if name: out.update(server_name=name, alias=name)
         if url: out["url"] = url
         tok = body.get("token")
@@ -1106,6 +1326,11 @@ def create_app(engine, sync: Sync) -> FastAPI:
     async def mcp_delete(sid: str):
         await _mcp("DELETE", f"/v1/mcp/server/{sid}")
         run = _launched(); info = run.pop(sid, None)
+        if info and info.get("search_tool_id"):
+            try:
+                await _mcp("DELETE", f"/search_tools/{info['search_tool_id']}")
+            except HTTPException:
+                pass
         if info:                                              # started by Melli: stop its container too
             d = db.one("SELECT * FROM devices WHERE id=?", (info["device_id"],))
             try:
@@ -1172,7 +1397,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, "Benutzername: nur Buchstaben, Ziffern, Punkt, Strich")
         if len(pw) < 10 or any(c in pw for c in "\n\r\0"):
             raise HTTPException(400, "Passwort: mindestens 10 Zeichen")
-        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": "hermes", "metadata": {"created_by": "melli", "hermes": True}})
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": "hermes", "metadata": {"created_by": "melli", "hermes": True}, "object_permission": dict(profiles.FULL)})
         if r.status_code >= 300:
             raise HTTPException(502, "LiteLLM: " + r.text[:150])
         key, api_key = r.json()["key"], secrets.token_hex(24)
@@ -1391,7 +1616,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         for k in await litellm_keys():
             md = k.get("metadata") or {}
             out.append({"id": k["token"], "alias": k.get("key_alias") or "", "token": k.get("key_name") or "", "local_only": bool(md.get("local_only")), "partner": bool(md.get("partner")),
-                        "default": k.get("key_alias") == DEFAULT_ALIAS, "created": k.get("created_at"), "spend": k.get("spend") or 0})
+                        "default": k.get("key_alias") == DEFAULT_ALIAS, "created": k.get("created_at"), "spend": k.get("spend") or 0, **profiles.describe(md)})
         return sorted(out, key=lambda k: (not k["default"], k["alias"]))
 
     @app.delete("/api/keys/{token}", dependencies=[Depends(authed)])
@@ -1412,7 +1637,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     async def rotate_default_key():
         """New key first, then the old one is removed: there is never a moment without a valid default key."""
         old = next((k for k in await litellm_keys() if k.get("key_alias") == DEFAULT_ALIAS), None)
-        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": DEFAULT_ALIAS + "-new", "metadata": {"created_by": "melli"}})
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": DEFAULT_ALIAS + "-new", "metadata": {"created_by": "melli"}, "object_permission": dict(profiles.FULL)})
         if r.status_code >= 300:
             raise HTTPException(502, r.text[:150])
         new = r.json()["key"]
@@ -1599,6 +1824,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
     # ---- Melli as an MCP server (/mcp, registered in LiteLLM's gateway by the switch in the settings) ----
     import httpx as _httpx
     from . import mcp_server
+    profiles.mount(app, db, sync, cfg, authed)
+    skills.mount(app, db, sync, cfg, authed)
 
     async def _self_call(method: str, path: str, body=None):
         """Run one web UI route in-process with a short-lived session: the MCP tools get exactly the UI's checks."""

@@ -50,12 +50,15 @@ async def post_flow(payload):
         pass
 
 
+LOAD_EXTRA_S = 180              # `auto` picked a model that is loaded first: the configured maximum wait must not end the request during the load
+
+
 def apply_limits(data, r):
     """Optional protection against runaway requests (set in the UI): a maximum wait per request and a cap on the answer length."""
     lim = (r or {}).get("limits") or {}
     try:
         if lim.get("timeout_s"):
-            data["timeout"] = float(lim["timeout_s"])
+            data["timeout"] = float(lim["timeout_s"]) + (LOAD_EXTRA_S if (data.get("metadata") or {}).get("melli_loading") else 0)
         cap = int(lim.get("max_tokens_cap") or 0)
         if cap:
             mt = data.get("max_tokens") or data.get("max_completion_tokens") or 0
@@ -86,6 +89,90 @@ def client_identity(data, user_api_key_dict):
             "key_alias": getattr(user_api_key_dict, "key_alias", None) or getattr(user_api_key_dict, "user_id", None) or "",
             "tools": bool(data.get("tools")), "max_tokens": data.get("max_tokens") or data.get("max_completion_tokens") or 0,
             "msgs": len(data.get("messages") or []), "chars": sum(len(str(m.get("content", ""))) for m in (data.get("messages") or []) if isinstance(m, dict))}
+
+
+def apply_profile(data, meta, call_type):
+    """Access profiles (#5, melli/profiles.py): the key's guardrails go into the request (LiteLLM runs request guardrails without a licence,
+    key-bound ones only with one), and a child's key gets its short system note in front of the conversation."""
+    guards = [g for g in (meta.get("melli_guardrails") or []) if isinstance(g, str) and g]
+    if guards:
+        have = data.get("guardrails") if isinstance(data.get("guardrails"), list) else []
+        data["guardrails"] = list(have) + [g for g in guards if g not in have]
+    hint = meta.get("melli_hint")
+    if not hint or not isinstance(hint, str):
+        return data
+    if call_type == "anthropic_messages":
+        s = data.get("system")
+        data["system"] = ([{"type": "text", "text": hint}] + s) if isinstance(s, list) else (hint + ("\n\n" + s if s else ""))
+    elif call_type in ("responses", "aresponses"):
+        ins = data.get("instructions")
+        data["instructions"] = hint + ("\n\n" + ins if ins else "")
+    elif isinstance(data.get("messages"), list):
+        msgs = data["messages"]
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
+            msgs[0] = {**msgs[0], "content": hint + "\n\n" + msgs[0]["content"]}
+        else:
+            msgs.insert(0, {"role": "system", "content": hint})
+    return data
+
+
+def tool_name(t):
+    """name and description of a tool in the OpenAI, Responses or Anthropic shape"""
+    if not isinstance(t, dict):
+        return "", ""
+    f = t.get("function") if isinstance(t.get("function"), dict) else t
+    return str(f.get("name") or ""), str(f.get("description") or "")
+
+
+def last_user_text(data):
+    for m in reversed(data.get("messages") or data.get("input") or []) if isinstance(data.get("messages") or data.get("input"), list) else []:
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                return c
+            if isinstance(c, list):
+                return " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") in ("text", "input_text"))
+    return ""
+
+
+def used_tools(data):
+    """tools the conversation already called: they must stay, or a multi-step task breaks halfway"""
+    out = set()
+    for m in data.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        for tc in m.get("tool_calls") or []:
+            out.add(((tc or {}).get("function") or {}).get("name", ""))
+        if isinstance(m.get("content"), list):
+            out.update(p.get("name", "") for p in m["content"] if isinstance(p, dict) and p.get("type") == "tool_use")
+    out.discard("")
+    return sorted(out)
+
+
+TOOLFILTER_MIN = 13          # below this many tools there is nothing worth filtering
+
+
+async def filter_tools(data):
+    """Tool filter (#5, melli/toolfilter.py): only the tools that fit the question go to the model. Control unreachable -> all tools."""
+    tools = data.get("tools")
+    if not isinstance(tools, list) or len(tools) < TOOLFILTER_MIN:
+        return data
+    try:
+        body = {"query": last_user_text(data), "tools": [dict(zip(("name", "description"), tool_name(t))) for t in tools], "used": used_tools(data)}
+        async with httpx.AsyncClient(timeout=4) as c:
+            r = await c.post(f"{CP}/internal/toolfilter", content=json.dumps(body), headers={**H, "content-type": "application/json"})
+        keep = r.json().get("keep") if r.status_code == 200 else None
+        if keep and len(keep) < len(tools):
+            data["tools"] = [tools[i] for i in keep if 0 <= i < len(tools)]
+            data.setdefault("metadata", {})["melli_toolnote"] = f"Werkzeuge vorgefiltert: {len(data['tools'])} von {len(tools)}"
+    except Exception as ex:
+        print(f"[melli-hook] tool filter failed: {type(ex).__name__}: {ex}", flush=True)
+    return data
+
+
+def local_key(meta, hops=0):
+    """may `auto` pick an external provider for this key? Not for "nur lokal" keys (children's keys included), partners or forwarded requests."""
+    return bool(meta.get("local_only") or meta.get("partner") or meta.get("profile") == "kind" or hops)
 
 
 MEDIA_CALLS = {"transcription", "atranscription", "speech", "aspeech", "image_generation", "aimage_generation"}
@@ -257,7 +344,7 @@ class MelliHandler(CustomLogger):
             asyncio.create_task(post_flow({"kind": "dispatch", "id": cid, "device": info.get("device") or info.get("partner") or ("extern" if info.get("external") else ""),
                                            "loaded": bool(info.get("loaded")), "deployment": did, "served": kwargs.get("model", ""), "external": bool(info.get("external")),
                                            "reason": "Modell geladen" if info.get("loaded") else "Modell verfügbar",
-                                           "decision": md.get("melli_reason", ""), "why": WHY.pop(did, "") + (" · Auswahl: " + md["melli_detail"] if md.get("melli_detail") else "")}))
+                                           "decision": " · ".join(x for x in (md.get("melli_reason", ""), md.get("melli_toolnote", "")) if x), "why": WHY.pop(did, "") + (" · Auswahl: " + md["melli_detail"] if md.get("melli_detail") else "")}))
         except Exception as ex:
             print(f"[melli-hook] dispatch failed: {type(ex).__name__}: {ex}", flush=True)
 
@@ -350,6 +437,10 @@ class MelliHandler(CustomLogger):
         # F16: requests that arrive from a partner (key metadata) or carry hops are pinned to local devices, never forwarded again
         import time as _t
         meta = (getattr(user_api_key_dict, "metadata", None) or {})
+        if call_type not in ("embeddings", "aembedding"):
+            apply_profile(data, meta, call_type)
+            if meta.get("melli_toolfilter"):
+                await filter_tools(data)
         hdrs = {k.lower(): v for k, v in ((data.get("proxy_server_request") or {}).get("headers") or {}).items()}
         try:
             hops = int(hdrs.get("x-melli-hops", 0))
@@ -364,12 +455,12 @@ class MelliHandler(CustomLogger):
                 data["model"] = model = "local/" + model
         if model == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
             try:
-                payload = {k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}
+                payload = {**{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}, "local_only": local_key(meta, hops)}
                 async with httpx.AsyncClient(timeout=5) as c:
                     d = (await c.post(f"{CP}/internal/decide", content=json.dumps(payload, default=str), headers={**H, "content-type": "application/json"})).json()
                 if d.get("model"):
                     data["model"] = model = d["model"]
-                    data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=d.get("cat"))       # the waiting room may switch it, never to a smaller class
+                    data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=d.get("cat"), melli_loading=bool(d.get("loading")))       # the waiting room may switch it, never to a smaller class
                     if d.get("fallbacks"):
                         data["fallbacks"] = list(d["fallbacks"])          # LiteLLM tries these next if the chosen model fails
                     data.setdefault("metadata", {})["melli_reason"] = d.get("reason", ""); data["metadata"]["melli_detail"] = d.get("detail", "")
@@ -388,11 +479,12 @@ class MelliHandler(CustomLogger):
                     raise HTTPException(status_code=413, detail=f"Anfrage braucht ca. {cs['need']} Token Kontext, verfügbar sind {cs['have']}{extra}.")
                 apply_limits(data, r)
                 if r.get("alias_strategy") == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
-                    dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
+                    dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, "local_only": local_key(meta, hops), **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
                     if dd.get("model"):
-                        data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=model)
+                        data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=model, melli_loading=bool(dd.get("loading")))
                         data["model"] = dd["model"]
                         data.setdefault("metadata", {})["melli_reason"] = dd.get("reason", ""); data["metadata"]["melli_detail"] = dd.get("detail", "")
+                        apply_limits(data, r)                  # again: a model that is loaded first gets more time
                         if dd.get("fallbacks"):
                             data["fallbacks"] = list(dd["fallbacks"])
                         return data

@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, Icon, api, toast, copy, shortModel, clientLabel, deviceKind, deviceState, fmtTime } from './core.js';
 import { Flow } from './flow.js';
-import { OpenRouter } from './openrouter.js';
 import { DeviceHardware, DeviceInventory, DeviceSetup, DeviceModels } from './device.js';
 import { SshGuide } from './access.js';
 
@@ -74,7 +73,19 @@ export function Overview({ devices, proposals, flow, requests, client, reload, o
 
     <div class="only-desktop"><h2>Tools verbinden</h2><${Connect} client=${client}/></div>
     <div class="only-mobile" style="margin-top:20px"><a class="btn" style="width:100%;justify-content:center" href="#settings/general" onClick=${() => setTimeout(() => location.reload(), 0)}><${Icon} name="plug" size=${16}/> Tools und Handy verbinden</a></div>
+    <${Version}/>
   </div>`;
+}
+
+/* Which Melli runs: release number, then the exact change it was built from (date and title of the last change, link to GitHub). */
+export function Version() {
+  const [b, setB] = useState(null);
+  useEffect(() => { api('/api/health').then((h) => setB(h.build || { version: h.version })).catch(() => {}); }, []);
+  if (!b) return '';
+  const when = b.date ? new Date(b.date).toLocaleString('de-DE', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
+  return html`<div class="dim" style="margin-top:28px;font-size:13px;text-align:center;line-height:1.6">
+    Melli ${b.version}${b.commit ? html` · Stand ${when} · <a href=${b.url} target="_blank" rel="noopener" class="mono" title="Diese Änderung auf GitHub ansehen">${b.commit}</a>` : ''}
+    ${b.subject ? html`<div>Letzte Änderung: „${b.subject}“</div>` : ''}</div>`;
 }
 
 function Connect({ client }) {
@@ -202,11 +213,4 @@ export function DeviceDetail({ device: d, actions, back, reload }) {
 }
 
 /* ---------------------------------------------------------------- Modelle */
-export function Models({ models }) {
-  return html`<div><div class="page-h"><h1>Modelle</h1><span class="sp dim">${models.length} im Pool</span></div>
-    <div class="card"><div class="log">${models.map((m) => html`<div class="li" key=${m.model} style="flex-wrap:wrap">
-      <div class="sp" style="min-width:200px"><b>${shortModel(m.model)}</b><div class="dim mono" style="font-size:11px">${m.model}</div></div>
-      <div>${m.devices.map((d) => html`<span key=${d.device} class=${'pill ' + (d.status !== 'online' ? 'bad' : d.loaded ? 'ok' : '')} style="margin-left:6px"><span class=${'dot ' + (d.status !== 'online' ? 'off' : d.loaded ? 'ok' : '')}></span>${d.device}${d.status !== 'online' ? ' · aus' : d.loaded ? ' · geladen' : ' · verfügbar'}</span>`)}</div></div>`)}
-      ${models.length ? '' : html`<div class="empty">Noch keine Modelle. Nimm eine Maschine in den Pool auf.</div>`}</div></div>
-    <h2>Lokal oder OpenRouter?</h2><${OpenRouter}/></div>`;
-}
+export { Models } from './models.js';

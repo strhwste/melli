@@ -10,6 +10,7 @@ class Model:
     context_length: int | None = None
     loaded_context: int | None = None
     size_bytes: int | None = None
+    kind: str = ""                 # "decision" for LM Studio decision models (/v1/systemone): they cannot chat
 
 
 @dataclass
@@ -48,6 +49,12 @@ class ServerPlugin:
         return r.status_code == 200
 
 
+def lms_kind(t) -> str:
+    """LM Studio model type -> our kind. Decision models answer typed questions (/v1/systemone) and must never get chat requests."""
+    t = str(t or "").lower()
+    return "decision" if "decision" in t or "systemone" in t else ""
+
+
 class LMStudio(ServerPlugin):
     type, default_port = "lmstudio", 1234
 
@@ -59,13 +66,18 @@ class LMStudio(ServerPlugin):
     async def list_models(self, c, base):
         r = await c.get(f"{base}/api/v0/models")
         r.raise_for_status()
+        real = {}
+        try:                                       # newer LM Studio: the real file size (the name-based guess missed e.g. a 1-bit 27B, live)
+            v1 = await c.get(f"{base}/api/v1/models")
+            if v1.status_code == 200:
+                real = {m.get("key"): m.get("size_bytes") for m in v1.json().get("models", []) if m.get("key") and m.get("size_bytes")}
+        except Exception:
+            pass
         out = []
         for m in r.json().get("data", []):
-            if m.get("type") in ("embeddings",) and False:
-                continue
-            out.append(Model(m["id"], loaded=m.get("state") == "loaded", size_bytes=estimate_size(m["id"], m.get("quantization")),
+            out.append(Model(m["id"], loaded=m.get("state") == "loaded", size_bytes=real.get(m["id"]) or estimate_size(m["id"], m.get("quantization")),
                              context_length=m.get("max_context_length"),
-                             loaded_context=m.get("loaded_context_length")))
+                             loaded_context=m.get("loaded_context_length"), kind=lms_kind(m.get("type"))))
         return out
 
 

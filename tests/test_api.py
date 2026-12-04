@@ -253,11 +253,11 @@ class T6(unittest.TestCase):
 class T7(unittest.TestCase):
     def pool(self, e, db):
         out = {}
-        for i, (name, loaded, prio, ctx) in enumerate([("big-27b", 0, 9, 262144), ("small-0.8b", 1, 3, 8192)]):
+        for i, (name, loaded, prio, ctx, size) in enumerate([("big-27b", 0, 9, 262144, 8e9), ("small-0.8b", 1, 3, 8192, 1e9)]):
             d, _ = e.device_for(f"10.0.0.{i+5}", f"dc:a6:32:aa:bb:0{i}")
             db.update("devices", "id", d["id"], state="active", priority=prio, display_name=f"d{i}")
             eid = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], "lmstudio", 1234, "http://x", "online"))
-            db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context) VALUES(?,?,?,?,?)", (eid, name, loaded, ctx, ctx if loaded else None))
+            db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context,size_bytes) VALUES(?,?,?,?,?,?)", (eid, name, loaded, ctx, ctx if loaded else None, int(size)))
 
     def test_t23_rules_sticky_and_fallback(self):
         import asyncio
@@ -272,6 +272,107 @@ class T7(unittest.TestCase):
         db.put("decision_model", None)
         r2 = asyncio.run(auto.decide(e, {"messages": short["messages"] + [{"role": "assistant", "content": "hi"}, {"role": "user", "content": "mehr"}]}))
         self.assertEqual(r2["model"], r1["model"]); self.assertEqual(r2["reason"], "gleiche Unterhaltung")
+
+    def _sized(self, e, db, cat):
+        """decide with a classifier that always answers `cat` (no embedding server needed)"""
+        import asyncio
+        from melli import auto
+        auto.STICKY.clear()
+        db.put("decision_embedding", {"model": "emb", "base_url": "http://unused"})
+        orig = auto.classify
+        async def fake(http, cfg, text):
+            return cat, 0.9
+        auto.classify = fake
+        try:
+            return asyncio.run(auto.decide(e, {"messages": [{"role": "user", "content": "Aufgabe " + cat}]}))
+        finally:
+            auto.classify = orig
+
+    def test_auto_loads_a_bigger_model_when_ready_ones_are_too_small(self):
+        c, e, db = make(); self.pool(e, db)
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "big-27b"); self.assertTrue(r["loading"])
+        self.assertIn("wird geladen auf d0", r["reason"])
+        self.assertIn("müsste erst geladen werden", r["detail"])
+
+    def test_auto_does_not_load_when_a_ready_model_fits(self):
+        c, e, db = make(); self.pool(e, db)
+        r = self._sized(e, db, "klein")
+        self.assertEqual(r["model"], "small-0.8b"); self.assertFalse(r["loading"])
+
+    def test_auto_load_can_be_switched_off(self):
+        c, e, db = make(); self.pool(e, db)
+        db.put("auto_opts", {"load_missing": False})
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b"); self.assertFalse(r["loading"])
+
+    def test_auto_never_loads_on_a_machine_that_is_working(self):
+        c, e, db = make(); self.pool(e, db)
+        e.flow.inflight = lambda: {"d0": 1}
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b")
+
+    def test_auto_never_loads_a_model_of_unknown_size(self):
+        """live 2026-12-04: bonsai-27b (no size known) was loaded on the 6 GB Surface and crashed LM Studio twice"""
+        c, e, db = make(); self.pool(e, db)
+        db.x("UPDATE offers SET size_bytes=NULL WHERE model_id='big-27b'")
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b"); self.assertFalse(r["loading"])
+
+    def test_a_model_that_failed_to_load_is_out_at_once(self):
+        c, e, db = make(); self.pool(e, db)
+        e.report_result("d0", "big-27b", False, 'litellm.BadRequestError: OpenAIException - Failed to load model "big-27b". Error: Engine protocol runtime llama-server exited')
+        self.assertTrue(e.is_bad("d0", "big-27b"))
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b")
+
+    def test_auto_never_loads_what_does_not_fit_in_memory(self):
+        c, e, db = make(); self.pool(e, db)
+        db.x("UPDATE offers SET size_bytes=? WHERE model_id='big-27b'", (int(16e9),))
+        db.x("UPDATE devices SET gpu_stats=? WHERE display_name='d0'", (json.dumps({"mem_total": 12288, "mem_used": 2048}),))
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b")
+
+    def test_auto_external_only_when_allowed_and_never_for_local_keys(self):
+        import asyncio
+        from melli import auto
+        auto.STICKY.clear()
+        c, e, db = make()
+        db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-mini','openrouter/x','lokal-sonst-extern',1)")
+        hi = {"messages": [{"role": "user", "content": "hallo"}]}
+        self.assertIsNone(asyncio.run(auto.decide(e, hi))["model"])                         # off by default: no local model, no answer
+        db.put("auto_opts", {"allow_external": True})
+        r = asyncio.run(auto.decide(e, hi))                                                   # privacy check on, no decision model to clear it: stays local
+        self.assertIsNone(r["model"]); self.assertTrue(r["private"]); self.assertIn("kein Decision-Modell", r["reason"])
+        db.put("privacy", {"enabled": False}); auto.STICKY.clear()
+        r = asyncio.run(auto.decide(e, hi))                                                   # check switched off: nothing is cleared, still no cloud
+        self.assertIsNone(r["model"]); self.assertIn("Datenschutzprüfung aus", r["reason"])
+        auto.STICKY.clear()
+        self.assertIsNone(asyncio.run(auto.decide(e, {**hi, "local_only": True}))["model"])   # "nur lokal" / child: never outside
+        self.pool(e, db); auto.STICKY.clear()
+        r = asyncio.run(auto.decide(e, {"messages": [{"role": "user", "content": "noch was"}]}))
+        self.assertEqual(r["model"], "small-0.8b"); self.assertNotIn("cloud-mini", r["fallbacks"])   # not cleared: no cloud as a fallback either
+        # the way to the cloud (a decision model says „unbedenklich“) is covered in tests/test_privacy.py
+
+    def test_hook_marks_keys_that_must_stay_local(self):
+        import importlib.util, sys, types
+        for mod in ("litellm", "litellm.integrations", "litellm.integrations.custom_logger"):
+            sys.modules.setdefault(mod, types.ModuleType(mod))
+        sys.modules["litellm.integrations.custom_logger"].CustomLogger = object
+        spec = importlib.util.spec_from_file_location("hook", "litellm/custom_callbacks.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        self.assertFalse(m.local_key({}))
+        self.assertTrue(m.local_key({"local_only": True})); self.assertTrue(m.local_key({"profile": "kind"}))
+        self.assertTrue(m.local_key({"partner": "p1"})); self.assertTrue(m.local_key({}, hops=1))
+
+    def test_hook_gives_a_loading_model_more_time(self):
+        import importlib.util, sys, types
+        for mod in ("litellm", "litellm.integrations", "litellm.integrations.custom_logger"):
+            sys.modules.setdefault(mod, types.ModuleType(mod))
+        sys.modules["litellm.integrations.custom_logger"].CustomLogger = object
+        spec = importlib.util.spec_from_file_location("hook", "litellm/custom_callbacks.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        lim = {"limits": {"timeout_s": 60}}
+        self.assertEqual(m.apply_limits({"metadata": {}}, lim)["timeout"], 60.0)
+        self.assertEqual(m.apply_limits({"metadata": {"melli_loading": True}}, lim)["timeout"], 60.0 + m.LOAD_EXTRA_S)
 
     def test_t23_decision_model_enforced_enum_and_unreachable_fallback(self):
         import asyncio, json, threading
@@ -292,7 +393,8 @@ class T7(unittest.TestCase):
         db.put("decision_model", {"model": "dm", "base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"})
         r = asyncio.run(auto.decide(e, {"messages": [{"role": "user", "content": "schwere Aufgabe"}]}))
         srv.shutdown()
-        self.assertEqual(r["model"], "big-27b"); self.assertEqual(r["reason"], "Entscheidungsmodell")
+        self.assertEqual(r["model"], "big-27b"); self.assertTrue(r["reason"].startswith("Entscheidungsmodell"))
+        self.assertTrue(r["loading"]); self.assertIn("wird geladen", r["reason"])        # big-27b is not loaded: the reason says so
         self.assertEqual(sorted(seen["schema"]["properties"]["model"]["enum"]), ["big-27b", "small-0.8b"])   # cannot invent model names
         auto.STICKY.clear()
         db.put("decision_model", {"model": "dm", "base_url": "http://127.0.0.1:9/v1"})   # device off

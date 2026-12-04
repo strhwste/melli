@@ -50,6 +50,7 @@ The pool host needs Docker, has to be in the same network as your machines and s
 - **Clear errors:** `Modell qwen liegt nur auf pc-3090, und der ist aus.` instead of a timeout.
 - **Statistics** per sender and machine: tokens, speed, estimated power, and what the same tokens would have cost on OpenRouter.
 - **Console:** live view, load/unload models, SSH terminal per machine, setup with Ansible, sign-in by QR code, MCP servers for all clients under `/mcp`.
+- **Family and team:** keys for children with only the tools you tick, a word filter and a child-friendly note; a tool filter per key for clients that send many tools (Home Assistant); your own web search (SearXNG) with one button; a shared skill catalog for Claude Code.
 
 ## How `auto` decides
 
@@ -57,7 +58,7 @@ The pool host needs Docker, has to be in the same network as your machines and s
   <img src="docs/readme/auto.svg" width="88%" alt="Terminal: a request to model auto, its classification and which machine was chosen and why">
 </p>
 
-With `model: "auto"`, Melli classifies the task as small, medium or large and picks among the models that are **already loaded**, taking into account how many requests each machine is running and how fast it was before. Every request stores the reason (in German, see above); you can open it in *Statistik*. The thresholds are settings.
+With `model: "auto"`, Melli classifies the task as small, medium or large and picks among the models that are **already loaded**, taking into account how many requests each machine is running and how fast it was before. If every loaded model is too small for the task, it may load a bigger one on a machine that is idle and has the memory (a setting, on by default). Every request stores the reason (in German, see above); you can open it in *Statistik*. The thresholds are settings. Melli is an interface to [LiteLLM](https://github.com/BerriAI/litellm): anything LiteLLM can reach (OpenAI, Anthropic, OpenRouter including its free models) can be added under *Einstellungen → Externe Anbieter*, and `auto` can be allowed to use it when nothing local is available. That is off by default, because the point of a home pool is that your data stays at home.
 
 ## Status
 

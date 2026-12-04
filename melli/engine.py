@@ -237,11 +237,11 @@ class Engine:
         for m in models:
             seen.add(m.id)
             if m.id in old:
-                self.db.x("UPDATE offers SET loaded=?, context_length=?, loaded_context=?, size_bytes=? WHERE endpoint_id=? AND model_id=?",
-                          (int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, eid, m.id))
+                self.db.x("UPDATE offers SET loaded=?, context_length=?, loaded_context=?, size_bytes=?, kind=? WHERE endpoint_id=? AND model_id=?",
+                          (int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, getattr(m, "kind", ""), eid, m.id))
             else:
-                self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context,size_bytes) VALUES(?,?,?,?,?,?)",
-                          (eid, m.id, int(m.loaded), m.context_length, m.loaded_context, m.size_bytes))
+                self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context,size_bytes,kind) VALUES(?,?,?,?,?,?,?)",
+                          (eid, m.id, int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, getattr(m, "kind", "")))
         for mid in set(old) - seen:
             self.db.x("DELETE FROM offers WHERE endpoint_id=? AND model_id=?", (eid, mid))
 
@@ -310,6 +310,7 @@ class Engine:
                 pass
 
     BAD_AFTER, BAD_WINDOW_S, BAD_FOR_S = 2, 120, 300
+    LOAD_FAIL_S = 3600            # a model that cannot even be loaded fails the same way next time (live: bonsai-27b on the Surface, twice)
 
     @staticmethod
     def is_backend_error(err: str) -> bool:
@@ -332,8 +333,9 @@ class Engine:
         e = self.bad.setdefault(k, {"fails": [], "until": 0, "err": ""})
         e["fails"] = [t for t in e["fails"] if now - t < self.BAD_WINDOW_S] + [now]
         e["err"] = err[:200]
-        if len(e["fails"]) >= self.BAD_AFTER and e["until"] < now:
-            e["until"] = now + self.BAD_FOR_S
+        load_fail = "failed to load" in (err or "").lower()
+        if (load_fail or len(e["fails"]) >= self.BAD_AFTER) and e["until"] < now:
+            e["until"] = now + (self.LOAD_FAIL_S if load_fail else self.BAD_FOR_S)
             log.info(json.dumps({"event": "model_broken", "device": device, "model": model, "error": e["err"]}))
             d = self.db.one("SELECT id FROM devices WHERE display_name=?", (device,))
             self.db.log(d["id"] if d else None, "model-broken", f"{model}: {e['err']}")

@@ -48,11 +48,13 @@ class DB:
         cols = {r[1] for r in self.c.execute("PRAGMA table_info(offers)")}
         if "size_bytes" not in cols:
             self.c.execute("ALTER TABLE offers ADD COLUMN size_bytes INTEGER")
+        if "kind" not in cols:
+            self.c.execute("ALTER TABLE offers ADD COLUMN kind TEXT DEFAULT ''")
         ccols = {r[1] for r in self.c.execute("PRAGMA table_info(calls)")}
         if ccols and "why" not in ccols:
             self.c.execute("ALTER TABLE calls ADD COLUMN why TEXT DEFAULT ''")
         dcols = {r[1] for r in self.c.execute("PRAGMA table_info(devices)")}
-        for col, typ in (("hardware", "TEXT DEFAULT ''"), ("watts_idle", "REAL"), ("watts_load", "REAL"), ("ha_switch_entity", "TEXT DEFAULT ''"), ("wake_via", "TEXT DEFAULT 'wol'")):
+        for col, typ in (("hardware", "TEXT DEFAULT ''"), ("watts_idle", "REAL"), ("watts_load", "REAL"), ("ha_switch_entity", "TEXT DEFAULT ''"), ("wake_via", "TEXT DEFAULT 'wol'"), ("mem_gb", "REAL")):
             if col not in dcols:
                 self.c.execute(f"ALTER TABLE devices ADD COLUMN {col} {typ}")
         self.c.commit()
