@@ -1,0 +1,87 @@
+"""auto may make room: unload models nobody used lately so a better-fitting one can be loaded. Never what is in use."""
+import asyncio, time, unittest
+from melli import auto
+from tests.test_api import make
+
+GB = 1_000_000_000
+
+
+class MakeRoom(unittest.TestCase):
+    def setUp(self):
+        auto.STICKY.clear()
+        self.c, self.e, self.db = make()
+        self.did = self.db.x("INSERT INTO devices(display_name,state,mac,usage_state,hardware,priority) VALUES('Wohnzimmer','active','aa:bb:cc:dd:ee:01','frei','RTX 3090',5)")
+        self.eid = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (self.did, "lmstudio", 1234, "http://w:1234", "online"))
+        for m, loaded, size, kind in [("small-2b", 1, 1.5, ""), ("mid-14b", 1, 9, ""), ("big-32b", 0, 19, "")]:
+            self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,size_bytes,kind,context_length,loaded_context) VALUES(?,?,?,?,?,32768,?)",
+                      (self.eid, m, loaded, int(size * GB), kind, 32768 if loaded else None))
+        self.unloaded = []
+        from melli import modelctl
+        self.orig_unload, self.orig_cls = modelctl.unload, auto.classify
+        async def unload(c, st, base, model):
+            self.unloaded.append((st, base, model)); return 1
+        modelctl.unload = unload
+        async def cls(http, cfg, text):
+            return "gross", 0.9
+        auto.classify = cls
+        self.db.put("decision_embedding", {"model": "text-embedding-x", "base_url": "http://unused"})
+
+    def tearDown(self):
+        from melli import modelctl
+        modelctl.unload, auto.classify = self.orig_unload, self.orig_cls
+
+    def run_(self, dry=False):
+        auto.STICKY.clear()
+        return asyncio.run(auto.decide(self.e, {"messages": [{"role": "user", "content": "Schwere Aufgabe"}]}, dry=dry))
+
+    def test_unloads_an_idle_model_to_load_the_fitting_one(self):
+        r = self.run_()                                                  # 24 GB: 10.5 loaded, the 32B needs 19*1.1+1 = 21.9
+        self.assertEqual(r["model"], "big-32b"); self.assertTrue(r["loading"])
+        self.assertEqual(self.unloaded, [("lmstudio", "http://w:1234", "mid-14b")])             # the biggest idle one, only as much as needed
+        self.assertIn("mid-14b auf Wohnzimmer entladen", r["reason"])
+        self.assertEqual(self.db.one("SELECT loaded FROM offers WHERE model_id='mid-14b'")["loaded"], 0)
+        self.assertIn("dafür mid-14b entladen", r["detail"])
+
+    def test_dry_run_only_says_what_it_would_do(self):
+        r = self.run_(dry=True)
+        self.assertIn("würde dafür mid-14b auf Wohnzimmer entladen", r["reason"]); self.assertEqual(self.unloaded, [])
+
+    def test_never_unloads_a_model_in_use(self):
+        self.db.x("INSERT INTO calls(id,ts,end_ts,device,model_served,ok) VALUES('c1',?,?,'Wohnzimmer','local/mid-14b',1)", (time.time() - 300, time.time() - 240))
+        r = self.run_()                                                  # Hermes asked the 14B five minutes ago: it stays, so the 32B cannot come
+        self.assertEqual(r["model"], "mid-14b"); self.assertEqual(self.unloaded, [])
+
+    def test_used_long_ago_may_go(self):
+        self.db.x("INSERT INTO calls(id,ts,end_ts,device,model_served,ok) VALUES('c1',?,?,'Wohnzimmer','mid-14b',1)", (time.time() - 3600, time.time() - 3500))
+        self.assertEqual(self.run_()["model"], "big-32b")
+
+    def test_switched_off_or_unknown_sizes_mean_no_unloading(self):
+        self.db.put("auto_opts", {"make_room": False})
+        self.assertEqual(self.run_()["model"], "mid-14b")
+        self.db.put("auto_opts", {})
+        self.db.x("UPDATE offers SET size_bytes=NULL WHERE model_id='small-2b'")
+        r = self.run_()
+        self.assertEqual(self.unloaded, [])
+        self.assertNotIn("entladen", r["reason"])
+
+    def test_embedding_model_is_protected_and_the_decision_model_goes_last(self):
+        self.db.x("UPDATE offers SET loaded=0 WHERE model_id IN ('small-2b','mid-14b')")
+        self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,size_bytes,kind) VALUES(?,?,1,?,'decision')", (self.eid, "d1-2b", int(1.2 * GB)))
+        self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,size_bytes,kind) VALUES(?,?,1,NULL,'')", (self.eid, "text-embedding-x"))
+        self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,size_bytes,kind) VALUES(?,?,1,?,'')", (self.eid, "old-7b", int(2 * GB)))
+        rows = auto.available_rows(self.e)
+        big = next(r for r in rows if r["m"] == "big-32b")
+        plan = auto.evict_plan(self.e, big, auto.opts(self.e))           # 24 - (1.2 + 0.5 + 2) = 20.3 < 21.9: old-7b alone is enough
+        self.assertEqual([x["m"] for x in plan], ["old-7b"])
+        self.db.x("UPDATE offers SET size_bytes=? WHERE model_id='big-32b'", (int(20.4 * GB),))   # needs 23.44: old-7b (22.3) is not enough, then d1-2b (23.5)
+        big = next(r for r in auto.available_rows(self.e) if r["m"] == "big-32b")
+        self.assertEqual([x["m"] for x in auto.evict_plan(self.e, big, auto.opts(self.e))], ["old-7b", "d1-2b"])
+
+    def test_busy_machine_is_left_alone(self):
+        self.e.flow.inflight = lambda: {"Wohnzimmer": 1}
+        r = self.run_()
+        self.assertEqual(r["model"], "mid-14b"); self.assertEqual(self.unloaded, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

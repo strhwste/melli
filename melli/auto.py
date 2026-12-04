@@ -92,7 +92,8 @@ CAT_LABEL = {"gross": "groß"}          # internal keys stay ASCII, people read 
 
 
 def available_rows(engine) -> list[dict]:
-    rows = engine.db.q("""SELECT o.model_id m, o.loaded, o.size_bytes size, o.size_bytes size_bytes, o.context_length ctx, o.loaded_context lctx, d.priority, d.display_name dn, d.gpu_stats
+    rows = engine.db.q("""SELECT o.model_id m, o.loaded, o.size_bytes size, o.size_bytes size_bytes, o.context_length ctx, o.loaded_context lctx, d.priority, d.display_name dn, d.gpu_stats,
+                                 d.id did, d.hardware, d.mem_gb
                           FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                           WHERE d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus') AND COALESCE(o.kind,'')!='decision'""")
     out = []
@@ -121,7 +122,11 @@ def available(engine) -> list[dict]:
 
 OPTS = {"queue_weight": 0.5, "max_queue": 2, "overflow": True, "oversize_weight": 0.8, "undersize_weight": 3.0,
         "perf_aware": True, "slow_s": 120, "max_fail_rate": 0.5, "min_calls": 3, "perf_hours": 24,
-        "load_missing": True, "load_weight": 1.5, "allow_external": False, "external_model": ""}
+        "load_missing": True, "load_weight": 1.5, "allow_external": False, "external_model": "",
+        "make_room": True, "evict_weight": 1.0, "evict_idle_min": 15}
+# make_room: to load a better-fitting model, `auto` may unload others on that machine. Never one that was used in the last evict_idle_min
+# minutes (Hermes, agents, other clients), never the embedding model of „Schnell“, the decision model only last. Only with known sizes.
+# evict_weight comes on top of load_weight: load + unload (2.5) still beats a loaded model one class too small (3.0), never one that fits.
 # allow_external: when no local model is available at all, `auto` may send the request to an external provider (Einstellungen →
 # Externe Anbieter), and adds one as the last fallback. Never for "nur lokal" keys (children's keys are always local), never for partners.
 # load_missing: `auto` may pick a model that is installed but not loaded. Only for a request it has sized up (classifier or decision
@@ -192,6 +197,8 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
         base = o["undersize_weight"] * (-gap) if gap < 0 else o["oversize_weight"] * gap
         if not any(r["loaded"] for r in fits):
             base += o["load_weight"]                                   # has to be loaded first (only happens with load_missing, or when nothing is loaded)
+            if all(r.get("evict") for r in fits):
+                base += o["evict_weight"]                              # and something else unloaded for it
         qcost = o["queue_weight"] * q + (10.0 if (o["overflow"] and q >= o["max_queue"]) else 0.0)
         cost = base + qcost if o["overflow"] else base * 1000 + q      # evasion off: fit decides first, load only breaks ties between equally suitable models
         table.append((cost, -max(r["priority"] for r in fits), q, m, base, fits[0]["dn"]))
@@ -205,7 +212,8 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
             gap = tier_idx[m] - cat_idx
             bits = [f"Größenklasse {size_name[tier_idx[m]]}" + (" (passt)" if gap == 0 else " (zu klein für diese Aufgabe)" if gap < 0 else " (größer als nötig)")]
             if not any(r["loaded"] for r in rows if r["m"] == m):
-                bits.append("müsste erst geladen werden")
+                ev = next((r["evict"] for r in rows if r["m"] == m and r.get("evict")), None)
+                bits.append("müsste erst geladen werden" + (f", dafür {', '.join(x['m'] for x in ev)} entladen" if ev and all(r.get("evict") for r in rows if r["m"] == m) else ""))
             if q:
                 bits.append(f"{q} laufen auf {dn}" + (" (voll)" if o["overflow"] and q >= o["max_queue"] else ""))
             st = perf.get((dn, m)) if perf else None
@@ -221,13 +229,91 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
 
 
 def loadable_rows(engine, rows: list[dict]) -> list[dict]:
-    """Installed-but-not-loaded models `auto` may load (load_missing): the machine runs nothing right now and has the memory.
+    """Installed-but-not-loaded models `auto` may load (load_missing): the machine runs nothing right now and has the memory, or (make_room)
+    gets it by unloading models nobody used lately; such a row carries `evict`, the models to unload first.
     rows come from available_rows, so the machine is already active, online and "frei"/"pool-modus"."""
     from .litellm_sync import fits_memory
-    if not opts(engine)["load_missing"]:
+    o = opts(engine)
+    if not o["load_missing"]:
         return []
     inflight = engine.flow.inflight()
-    return [r for r in rows if not r["loaded"] and inflight.get(r["dn"], 0) == 0 and fits_memory(r)]
+    out = []
+    for r in rows:
+        if r["loaded"] or inflight.get(r["dn"], 0):
+            continue
+        plan = evict_plan(engine, r, o)
+        if (plan == [] and fits_memory(r)) or (plan is None and fits_memory(r) and not memory_known(engine, r)):
+            out.append(r)                                               # fits as it is (estimate), or nothing is known and the old check says yes
+        elif plan:
+            out.append({**r, "evict": plan})
+    return out
+
+
+def _loaded_on(engine, did: int) -> list[dict]:
+    """Models loaded on a machine. An embedding model of unknown size counts as 0.5 GB (they are small); any other unknown size stays None."""
+    rows = engine.db.q("""SELECT o.model_id m, o.size_bytes, COALESCE(o.kind,'') kind, e.server_type, e.base_url FROM offers o JOIN endpoints e ON e.id=o.endpoint_id
+                          WHERE e.device_id=? AND o.loaded=1""", (did,))
+    for x in rows:
+        if not x["size_bytes"] and re.search(r"embed", x["m"], re.I):
+            x["size_bytes"] = 500_000_000
+    return rows
+
+
+def memory_known(engine, r: dict) -> bool:
+    from .recommend import budget
+    return bool(r.get("did") and r.get("size_bytes") and budget(r)["gb"] and all(x["size_bytes"] for x in _loaded_on(engine, r["did"])))
+
+
+def recently_used(engine, dn: str, model: str, minutes: float) -> bool:
+    """Was this model on this machine asked in the last `minutes` (any client: Hermes, agents, OpenRouter-style clients)? Running now counts too."""
+    since = time.time() - minutes * 60
+    hit = engine.db.one("""SELECT 1 FROM calls WHERE device=? AND (model_served=? OR model_served LIKE ?) AND COALESCE(end_ts, ts) >= ? LIMIT 1""",
+                        (dn, model, "%/" + model, since))
+    return bool(hit)
+
+
+def evict_plan(engine, r: dict, o: dict) -> list[dict] | None:
+    """What must be unloaded on r's machine before r fits. [] = fits already. None = unknown, or not possible without touching a protected model.
+    Memory: the machine's budget (set by the user, measured, or from the hardware) minus the models loaded there; every size must be known."""
+    from .recommend import budget
+    if not memory_known(engine, r):
+        return None
+    loaded = _loaded_on(engine, r["did"])
+    free = budget(r)["gb"] - sum(x["size_bytes"] for x in loaded) / 1e9
+    need = r["size_bytes"] / 1e9 * 1.1 + 1.0                             # same margin as fits_memory
+    if free >= need:
+        return []
+    if not o["make_room"]:
+        return None
+    emb = (engine.s("decision_embedding") or {}).get("model")
+    cands = [x for x in loaded if x["m"] != emb and not recently_used(engine, r["dn"], x["m"], o["evict_idle_min"])]
+    cands.sort(key=lambda x: (x["kind"] == "decision", -(x["size_bytes"] or 0)))   # big chat models first, the decision model last
+    plan = []
+    for x in cands:
+        if free >= need:
+            break
+        plan.append({"m": x["m"], "server_type": x["server_type"], "base_url": x["base_url"], "gb": round(x["size_bytes"] / 1e9, 1)})
+        free += x["size_bytes"] / 1e9
+    return plan if free >= need else None
+
+
+async def evict(engine, row: dict) -> list[str]:
+    """Unload row["evict"] before the request goes out. -> names actually unloaded."""
+    import asyncio
+    from . import modelctl
+    done = []
+    async def one(c, x):
+        await modelctl.unload(c, x["server_type"], x["base_url"], x["m"])
+        engine.db.x("UPDATE offers SET loaded=0 WHERE model_id=? AND endpoint_id IN (SELECT id FROM endpoints WHERE device_id=?)", (x["m"], row["did"]))
+        done.append(x["m"])
+    try:
+        async with httpx.AsyncClient() as c:
+            await asyncio.wait_for(asyncio.gather(*(one(c, x) for x in row["evict"])), timeout=2.5)
+    except Exception as ex:
+        engine.db.log(row["did"], "evict_failed", f"{[x['m'] for x in row['evict']]}: {type(ex).__name__} {str(ex)[:150]}")
+    if done:
+        engine.db.log(row["did"], "evict", f"entladen für {row['m']}: {', '.join(done)}")
+    return done
 
 
 def external_targets(engine, req: dict) -> list[str]:
@@ -455,8 +541,9 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     from . import privacy
     pcfg = privacy.settings(engine)
     gate = pcfg["enabled"] and not req.get("local_only")               # a key that must stay local is never checked, never opened up
-    # None = not cleared yet, only an explicit „unbedenklich“ clears it. Check switched off = as before (only the key decides).
-    private, pwhy = (None, "") if gate else (bool(req.get("local_only")), "")
+    # None = not cleared yet, only an explicit „unbedenklich“ from a decision model clears it. Check switched off = nothing is cleared,
+    # so nothing goes to the cloud: the cloud needs the decision model's yes (rules and the embedding classifier can only say „private“).
+    private, pwhy = (None, "") if gate else (True, "" if req.get("local_only") else "Datenschutzprüfung aus, darum keine Cloud")
     hit = privacy.rule_hit(pcfg, privacy.text_of(req)) if gate else None
     if hit:
         private, pwhy = True, f"Datenschutz: {hit} erkannt, bleibt lokal"
@@ -569,7 +656,15 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         choice, reason = ext[0], f"kein lokales Modell verfügbar, weiche auf den externen Anbieter {ext[0]} aus" + (f" · {pwhy}" if pwhy else "")
     loading = bool(choice) and choice in names and not any(r["loaded"] for r in rows_all if r["m"] == choice)
     if loading:
-        where = next((r["dn"] for r in sized_rows if r["m"] == choice and not r["loaded"]), "")
+        cand = [r for r in sized_rows if r["m"] == choice and not r["loaded"]]
+        row = next((r for r in cand if not r.get("evict")), None) or (cand[0] if cand else None)
+        where = row["dn"] if row else ""
+        if row and row.get("evict"):
+            if dry:
+                reason += f" · würde dafür {', '.join(x['m'] for x in row['evict'])} auf {where} entladen"
+            else:
+                gone = await evict(engine, {**row, "m": choice})
+                reason += f" · {', '.join(gone)} auf {where} entladen, um Platz zu machen" if gone else f" · Entladen auf {where} hat nicht geklappt"
         reason += f" · wird geladen{' auf ' + where if where else ''}, die erste Antwort dauert etwas länger"
     if choice and not dry:                                   # a dry run must not remember anything
         STICKY[key] = (choice, time.time())

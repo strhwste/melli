@@ -117,6 +117,22 @@ class Decide(unittest.TestCase):
         self.assertFalse(r["private"]); self.assertIn("unbedenklich (96 %)", r["reason"])
         self.assertEqual(r["model"], "cloud-mini")
 
+    def test_switched_off_with_cloud_allowed_still_stays_local(self):
+        self.db.put("privacy", {"enabled": False}); self.db.put("auto_opts", {"allow_external": True})
+        self.db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-mini','openrouter/x','lokal-sonst-extern',1)")
+        self.db.x("DELETE FROM offers WHERE kind=''")
+        r = self.run_({"messages": [{"role": "user", "content": "Erklär mir Photosynthese"}]})
+        self.assertIsNone(r["model"]); self.assertIn("Datenschutzprüfung aus", r["reason"])
+
+    def test_big_private_request_without_decision_model_never_goes_out(self):
+        """the case the user named: decision model not loaded, a big task, no big local model -> the small local one, never the cloud"""
+        self.db.put("auto_opts", {"allow_external": True}); self.db.put("auto_mode", "klug")
+        self.db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-big','openrouter/big','lokal-sonst-extern',1)")
+        self.db.x("UPDATE offers SET loaded=0 WHERE model_id IN ('d1-2b','big-27b')")
+        self.db.x("DELETE FROM offers WHERE model_id='big-27b'")
+        r = self.run_({"messages": [{"role": "user", "content": "Analysiere meine Krankenakte: " + "Befund " * 3000}]})
+        self.assertEqual(r["model"], "small-4b"); self.assertTrue(r["private"]); self.assertNotIn("cloud-big", r["fallbacks"])
+
     def test_private_with_nothing_local_never_goes_out(self):
         self.db.put("auto_opts", {"allow_external": True})
         self.db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-mini','openrouter/x','lokal-sonst-extern',1)")
@@ -142,13 +158,12 @@ class Decide(unittest.TestCase):
         self.assertEqual(r["reason"].split(" · ")[0], "gleiche Unterhaltung")
         self.assertTrue(r["private"])
 
-    def test_switched_off(self):
+    def test_switched_off_means_nothing_goes_out(self):
         self.db.put("privacy", {"enabled": False})
         self.db.put("auto_mode", "klug")
         req = {"messages": [{"role": "user", "content": "IBAN DE89 3704 0044 0532 0130 00"}]}
         r = self.run_(req)
-        self.assertNotIn("datenschutz", self.sent[0]["questions"]); self.assertFalse(r["private"])
-        self.assertTrue(self.run_({"local_only": True, "messages": [{"role": "user", "content": "x"}]})["private"])   # the key still counts
+        self.assertNotIn("datenschutz", self.sent[0]["questions"]); self.assertTrue(r["private"])   # check off = nothing cleared = no cloud
 
 
 class Api(unittest.TestCase):

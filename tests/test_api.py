@@ -331,13 +331,14 @@ class T7(unittest.TestCase):
         r = asyncio.run(auto.decide(e, hi))                                                   # privacy check on, no decision model to clear it: stays local
         self.assertIsNone(r["model"]); self.assertTrue(r["private"]); self.assertIn("kein Decision-Modell", r["reason"])
         db.put("privacy", {"enabled": False}); auto.STICKY.clear()
-        r = asyncio.run(auto.decide(e, hi))
-        self.assertEqual(r["model"], "cloud-mini"); self.assertIn("externen Anbieter", r["reason"]); self.assertFalse(r["loading"])
+        r = asyncio.run(auto.decide(e, hi))                                                   # check switched off: nothing is cleared, still no cloud
+        self.assertIsNone(r["model"]); self.assertIn("Datenschutzprüfung aus", r["reason"])
         auto.STICKY.clear()
         self.assertIsNone(asyncio.run(auto.decide(e, {**hi, "local_only": True}))["model"])   # "nur lokal" / child: never outside
         self.pool(e, db); auto.STICKY.clear()
         r = asyncio.run(auto.decide(e, {"messages": [{"role": "user", "content": "noch was"}]}))
-        self.assertEqual(r["model"], "small-0.8b"); self.assertEqual(r["fallbacks"][-1], "cloud-mini")   # local first, external last resort
+        self.assertEqual(r["model"], "small-0.8b"); self.assertNotIn("cloud-mini", r["fallbacks"])   # not cleared: no cloud as a fallback either
+        # the way to the cloud (a decision model says „unbedenklich“) is covered in tests/test_privacy.py
 
     def test_hook_marks_keys_that_must_stay_local(self):
         import importlib.util, sys, types
