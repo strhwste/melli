@@ -161,6 +161,53 @@ async def catalog(c: httpx.AsyncClient, force: bool = False) -> list[dict]:
     return out
 
 
+async def decision_catalog(c: httpx.AsyncClient, force: bool = False) -> list[dict]:
+    """Decision models (LM Studio /v1/systemone, „System One“/Jev-compatible) from Hugging Face: tag „systemone“ or „decision-model“.
+    The tagged repo often holds only the original weights; the GGUF build is a sibling repo (same name + „-GGUF“)."""
+    hit = _CACHE.get("decision")
+    if hit and not force and time.time() - hit[0] < CACHE_S:
+        return hit[1]
+    raw = {}
+    for tag in ("systemone", "decision-model"):
+        try:
+            r = await c.get(HF + "/api/models", params=[("filter", tag), ("sort", "downloads"), ("limit", "30"), ("expand[]", "downloads"), ("expand[]", "likes"),
+                                                       ("expand[]", "lastModified"), ("expand[]", "tags"), ("expand[]", "gguf")], timeout=20.0)
+            r.raise_for_status()
+            for m in r.json():
+                raw.setdefault(m["id"], m)
+        except Exception:
+            continue
+    out, seen = [], set()
+    for m in sorted(raw.values(), key=lambda m: -(m.get("downloads") or 0)):
+        if _age_days((m.get("lastModified") or "")[:10]) > MAX_AGE_DAYS:
+            continue
+        base = re.sub(r"[-_.]gguf$", "", m["id"].split("/")[-1], flags=re.I).lower()
+        if base in seen or re.search(r"for-testing|^tiny-|ocr", m["id"], re.I):
+            continue
+        gguf = m["id"] if "gguf" in (m.get("tags") or []) and m["id"].lower().endswith("gguf") else None
+        if not gguf:
+            try:
+                r = await c.get(HF + "/api/models", params=[("search", base + "-gguf"), ("sort", "downloads"), ("limit", "5")], timeout=15.0)
+                same = [x["id"] for x in r.json() if x["id"].lower().endswith(base + "-gguf")]
+                own = [x for x in same if x.split("/")[0] == m["id"].split("/")[0]]
+                gguf = (own or same or [None])[0]
+            except Exception:
+                gguf = None
+        if not gguf:
+            continue
+        pb = params_from(m) or params_from({"id": gguf})
+        if not pb:
+            continue
+        seen.add(base)
+        out.append({"repo": gguf, "source_repo": m["id"], "name": base, "params_b": pb, "size_gb": round(pb * BPW / 8, 1), "size_exact": False, "quant": QUANT,
+                    "ctx_model": (m.get("gguf") or {}).get("context_length"), "updated": (m.get("lastModified") or "")[:10], "downloads": m.get("downloads") or 0,
+                    "likes": m.get("likes") or 0, "vision": False, "coder": False, "decision": True})
+        if len(out) >= 12:
+            break
+    _CACHE["decision"] = (time.time(), out)
+    return out
+
+
 def pick_quant(files: list[dict], want: str = QUANT) -> tuple[str, float] | None:
     """-> (quant tag, GB) of the Q4_K_M file(s) of a repo. Plain Q4_K_M first, else Unsloth's „UD-Q4_K_M“.
     Split files count together; copies in other sub folders (old formats, MTP drafts) are ignored."""
@@ -174,11 +221,18 @@ def pick_quant(files: list[dict], want: str = QUANT) -> tuple[str, float] | None
         if not m or (folder and folder.lower() not in (m.group(1), want.lower())):
             continue
         tag = "UD-" + want if m.group(1).startswith("ud-") else want
-        sizes[tag] = sizes.get(tag, 0) + (f.get("size") or (f.get("lfs") or {}).get("size") or 0)
+        prefix = name.lower()[:m.start(1)]                   # "wald-4b-v2.1-" : several versions can share one repo
+        sizes.setdefault(tag, {})
+        sizes[tag][prefix] = sizes[tag].get(prefix, 0) + (f.get("size") or (f.get("lfs") or {}).get("size") or 0)
     for tag in (want, "UD-" + want):
         if sizes.get(tag):
-            return tag, round(sizes[tag] / 1e9, 1)
+            newest = max(sizes[tag], key=_natural)            # the newest version only, never the sum of all versions
+            return tag, round(sizes[tag][newest] / 1e9, 1)
     return None
+
+
+def _natural(s: str):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
 
 
 async def exact_size(c: httpx.AsyncClient, cand: dict) -> dict:
@@ -435,6 +489,24 @@ async def recommend(engine, machines: list[dict], stored: dict, used: dict, use_
                     exact.append(e)
             per[mc["id"]] = exact
         regs = {did: await speech_registry(c, base) for did, base in (speech_bases or {}).items()}
+        try:
+            dcat = await decision_catalog(c, force)
+        except Exception:
+            dcat = []
+        dper: dict[int, list[dict]] = {}
+        for mc in machines:                                              # decision models need LM Studio (/v1/systemone)
+            gb = mc["budget"]["gb"]
+            if not gb or "lmstudio" not in mc["servers"]:
+                continue
+            got = []
+            for x in dcat:
+                if x["size_gb"] * 1.05 + 0.8 >= gb:
+                    continue
+                e = await exact_size(c, x)
+                e["ctx"] = ctx_on(e, gb)
+                if e["ctx"]:
+                    got.append(e)
+            dper[mc["id"]] = sorted(got, key=lambda d: -(math.log10(1 + d["downloads"]) - abs(math.log2(max(d["params_b"], 0.5) / 4))))[:2]
     model = ranker(engine) if use_llm and engine else None
     llm_note = "" if model or not use_llm else "im Pool ist gerade kein Modell geladen, das auswählen könnte"
     models, out = {}, []
@@ -460,6 +532,12 @@ async def recommend(engine, machines: list[dict], stored: dict, used: dict, use_
             for r in rs:
                 r["ctx"] = ctx[r["repo"]]
                 r["installed"] = any(models[r["repo"]]["name"] in n for n in names)
+        decs = dper.get(mc["id"]) or []
+        for d in decs:
+            models[d["repo"]] = {k: v for k, v in d.items() if k != "ctx"}
+        dec_recs = [{"repo": d["repo"], "ctx": d["ctx"], "decision": True, "installed": any(d["name"] in n for n in names),
+                     "why": "Decision-Modell: beantwortet Einstufungsfragen direkt (LM Studio, /v1/systemone), klein und schnell"} for d in decs]
+        by_use["entscheidung"] = dec_recs + [r for r in by_use.get("entscheidung", []) if r["repo"] not in {d["repo"] for d in dec_recs}][:max(1, 3 - len(dec_recs))]
         chat = [i for i in inst if i["server"] in ("lmstudio", "ollama")]
         speech = [i["id"] for i in inst if i["server"] == "whisper"]
         out.append({**mc, "by_use": by_use, "source": source, "note": note,

@@ -10,6 +10,7 @@ class Model:
     context_length: int | None = None
     loaded_context: int | None = None
     size_bytes: int | None = None
+    kind: str = ""                 # "decision" for LM Studio decision models (/v1/systemone): they cannot chat
 
 
 @dataclass
@@ -48,6 +49,12 @@ class ServerPlugin:
         return r.status_code == 200
 
 
+def lms_kind(t) -> str:
+    """LM Studio model type -> our kind. Decision models answer typed questions (/v1/systemone) and must never get chat requests."""
+    t = str(t or "").lower()
+    return "decision" if "decision" in t or "systemone" in t else ""
+
+
 class LMStudio(ServerPlugin):
     type, default_port = "lmstudio", 1234
 
@@ -65,7 +72,7 @@ class LMStudio(ServerPlugin):
                 continue
             out.append(Model(m["id"], loaded=m.get("state") == "loaded", size_bytes=estimate_size(m["id"], m.get("quantization")),
                              context_length=m.get("max_context_length"),
-                             loaded_context=m.get("loaded_context_length")))
+                             loaded_context=m.get("loaded_context_length"), kind=lms_kind(m.get("type"))))
         return out
 
 

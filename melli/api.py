@@ -775,6 +775,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
             if speech and not name:
                 raise HTTPException(400, f"Auf {d['display_name']} läuft kein Whisper-Server (oder der Rechner ist aus).")
             raise HTTPException(400, f"{name} auf {d['display_name']} läuft gerade nicht." if name else f"{d['display_name']} ist aus oder hat kein LM Studio/Ollama. Erst einschalten.")
+        if not speech and (last["models"][repo] or {}).get("decision") and e["server_type"] != "lmstudio":
+            raise HTTPException(400, "Decision-Modelle laufen nur in LM Studio (/v1/systemone).")
         if downloads.running_on(did, repo):
             raise HTTPException(409, "Läuft schon.")
         size = next((w["size_gb"] for w in recommend.WHISPER if w["id"] == repo), None) if speech else (last["models"][repo] or {}).get("size_gb")

@@ -48,6 +48,8 @@ class DB:
         cols = {r[1] for r in self.c.execute("PRAGMA table_info(offers)")}
         if "size_bytes" not in cols:
             self.c.execute("ALTER TABLE offers ADD COLUMN size_bytes INTEGER")
+        if "kind" not in cols:
+            self.c.execute("ALTER TABLE offers ADD COLUMN kind TEXT DEFAULT ''")
         ccols = {r[1] for r in self.c.execute("PRAGMA table_info(calls)")}
         if ccols and "why" not in ccols:
             self.c.execute("ALTER TABLE calls ADD COLUMN why TEXT DEFAULT ''")

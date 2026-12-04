@@ -28,6 +28,8 @@ class Budget(unittest.TestCase):
         split = [{"path": "Q4_K_M/M-Q4_K_M-00001-of-00002.gguf", "size": 40e9}, {"path": "Q4_K_M/M-Q4_K_M-00002-of-00002.gguf", "size": 10e9}]
         self.assertEqual(R.pick_quant(split), ("Q4_K_M", 50.0))
         self.assertIsNone(R.pick_quant([{"path": "M-Q8_0.gguf", "size": 8e9}]))
+        versions = [{"path": f"Wald-4B-{v}-Q4_K_M.gguf", "size": 2.7e9} for v in ("v1.2", "v2", "v2.1")] + [{"path": "Wald-4B-v2-mmproj-F16.gguf", "size": 6e8}]
+        self.assertEqual(R.pick_quant(versions), ("Q4_K_M", 2.7))                            # newest version, not the sum of three
 
     def test_candidate_filters(self):
         self.assertIsNone(R.candidate({"id": "x/nomic-embed-text-GGUF", "gguf": {"total": 1e8}}))
@@ -103,6 +105,23 @@ class Installed(unittest.TestCase):
     def test_whisper_by_hardware(self):
         self.assertIn("large-v3-turbo", R.speech_for({"budget": {"gb": 24, "unified": False}, "all_servers": ["whisper"]}, [])["recommended"]["id"])
         self.assertIn("small", R.speech_for({"budget": {"gb": 24, "unified": True}, "all_servers": []}, [])["recommended"]["id"])
+
+
+class Decision(unittest.TestCase):
+    def test_decision_catalog_finds_the_gguf_sibling_and_skips_test_repos(self):
+        tagged = [{"id": "org2ai/Wald-4B", "downloads": 9, "lastModified": "2026-11-01T00:00:00Z", "tags": ["systemone", "safetensors"], "gguf": {"total": 4.2e9}},
+                  {"id": "ggml-org-dev/tiny-h2o-for-testing-GGUF", "downloads": 99, "lastModified": "2026-11-01T00:00:00Z", "tags": ["gguf"], "gguf": {"total": 4e9}}]
+        def h(req):
+            q = dict(req.url.params)
+            if q.get("filter") == "systemone":
+                return httpx.Response(200, json=tagged)
+            if q.get("search") == "wald-4b-gguf":
+                return httpx.Response(200, json=[{"id": "someone/Wald-4B-SuperX-GGUF"}, {"id": "mradermacher/Wald-4B-GGUF"}, {"id": "org2ai/Wald-4B-GGUF"}])
+            return httpx.Response(200, json=[])
+        R._CACHE.pop("decision", None)
+        out = asyncio.run(R.decision_catalog(httpx.AsyncClient(transport=httpx.MockTransport(h)), force=True))
+        self.assertEqual([(x["repo"], x["decision"]) for x in out], [("org2ai/Wald-4B-GGUF", True)])      # own author's build first, test repo skipped
+        R._CACHE.pop("decision", None)
 
 
 class Ctl(unittest.TestCase):
@@ -214,6 +233,12 @@ class Routes(unittest.TestCase):
         r = self.c.post(f"/api/devices/{self.did}/download", json={"repo": "Systran/faster-whisper-small", "server": "whisper"})
         self.assertEqual(r.status_code, 400); self.assertIn("Whisper", r.json()["detail"])
 
+    def test_decision_models_download_only_into_lmstudio(self):
+        self.db.x("UPDATE endpoints SET status='online' WHERE id=?", (self.eid,))
+        self.db.put("recommend_last", {"models": {"org2ai/Wald-4B-GGUF": {"size_gb": 2.7, "decision": True}}})
+        r = self.c.post(f"/api/devices/{self.did}/download", json={"repo": "org2ai/Wald-4B-GGUF", "server": "ollama"})
+        self.assertEqual(r.status_code, 400); self.assertIn("LM Studio", r.json()["detail"])
+
     def test_ranker_never_uses_a_model_that_could_leave_the_house(self):
         self.db.x("UPDATE endpoints SET status='online' WHERE id=?", (self.eid,))
         self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded) VALUES(?,?,1)", (self.eid, "qwen3-32b"))
@@ -225,3 +250,50 @@ class Routes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DecisionRouting(unittest.TestCase):
+    """Decision models (LM Studio /v1/systemone) judge `auto` requests but never get chat requests themselves."""
+    def setUp(self):
+        self.c, self.e, self.db = make()
+        did = self.db.x("INSERT INTO devices(display_name,state,mac,usage_state) VALUES('Surface','active','aa:bb:cc:dd:ee:09','frei')")
+        self.eid = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (did, "lmstudio", 1234, "http://s:1234", "online"))
+        self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,kind) VALUES(?,?,1,'decision')", (self.eid, "wald-4b"))
+        self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,kind) VALUES(?,?,1,'')", (self.eid, "qwen3.5-9b"))
+
+    def test_kind_from_lmstudio_type(self):
+        from melli.plugins import lms_kind
+        self.assertEqual((lms_kind("decision"), lms_kind("llm"), lms_kind(None)), ("decision", "", ""))
+
+    def test_decision_model_is_not_a_chat_target(self):
+        from melli import auto
+        from melli.litellm_sync import Sync
+        self.assertEqual([a["m"] for a in auto.available(self.e)], ["qwen3.5-9b"])
+        names = {v["model_name"] for v in Sync(self.e).desired().values()}
+        self.assertNotIn("wald-4b", names); self.assertIn("qwen3.5-9b", names)
+
+    def test_decision_model_is_preferred_and_asked_through_systemone(self):
+        from melli import auto
+        t = auto.decision_target(self.e, None)
+        self.assertEqual(t, ("wald-4b", "http://s:1234/v1", "decision"))
+        sent = []
+        def h(req):
+            sent.append((req.url.path, json.loads(req.content)))
+            return httpx.Response(200, json={"answers": {"kategorie": {"choice": "gross", "confidence": 0.8}}})
+        orig = auto.httpx.AsyncClient
+        auto.httpx.AsyncClient = lambda *a, **k: orig(transport=httpx.MockTransport(h))
+        try:
+            cat, why = asyncio.run(auto.smart_category(t, {"tokens": 10, "code": True, "tools": False, "image": False, "head": "Schreib ein Programm"}))
+        finally:
+            auto.httpx.AsyncClient = orig
+        self.assertEqual((cat, sent[0][0]), ("gross", "/v1/systemone"))
+        self.assertEqual(sent[0][1]["questions"]["kategorie"]["type"], "choice")
+
+    def test_systemone_answer_shapes(self):
+        from melli.auto import systemone_choice
+        opts = ("klein", "mittel", "gross")
+        self.assertEqual(systemone_choice({"answers": {"k": "mittel"}}, "k", opts), "mittel")
+        self.assertEqual(systemone_choice({"answers": {"k": {"value": "klein"}}}, "k", opts), "klein")
+        self.assertEqual(systemone_choice({"answers": {"k": {"probabilities": {"gross": 0.9}}}}, "k", opts), "gross")
+        with self.assertRaises(ValueError):
+            systemone_choice({"answers": {}}, "k", opts)

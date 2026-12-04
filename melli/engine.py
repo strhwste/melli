@@ -237,11 +237,11 @@ class Engine:
         for m in models:
             seen.add(m.id)
             if m.id in old:
-                self.db.x("UPDATE offers SET loaded=?, context_length=?, loaded_context=?, size_bytes=? WHERE endpoint_id=? AND model_id=?",
-                          (int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, eid, m.id))
+                self.db.x("UPDATE offers SET loaded=?, context_length=?, loaded_context=?, size_bytes=?, kind=? WHERE endpoint_id=? AND model_id=?",
+                          (int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, getattr(m, "kind", ""), eid, m.id))
             else:
-                self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context,size_bytes) VALUES(?,?,?,?,?,?)",
-                          (eid, m.id, int(m.loaded), m.context_length, m.loaded_context, m.size_bytes))
+                self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context,size_bytes,kind) VALUES(?,?,?,?,?,?,?)",
+                          (eid, m.id, int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, getattr(m, "kind", "")))
         for mid in set(old) - seen:
             self.db.x("DELETE FROM offers WHERE endpoint_id=? AND model_id=?", (eid, mid))
 

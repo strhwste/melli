@@ -101,10 +101,10 @@ function MachineCard({ mc, r, last, dls, busy, download, remove }) {
       ${Object.entries(last.uses).map(([u, spec]) => html`<div key=${u} style="margin-top:10px">
         <div><b>${spec.label}</b> <span class="dim" style="font-size:12px">${spec.hint}</span></div>
         <div class="log">${(r.by_use[u] || []).map((p) => { const m = last.models[p.repo]; if (!m) return ''; const run = running(p.repo); return html`<div class="li" key=${p.repo} style="align-items:center">
-          <div class="sp" style="min-width:200px"><b>${shortModel(m.repo)}</b> ${p.installed ? html`<span class="pill ok">schon drauf</span>` : ''}
+          <div class="sp" style="min-width:200px"><b>${shortModel(m.repo)}</b> ${m.decision ? html`<span class="pill acc" title="Eigener Modelltyp für Entscheidungen, nur LM Studio (/v1/systemone)">Decision-Modell</span> ` : ''}${p.installed ? html`<span class="pill ok">schon drauf</span>` : ''}
             <div style="font-size:13px">${p.why}</div>
             <div class="dim" style="font-size:12px">${m.params_b} Mrd. Parameter · ${gb(m.size_gb)}${m.size_exact ? '' : ' (geschätzt)'} · ~${ctxK(p.ctx)} Kontext · Stand ${m.updated}${m.vision ? ' · versteht Bilder' : ''}</div></div>
-          <div class="row" style="gap:6px">${p.installed ? '' : mc.servers.map((s) => html`<button key=${s} class="btn sm" disabled=${!!run || !mc.online} title=${mc.online ? `Mit ${SERVER[s] || s} herunterladen` : 'Rechner ist aus'} onClick=${() => download(mc, m.repo, m.quant, s)}><${Icon} name="download" size=${13}/> ${SERVER[s] || s}</button>`)}</div></div>`; })}
+          <div class="row" style="gap:6px">${p.installed ? '' : mc.servers.filter((s) => !m.decision || s === 'lmstudio').map((s) => html`<button key=${s} class="btn sm" disabled=${!!run || !mc.online} title=${mc.online ? `Mit ${SERVER[s] || s} herunterladen` : 'Rechner ist aus'} onClick=${() => download(mc, m.repo, m.quant, s)}><${Icon} name="download" size=${13}/> ${SERVER[s] || s}</button>`)}</div></div>`; })}
           ${(r.by_use[u] || []).length ? '' : html`<div class="empty">Nichts gefunden, das hier passt.</div>`}</div></div>`)}
       <div style="margin-top:14px"><b>Schon drauf</b> <span class="dim" style="font-size:12px">passt das noch?</span>
         <div class="log">${r.installed.map((x) => { const [cls, label] = VERDICT[x.verdict] || ['', x.verdict]; return html`<div class="li" key=${x.server + x.id} style="align-items:center">

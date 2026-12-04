@@ -94,7 +94,7 @@ CAT_LABEL = {"gross": "groß"}          # internal keys stay ASCII, people read 
 def available_rows(engine) -> list[dict]:
     rows = engine.db.q("""SELECT o.model_id m, o.loaded, o.size_bytes size, o.context_length ctx, o.loaded_context lctx, d.priority, d.display_name dn
                           FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
-                          WHERE d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus')""")
+                          WHERE d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus') AND COALESCE(o.kind,'')!='decision'""")
     out = []
     for r in rows:
         if NOT_CHAT.search(r["m"]):
@@ -253,13 +253,14 @@ SMART_SYS = ("Du teilst Anfragen an einen Pool lokaler Sprachmodelle ein. Antwor
              "grund: höchstens 12 Wörter auf Deutsch. /no_think")
 
 
-def decision_target(engine, dm) -> tuple[str, str] | None:
-    """Where the decision model runs -> (model, base_url incl. /v1). A configured base_url wins (old setting).
+def decision_target(engine, dm) -> tuple[str, str, str] | None:
+    """Where the decision model runs -> (model, base_url incl. /v1, kind). kind "decision" = a real decision model (LM Studio /v1/systemone),
+    preferred over any chat model. A configured base_url wins (old setting).
     Otherwise it is taken from the pool, LOADED only (never load a model on someone's PC just to decide), idle machines first
     (LM Studio works requests one by one, a machine busy with a long agent job would make every decision time out)."""
     if dm and dm.get("base_url"):
-        return dm["model"], dm["base_url"].rstrip("/")
-    rows = engine.db.q("""SELECT o.model_id m, o.size_bytes size, e.base_url, d.display_name dn FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
+        return dm["model"], dm["base_url"].rstrip("/"), ""
+    rows = engine.db.q("""SELECT o.model_id m, o.size_bytes size, o.kind, e.base_url, d.display_name dn FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                           WHERE o.loaded=1 AND d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus')""")
     rows = [r for r in rows if not NOT_CHAT.search(r["m"]) and r["base_url"]]
     want = (dm or {}).get("model")
@@ -270,9 +271,10 @@ def decision_target(engine, dm) -> tuple[str, str] | None:
     infl = engine.flow.inflight()
     def key(r):
         b = param_b(r["m"]) or ((r["size"] or 0) / 0.6e9) or 8.0
-        return (infl.get(r["dn"], 0) > 0, b < 2, b)      # idle first; tiny (<2B) models judge badly, so the smallest model from 2B up
+        dec = r.get("kind") == "decision"
+        return (infl.get(r["dn"], 0) > 0, not dec, b < 2 and not dec, b)   # idle first, then real decision models; tiny (<2B) chat models judge badly
     r = min(rows, key=key)
-    return r["m"], r["base_url"].rstrip("/") + "/v1"
+    return r["m"], r["base_url"].rstrip("/") + "/v1", r.get("kind") or ""
 
 
 def _content_json(r) -> dict:
@@ -284,9 +286,43 @@ def _content_json(r) -> dict:
     return json.loads(m.group(0) if m else txt)
 
 
-async def smart_category(target: tuple[str, str], f: dict) -> tuple[str, str]:
+SYSTEMONE_Q = {"type": "choice", "instructions": "Wie schwer ist diese Anfrage für ein Sprachmodell?",
+               "criteria": {"klein": "kurze Frage, Smalltalk, Umformulieren, einfache Fakten",
+                            "mittel": "normale Texte, Zusammenfassungen, kleine Code-Schnipsel, Erklärungen",
+                            "gross": "schwieriges Denken, Mathematik, größere Programmierung, lange Dokumente, Agenten mit Werkzeugen"}}
+
+
+def systemone_choice(j: dict, key: str, options) -> str:
+    """The answer of /v1/systemone for one question -> one of `options`. The answer may be a plain string or an object; we take what matches."""
+    a = (j.get("answers") or {}).get(key)
+    if isinstance(a, str) and a in options:
+        return a
+    if isinstance(a, dict):
+        for k in ("choice", "value", "answer", "label", "result", "selected"):
+            if isinstance(a.get(k), str) and a[k] in options:
+                return a[k]
+    hits = [o for o in options if f'"{o}"' in json.dumps(a)]
+    if len(hits) == 1:
+        return hits[0]
+    raise ValueError(f"unklare Antwort {str(a)[:80]}")
+
+
+async def systemone_category(target, f: dict) -> tuple[str, str]:
+    body = {"model": target[0], "state": f"Eckdaten: ca. {f['tokens']} Token, Code={'ja' if f['code'] else 'nein'}, Werkzeuge={'ja' if f['tools'] else 'nein'}, "
+                                         f"Bilder={'ja' if f['image'] else 'nein'}\nAnfrage:\n{f['head']}",
+            "questions": {"kategorie": SYSTEMONE_Q}}
+    async with httpx.AsyncClient(timeout=SMART_DEADLINE + 1) as c:
+        r = await c.post(target[1] + "/systemone", json=body)
+        r.raise_for_status()
+    return systemone_choice(r.json(), "kategorie", ("klein", "mittel", "gross")), "Decision-Modell"
+
+
+async def smart_category(target: tuple, f: dict) -> tuple[str, str]:
     """Ask the decision model for a size class plus a short reason. It never names a concrete model:
-    which machine actually gets the request stays with load_aware (queue, failures, context, fixed tiers)."""
+    which machine actually gets the request stays with load_aware (queue, failures, context, fixed tiers).
+    A real decision model (LM Studio) answers through /v1/systemone, a chat model through /chat/completions."""
+    if len(target) > 2 and target[2] == "decision":
+        return await systemone_category(target, f)
     body = {"model": target[0], "max_tokens": 150, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
             "messages": [{"role": "system", "content": SMART_SYS},
                          {"role": "user", "content": f"Eckdaten: ca. {f['tokens']} Token, Code={'ja' if f['code'] else 'nein'}, Werkzeuge={'ja' if f['tools'] else 'nein'}, Bilder={'ja' if f['image'] else 'nein'}\nAnfrage:\n{f['head']}"}],
@@ -367,7 +403,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     if not choice and not smart and dm and len(names) > 1:              # old path: the decision model names a model directly (only when no classifier answered)
         try:
             target = decision_target(engine, dm)
-            if not target:
+            if not target or (len(target) > 2 and target[2] == "decision"):
                 raise LookupError("nicht geladen")
             desc = engine.s("model_descriptions", {}) or {}
             listing = "\n".join(f"- {n}: {desc.get(n, '')}" for n in names)

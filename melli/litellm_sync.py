@@ -78,7 +78,7 @@ class Sync:
     def desired(self) -> dict[str, dict]:
         db = self.e.db
         want = {}
-        rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, d.gpu_stats, e.id eid, e.status, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
+        rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, o.kind, d.gpu_stats, e.id eid, e.status, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
                        FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                        WHERE d.state='active'""")
         # speech servers that start on demand stay registered while stopped: the hook starts them before the request goes out
@@ -93,7 +93,7 @@ class Sync:
                     want[did] = {"model_name": name, "litellm_params": {"model": "openai/" + r["model_id"], "api_base": base, "api_key": "melli-local", "order": 1},
                                  "model_info": {"id": did, "melli": True, "device": r["display_name"], "loaded": True, "server": r["server_type"], "mode": mode},
                                  "sig": json.dumps([name, base, r["model_id"], mode], sort_keys=True)}
-        rows = [r for r in usable if r["server_type"] not in NON_CHAT and fits_memory(r)]
+        rows = [r for r in usable if r["server_type"] not in NON_CHAT and r.get("kind") != "decision" and fits_memory(r)]   # decision models cannot chat
         aliases = db.q("SELECT * FROM aliases")
         exts = [x for x in db.q("SELECT * FROM externals WHERE enabled=1")]
         rules = {x["name"]: x["rule"] for x in exts}
