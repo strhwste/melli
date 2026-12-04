@@ -324,6 +324,11 @@ class DecisionRouting(unittest.TestCase):
     def test_systemone_answer_shapes(self):
         from melli.auto import systemone_choice
         opts = ("klein", "mittel", "gross")
+        live = {"model": "d1-2b", "answers": {"k": {"type": "choice", "choice": "gross", "probabilities": {"klein": 0.006, "mittel": 0.019, "gross": 0.975},
+                                                  "confidence": 0.975}}, "usage": {"input_tokens": 116, "output_tokens": 0}}   # LM Studio, LiquidAI d1-2B, 2026-12-04
+        self.assertEqual(systemone_choice(live, "k", opts), "gross")
+        from melli.plugins import lms_kind
+        self.assertEqual(lms_kind("decision"), "decision")                                                 # LM Studio /api/v1/models: "type": "decision"
         self.assertEqual(systemone_choice({"answers": {"k": "mittel"}}, "k", opts), "mittel")
         self.assertEqual(systemone_choice({"answers": {"k": {"value": "klein"}}}, "k", opts), "klein")
         self.assertEqual(systemone_choice({"answers": {"k": {"probabilities": {"gross": 0.9}}}}, "k", opts), "gross")
