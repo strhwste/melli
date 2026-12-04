@@ -307,22 +307,34 @@ def systemone_choice(j: dict, key: str, options) -> str:
     raise ValueError(f"unklare Antwort {str(a)[:80]}")
 
 
-async def systemone_category(target, f: dict) -> tuple[str, str]:
-    body = {"model": target[0], "state": f"Eckdaten: ca. {f['tokens']} Token, Code={'ja' if f['code'] else 'nein'}, Werkzeuge={'ja' if f['tools'] else 'nein'}, "
-                                         f"Bilder={'ja' if f['image'] else 'nein'}\nAnfrage:\n{f['head']}",
-            "questions": {"kategorie": SYSTEMONE_Q}}
+async def systemone_ask(target, state: str, questions: dict) -> dict:
+    """One /v1/systemone call, several questions at once -> {question id: answer}."""
     async with httpx.AsyncClient(timeout=SMART_DEADLINE + 1) as c:
-        r = await c.post(target[1] + "/systemone", json=body)
+        r = await c.post(target[1] + "/systemone", json={"model": target[0], "state": state, "questions": questions})
         r.raise_for_status()
-    return systemone_choice(r.json(), "kategorie", ("klein", "mittel", "gross")), "Decision-Modell"
+    return r.json().get("answers") or {}
 
 
-async def smart_category(target: tuple, f: dict) -> tuple[str, str]:
+def _eckdaten(f: dict) -> str:
+    return f"Eckdaten: ca. {f['tokens']} Token, Code={'ja' if f['code'] else 'nein'}, Werkzeuge={'ja' if f['tools'] else 'nein'}, Bilder={'ja' if f['image'] else 'nein'}"
+
+
+async def systemone_category(target, f: dict, extra: dict | None = None, answers: dict | None = None) -> tuple[str, str]:
+    """extra: more questions for the same call (the privacy check, which then needs the whole conversation, not only the last message)."""
+    text = f.get("_privacy_state") if extra else None
+    a = await systemone_ask(target, f"{_eckdaten(f)}\nAnfrage:\n{text or f['head']}", {"kategorie": SYSTEMONE_Q, **(extra or {})})
+    if answers is not None:
+        answers.update(a)
+    return systemone_choice({"answers": a}, "kategorie", ("klein", "mittel", "gross")), "Decision-Modell"
+
+
+async def smart_category(target: tuple, f: dict, extra: dict | None = None, answers: dict | None = None) -> tuple[str, str]:
     """Ask the decision model for a size class plus a short reason. It never names a concrete model:
     which machine actually gets the request stays with load_aware (queue, failures, context, fixed tiers).
-    A real decision model (LM Studio) answers through /v1/systemone, a chat model through /chat/completions."""
+    A real decision model (LM Studio) answers through /v1/systemone, a chat model through /chat/completions.
+    extra/answers: further /v1/systemone questions (privacy), answered in the same call; chat models ignore them."""
     if len(target) > 2 and target[2] == "decision":
-        return await systemone_category(target, f)
+        return await systemone_category(target, f, extra, answers)
     body = {"model": target[0], "max_tokens": 150, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False},
             "messages": [{"role": "system", "content": SMART_SYS},
                          {"role": "user", "content": f"Eckdaten: ca. {f['tokens']} Token, Code={'ja' if f['code'] else 'nein'}, Werkzeuge={'ja' if f['tools'] else 'nein'}, Bilder={'ja' if f['image'] else 'nein'}\nAnfrage:\n{f['head']}"}],
@@ -349,11 +361,20 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     avail = best_per_model(rows_all)
     names = [a["m"] for a in avail]
     key = convo_key(req.get("messages")) + ("|" + ",".join(sorted(candidates)) if candidates else "")
+    from . import privacy
+    pcfg = privacy.settings(engine)
+    gate = pcfg["enabled"] and not req.get("local_only")               # a key that must stay local is never checked, never opened up
+    private, pwhy = (None, "") if gate else (True, "")                  # None = not cleared yet; only an explicit „unbedenklich“ clears it
+    hit = privacy.rule_hit(pcfg, privacy.text_of(req)) if gate else None
+    if hit:
+        private, pwhy = True, f"Datenschutz: {hit} erkannt, bleibt lokal"
     s = STICKY.get(key)
     o = opts(engine); infl = engine.flow.inflight()
     sticky_busy = bool(s) and o["overflow"] and all(infl.get(r["dn"], 0) >= o["max_queue"] for r in rows_all if r["m"] == s[0]) if s else False
     if s and not dry and s[0] in names and time.time() - s[1] < STICKY_TTL and not sticky_busy:          # same conversation, same model (unless its machine is jammed)
-        return {"model": s[0], "reason": "gleiche Unterhaltung", "ms": 0}
+        if private is not False:
+            req["local_only"] = True
+        return {"model": s[0], "reason": "gleiche Unterhaltung" + (f" · {pwhy}" if pwhy else ""), "private": private is not False, "ms": 0}
     f = features(req)
     ready = [a for a in avail if a["loaded"]] or avail      # `auto` = the best of what is ready NOW; loading a model on someone's PC is not its call
     ready_rows = [r for r in rows_all if r["loaded"]] or rows_all
@@ -369,8 +390,13 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         target = decision_target(engine, dm)
         if target:
             t1 = time.time()
+            ask = {"datenschutz": privacy.question(pcfg)} if private is None else None
+            f["_privacy_state"] = privacy.state(req) if ask else None
+            answers: dict = {}
             try:
-                cat, why = await asyncio.wait_for(smart_category(target, f), timeout=min(float(engine.s("smart_timeout", SMART_DEADLINE)), SMART_DEADLINE))
+                cat, why = await asyncio.wait_for(smart_category(target, f, ask, answers), timeout=min(float(engine.s("smart_timeout", SMART_DEADLINE)), SMART_DEADLINE))
+                if "datenschutz" in answers:
+                    private, pwhy = privacy.verdict(answers["datenschutz"], pcfg)
                 trace: list[str] = []
                 m, note = load_aware(engine, ready_rows, cat, f, tiers, trace)
                 if m:
@@ -425,8 +451,22 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         if m:
             choice, reason = m, (reason or prefix + "Strategie Schnell: geladen vor Priorität") + (f" · {note}" if note else "")
             detail = " | ".join(trace)
+    if private is None and o.get("allow_external"):                    # could go out (Issue #5) and is not cleared yet: ask a decision model now
+        target = decision_target(engine, dm)
+        if target and len(target) > 2 and target[2] == "decision":
+            try:
+                a = await asyncio.wait_for(systemone_ask(target, f"{_eckdaten(f)}\nAnfrage:\n{privacy.state(req)}", {"datenschutz": privacy.question(pcfg)}), timeout=SMART_DEADLINE)
+                private, pwhy = privacy.verdict(a.get("datenschutz"), pcfg)
+            except Exception as ex:
+                pwhy = f"Datenschutz nicht prüfbar ({type(ex).__name__}), bleibt lokal"
+        else:
+            pwhy = "Datenschutz: kein Decision-Modell geladen, bleibt lokal"
+    if private is not False:
+        req["local_only"] = True                                         # fail-closed: whatever comes next (external providers) sees a local-only request
+    if pwhy and (private or o.get("allow_external")):
+        reason = (reason + " · " if reason else "") + pwhy
     if choice and not dry:                                   # a dry run must not remember anything
         STICKY[key] = (choice, time.time())
     # second choices: other ready models, so a failure of the first does not end the request
     others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -a["priority"])) if a["m"] != choice]
-    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others[:2], "cat": cat_used, "ms": int((time.time() - t0) * 1000)}
+    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others[:2], "cat": cat_used, "private": private is not False, "ms": int((time.time() - t0) * 1000)}

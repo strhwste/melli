@@ -260,7 +260,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
-    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "privacy", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
@@ -870,6 +870,20 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not text:
             raise HTTPException(400, "Bitte einen Text eingeben")
         return await auto.decide(engine, {"messages": [{"role": "user", "content": text[:8000]}]}, dry=True)
+
+    @app.post("/api/privacy/try", dependencies=[Depends(authed)])
+    async def privacy_try(body: dict):
+        """Would this text stay in the house? Rules first, then a loaded decision model. Sends the text nowhere else."""
+        from . import privacy
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(400, "Bitte einen Text eingeben")
+        return await privacy.check(engine, {"messages": [{"role": "user", "content": text[:20000]}]})
+
+    @app.get("/api/privacy/categories", dependencies=[Depends(authed)])
+    async def privacy_categories():
+        from . import privacy
+        return {"categories": [{"key": k, "label": v[0], "hint": v[1]} for k, v in privacy.CATEGORIES.items()], "settings": privacy.settings(engine)}
 
     @app.post("/internal/decide", dependencies=[Depends(internal)])
     async def internal_decide(body: dict):

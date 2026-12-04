@@ -137,6 +137,7 @@ function Routing({ models }) {
       ${rows.length ? '' : html`<div class="dim">Noch kein Alias.</div>`}<div class="row" style="margin-top:10px"><button class="btn pri" onClick=${saveAliases}><${Icon} name="save"/> Aliase speichern</button></div><//>
     <${AutoTuning} s=${s} reload=${loadS}/>
     <${AutoMode} s=${s} reload=${loadS} names=${(models || []).map((m) => m.model)}/>
+    <${Privacy} reload=${loadS}/>
     <${Section} title="Automatische Modellwahl (auto)" sub="Der Name „auto“ lässt Melli das Modell aus der Anfrage wählen: kleine Fragen ans kleine Modell, Code ans große. Dafür braucht es ein kleines Embedding-Modell auf irgendeiner Maschine (z. B. nomic-embed), das ist schnell (rund 100 ms).">
       <div class="fgrid"><${Field} label="Embedding-Modell"><input value=${emb.model} onInput=${(e) => setEmb({ ...emb, model: e.target.value })} placeholder="text-embedding-nomic-embed-text-v1.5" list="modelnames"/><//>
         <${Field} label="Adresse des Servers"><input value=${emb.base_url} onInput=${(e) => setEmb({ ...emb, base_url: e.target.value })} placeholder="http://192.168.178.175:1234/v1"/><//></div>
@@ -168,6 +169,35 @@ function AutoMode({ s, reload, names }) {
     <div class="dim" style="margin-bottom:6px">Schreiben Sie eine Beispiel-Anfrage. Melli zeigt, welches Modell gewählt würde und warum. Es wird nichts gesendet und nichts gemerkt. (Erst speichern, wenn Sie die neue Einstellung testen wollen.)</div>
     <div class="row"><input class="sp" value=${txt} onInput=${(e) => setTxt(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && txt.trim()) tryIt(); }} placeholder="z. B. Schreib mir ein Python-Programm, das …"/><button class="btn" disabled=${busy || !txt.trim()} onClick=${tryIt}><${Icon} name="play"/> ${busy ? 'Prüfe …' : 'Prüfen'}</button></div>
     ${res ? html`<div class="card" style="background:var(--bg);margin-top:10px">${res.model ? html`<div><b>${shortModel(res.model)}</b> <span class="dim">· ${res.ms} ms</span></div>` : html`<div><b>Kein Modell verfügbar</b></div>`}<div class="dim">${res.reason}</div></div>` : ''}<//>`;
+}
+
+/* Datenschutz for `auto`: what must never go to a cloud provider. Rules catch the clear cases, a decision model judges the rest; if unsure, local. */
+function Privacy({ reload }) {
+  const [d, setD] = useState(null), [txt, setTxt] = useState(''), [res, setRes] = useState(null), [busy, setBusy] = useState(false);
+  useEffect(() => { api('/api/privacy/categories').then((r) => setD({ ...r, words: r.settings.words.join('\n') })).catch(errMsg); }, []);
+  if (!d) return '';
+  const st = d.settings, set = (k, v) => setD({ ...d, settings: { ...st, [k]: v } });
+  const toggle = (k) => set('categories', st.categories.includes(k) ? st.categories.filter((c) => c !== k) : [...st.categories, k]);
+  const save = async () => {
+    try {
+      await api('/api/settings', { method: 'PUT', body: { privacy: { ...st, words: d.words.split(/[\n,]/).map((w) => w.trim()).filter(Boolean) } } });
+      toast('Gespeichert'); reload();
+    } catch (e) { errMsg(e); }
+  };
+  const tryIt = async () => { setBusy(true); setRes(null); try { setRes(await api('/api/privacy/try', { method: 'POST', body: { text: txt } })); } catch (e) { errMsg(e); } setBusy(false); };
+  return html`<${Section} title="Datenschutz: was bleibt im Haus?" sub="Bevor „auto“ eine Anfrage an einen Cloud-Anbieter (z. B. OpenRouter) gibt, prüft Melli, ob persönliche Daten drin sind. Dann bleibt sie bei Ihren Rechnern, auch wenn das Modell dort schwächer ist. Im Zweifel bleibt sie immer lokal.">
+    <label class="row" style="gap:8px;margin:4px 0 10px"><input type="checkbox" checked=${st.enabled} onChange=${(e) => set('enabled', e.target.checked)}/><b>Prüfung einschalten</b></label>
+    <div class="dim" style="margin-bottom:6px">Was gilt für Sie als privat?</div>
+    ${d.categories.map((c) => html`<label class="row" key=${c.key} style="gap:8px;margin:6px 0;align-items:flex-start"><input type="checkbox" checked=${st.categories.includes(c.key)} onChange=${() => toggle(c.key)}/><span class="sp" style="min-width:0"><b>${c.label}</b><div class="dim">${c.hint}</div></span></label>`)}
+    <label class="field" style="margin-top:10px"><span class="fl">Wörter und Namen, die nie hinausgehen</span>
+      <textarea rows="3" value=${d.words} onInput=${(e) => setD({ ...d, words: e.target.value })} placeholder="ein Eintrag pro Zeile, z. B. Vornamen der Kinder, Straße, Firmenname"></textarea>
+      <span class="dim fh">Kommt eines davon in der Unterhaltung vor, bleibt sie lokal, ohne weitere Prüfung.</span></label>
+    <div class="dim" style="margin-top:8px">Fest eingebaut: Kontonummern (IBAN), Kreditkarten, E-Mail-Adressen, Telefonnummern, Passwörter und Zugangsschlüssel. Alles andere beurteilt ein geladenes Decision-Modell (Seite Modelle → Empfehlungen). Ist keins geladen, bleibt alles lokal.</div>
+    <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button></div>
+    <h4 style="margin:16px 0 6px">Ausprobieren</h4>
+    <div class="row"><input class="sp" value=${txt} onInput=${(e) => setTxt(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && txt.trim()) tryIt(); }} placeholder="z. B. Mein Sohn hat seit gestern Fieber, was tun?"/><button class="btn" disabled=${busy || !txt.trim()} onClick=${tryIt}><${Icon} name="play"/> ${busy ? 'Prüfe …' : 'Prüfen'}</button></div>
+    ${res ? html`<div class="attn ${res.private ? 'busy' : ''}" style="margin:10px 0 0"><${Icon} name=${res.private ? 'lock' : 'circle-check'} size=${20}/><div class="sp"><b>${res.private ? 'Bleibt im Haus' : 'Dürfte in die Cloud'}</b> <span class="dim">· ${res.ms} ms</span><div class="dim">${res.reason}</div></div></div>` : ''}
+    <div class="dim" style="margin-top:6px">Gespeicherte Einstellungen gelten fürs Ausprobieren. Der Text geht nur an Ihr eigenes Decision-Modell.</div><//>`;
 }
 
 /* Fine-tuning of `auto` and protection against jams: everything here is optional and explained. */
