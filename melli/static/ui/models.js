@@ -44,7 +44,9 @@ function Storage() {
     <p class="dim" style="font-size:12px;margin-top:10px">Freier Plattenplatz kommt aus der Bestandsaufnahme auf der Geräteseite (gemessen auf dem Systemlaufwerk).</p></div>`;
 }
 
-/* ---------------------------------------------------------------- Empfehlungen */
+/* ---------------------------------------------------------------- Empfehlungen: je Rechner */
+const VERDICT = { ok: ['ok', 'passt'], zu_gross: ['bad', 'zu groß'], ueberholt: ['busy', 'überholt'], doppelt: ['busy', 'doppelt'], hilfsmodell: ['', 'Hilfsmodell'] };
+
 function Recommend() {
   const [S, setS] = useState(null), [busy, setBusy] = useState(false), [dls, setDls] = useState([]);
   useEffect(() => { api('/api/models/recommend').then(setS).catch((e) => toast(e.message)); }, []);
@@ -58,50 +60,67 @@ function Recommend() {
     try { setS(await api('/api/models/recommend', { method: 'POST', body: { refresh } })); } catch (e) { toast(e.message); }
     setBusy(false);
   };
-  const download = async (repo, quant, m, server) => {
+  const download = async (mc, repo, quant, server) => {
     const body = { repo, quant, server };
     for (;;) {
-      try { await api(`/api/devices/${m.device_id}/download`, { method: 'POST', body }); toast(`Download auf ${m.device} gestartet`); setDls(await api('/api/models/downloads')); break; }
+      try { await api(`/api/devices/${mc.id}/download`, { method: 'POST', body }); toast(`Download auf ${mc.name} gestartet`); setDls(await api('/api/models/downloads')); break; }
+      catch (e) { if (/Trotzdem/.test(e.message) && !body.confirm && confirm(e.message)) { body.confirm = true; continue; } toast(e.message); break; }
+    }
+  };
+  const remove = async (mc, x) => {
+    const body = { model: x.id, server: x.server };
+    const ep = (mc.endpoints || {})[x.server];
+    if (ep) body.endpoint_id = ep;
+    for (;;) {
+      try { await api(`/api/devices/${mc.id}/models/delete`, { method: 'POST', body }); toast(`${x.id} gelöscht`); run(false); break; }
       catch (e) { if (/Trotzdem/.test(e.message) && !body.confirm && confirm(e.message)) { body.confirm = true; continue; } toast(e.message); break; }
     }
   };
   if (!S) return html`<div class="card"><div class="empty">Lade …</div></div>`;
-  const last = S.last;
+  const last = S.last && S.last.machines ? S.last : null;           // older result format (before „je Rechner“) is simply ignored
+  const byId = Object.fromEntries((last ? last.machines : []).map((m) => [m.id, m]));
   return html`<div>
-    <h2 style="margin-top:0">Deine Hardware</h2>
-    <div class="grid">${S.machines.map((m) => html`<div class="card" key=${m.id}>
-      <div class="row"><${Icon} name="cpu"/><b class="sp">${m.name}</b><span class=${'pill ' + (m.budget.gb ? 'acc' : 'busy')}>${m.budget.gb ? `${gb(m.budget.gb)} für Modelle` : 'Speicher unbekannt'}</span></div>
-      <div class="dim" style="font-size:12px;margin-top:4px">${m.hardware || 'Hardware nicht eingetragen'} · ${m.servers.map((s) => SERVER[s] || s).join(', ')}${m.online ? '' : ' · aus'}</div>
-      <div class="dim" style="font-size:12px">${m.budget.source}</div></div>`)}</div>
-    ${S.machines.length ? '' : html`<div class="card"><div class="empty">Keine Maschine mit LM Studio oder Ollama im Pool.</div></div>`}
-
-    <div class="row" style="margin:18px 0 8px"><h2 class="sp" style="margin:0">Empfehlungen</h2>
-      <button class="btn pri" disabled=${busy} onClick=${() => run(false)}><${Icon} name=${busy ? 'loader-circle' : 'sparkles'} cls=${busy ? 'spin' : ''}/> ${busy ? 'Suche und bewerte …' : last ? 'Neu bewerten' : 'Empfehlungen holen'}</button>
-      ${last ? html`<button class="btn ghost" disabled=${busy} title="Liste von Hugging Face neu laden statt aus dem Tagesspeicher" onClick=${() => run(true)}><${Icon} name="refresh-cw"/></button>` : ''}</div>
-    <p class="dim" style="margin:0 0 10px;font-size:13px">Melli holt beliebte, aktuelle Modelle von Hugging Face, prüft, auf welche deiner Maschinen sie passen, und lässt ein Modell aus deinem Pool je Einsatz auswählen. Die Auswahl läuft lokal; an Hugging Face geht nur eine allgemeine Suche. Das kann ein paar Minuten dauern.</p>
-    ${busy && !last ? html`<div class="card"><div class="empty">Das dauert etwas …</div></div>` : ''}
-    ${last ? html`<div class="dim" style="font-size:12px;margin-bottom:8px">${last.source === 'lokal' ? '✓ ' : ''}${last.note} · Stand ${day(last.ts)}</div>
-      ${Object.entries(last.uses).map(([u, spec]) => html`<div class="card" key=${u} style="margin-bottom:12px">
-        <h3 style="margin:0">${spec.label}</h3><div class="dim" style="font-size:12px;margin-bottom:6px">${spec.hint}</div>
-        <div class="log">${(last.by_use[u] || []).map((r) => html`<${Pick} key=${r.repo} r=${r} m=${last.models[r.repo]} need=${spec.ctx} dls=${dls} download=${download}/>`)}
-          ${(last.by_use[u] || []).length ? '' : html`<div class="empty">Nichts gefunden, das auf deine Hardware passt.</div>`}</div></div>`)}
-      <p class="dim" style="font-size:12px">Kontext und Größe sind Schätzungen (Modell im Format ${'Q4_K_M'} plus Zwischenspeicher für den Kontext), nicht auf deinen Geräten gemessen.</p>` : ''}
-    ${dls.length ? html`<h2>Downloads</h2><div class="card"><div class="log">${dls.map((d) => html`<${DlRow} key=${d.id} d=${d}/>`)}</div></div>` : ''}</div>`;
+    <div class="row" style="margin-bottom:8px"><span class="sp dim" style="font-size:13px">Für jeden Rechner: was sich lohnt, was schon drauf ist und ob es noch passt. Modelle kommen von Hugging Face (nur eine allgemeine Suche geht raus), ausgewählt wird lokal. Dauert ein paar Minuten.</span>
+      <button class="btn pri" disabled=${busy} onClick=${() => run(false)}><${Icon} name=${busy ? 'loader-circle' : 'sparkles'} cls=${busy ? 'spin' : ''}/> ${busy ? 'Prüfe …' : last ? 'Neu prüfen' : 'Empfehlungen holen'}</button>
+      ${last ? html`<button class="btn ghost" disabled=${busy} title="Liste von Hugging Face neu laden statt aus dem Tagesspeicher" aria-label="Liste neu laden" onClick=${() => run(true)}><${Icon} name="refresh-cw"/></button>` : ''}</div>
+    ${last ? html`<div class="dim" style="font-size:12px;margin-bottom:10px">Stand ${day(last.ts)} · Kontext und Größe sind Schätzungen, nicht auf deinen Geräten gemessen.</div>` : ''}
+    ${dls.length ? html`<div class="card" style="margin-bottom:12px"><h3 style="margin:0 0 4px">Downloads</h3><div class="log">${dls.map((d) => html`<${DlRow} key=${d.id} d=${d}/>`)}</div></div>` : ''}
+    ${S.machines.map((mc) => html`<${MachineCard} key=${mc.id} mc=${mc} r=${byId[mc.id]} last=${last} dls=${dls} busy=${busy} download=${download} remove=${remove}/>`)}
+    ${S.machines.length ? '' : html`<div class="card"><div class="empty">Keine Maschine mit LM Studio oder Ollama im Pool.</div></div>`}</div>`;
 }
 
-function Pick({ r, m, need, dls, download }) {
-  if (!m) return '';
-  return html`<div class="li" style="align-items:center">
-    <div class="sp" style="min-width:220px"><b>${shortModel(m.repo)}</b> <span class="dim mono" style="font-size:11px">${m.repo}</span>
-      ${m.installed ? html` <span class="pill ok">schon vorhanden</span>` : ''}
-      <div style="font-size:13px">${r.why}</div>
-      <div class="dim" style="font-size:12px">${m.params_b} Mrd. Parameter · ${gb(m.size_gb)}${m.size_exact ? '' : ' (geschätzt)'} · ${m.quant} · Stand ${m.updated}${m.vision ? ' · versteht Bilder' : ''}</div></div>
-    <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">${m.fits.map((f) => {
-      const run = dls.find((d) => d.device_id === f.device_id && d.repo === m.repo && d.status === 'downloading');
-      return html`<span key=${f.device_id} class="row" style="gap:4px">
-        <span class=${'pill ' + (f.ctx >= need ? 'ok' : 'busy')} title="geschätzter Kontext auf dieser Maschine">${f.device} · ~${ctxK(f.ctx)}</span>
-        ${f.servers.map((s) => html`<button key=${s} class="btn sm" disabled=${!!run} title=${`Auf ${f.device} mit ${SERVER[s] || s} herunterladen`} aria-label=${`Auf ${f.device} mit ${SERVER[s] || s} herunterladen`} onClick=${() => download(m.repo, m.quant, f, s)}><${Icon} name="download" size=${13}/>${f.servers.length > 1 ? ' ' + (SERVER[s] || s) : ''}</button>`)}</span>`;
-    })}</div></div>`;
+function MachineCard({ mc, r, last, dls, busy, download, remove }) {
+  const running = (repo) => dls.find((d) => d.device_id === mc.id && d.repo === repo && d.status === 'downloading');
+  return html`<div class="card" style="margin-bottom:14px">
+    <div class="row"><${Icon} name="cpu"/><b class="sp">${mc.name}</b><span class=${'pill ' + (mc.budget.gb ? 'acc' : 'busy')}>${mc.budget.gb ? `${gb(mc.budget.gb)} für Modelle` : 'Speicher unbekannt'}</span></div>
+    <div class="dim" style="font-size:12px;margin-top:4px">${mc.hardware || 'Hardware nicht eingetragen'} · ${mc.servers.map((s) => SERVER[s] || s).join(', ')}${mc.online ? '' : ' · aus'} · ${mc.budget.source}</div>
+    ${!mc.budget.gb ? html`<div class="empty">Trag beim Gerät „Speicher für Modelle“ ein (beim Mac etwa ¾ des Arbeitsspeichers), dann kann Melli hier empfehlen.</div>`
+    : !r ? html`<div class="empty">${busy ? 'wird geprüft …' : last ? 'Neu prüfen, um diesen Rechner zu sehen.' : 'Noch nicht geprüft.'}</div>`
+    : html`
+      <div class="dim" style="font-size:12px;margin:6px 0 2px">${r.source === 'lokal' ? '✓ ' : ''}${r.note}</div>
+      ${Object.entries(last.uses).map(([u, spec]) => html`<div key=${u} style="margin-top:10px">
+        <div><b>${spec.label}</b> <span class="dim" style="font-size:12px">${spec.hint}</span></div>
+        <div class="log">${(r.by_use[u] || []).map((p) => { const m = last.models[p.repo]; if (!m) return ''; const run = running(p.repo); return html`<div class="li" key=${p.repo} style="align-items:center">
+          <div class="sp" style="min-width:200px"><b>${shortModel(m.repo)}</b> ${p.installed ? html`<span class="pill ok">schon drauf</span>` : ''}
+            <div style="font-size:13px">${p.why}</div>
+            <div class="dim" style="font-size:12px">${m.params_b} Mrd. Parameter · ${gb(m.size_gb)}${m.size_exact ? '' : ' (geschätzt)'} · ~${ctxK(p.ctx)} Kontext · Stand ${m.updated}${m.vision ? ' · versteht Bilder' : ''}</div></div>
+          <div class="row" style="gap:6px">${p.installed ? '' : mc.servers.map((s) => html`<button key=${s} class="btn sm" disabled=${!!run || !mc.online} title=${mc.online ? `Mit ${SERVER[s] || s} herunterladen` : 'Rechner ist aus'} onClick=${() => download(mc, m.repo, m.quant, s)}><${Icon} name="download" size=${13}/> ${SERVER[s] || s}</button>`)}</div></div>`; })}
+          ${(r.by_use[u] || []).length ? '' : html`<div class="empty">Nichts gefunden, das hier passt.</div>`}</div></div>`)}
+      <div style="margin-top:14px"><b>Schon drauf</b> <span class="dim" style="font-size:12px">passt das noch?</span>
+        <div class="log">${r.installed.map((x) => { const [cls, label] = VERDICT[x.verdict] || ['', x.verdict]; return html`<div class="li" key=${x.server + x.id} style="align-items:center">
+          <span class="sp"><span title=${x.id}>${shortModel(x.id)}</span> <span class="dim" style="font-size:12px">${SERVER[x.server] || x.server} · ${gb(x.size_gb)}${x.uses_30d ? ` · ${x.uses_30d}× in 30 Tagen` : ''}</span>
+            ${x.note ? html`<div class="dim" style="font-size:12px">${x.note}</div>` : ''}</span>
+          <span class=${'pill ' + cls}>${label}</span>
+          ${x.delete ? (x.server === 'ollama' ? html`<button class="btn sm danger" disabled=${!mc.online} title=${mc.online ? 'Von der Platte löschen' : 'Rechner ist aus'} onClick=${() => remove(mc, x)}><${Icon} name="trash-2" size=${13}/> Löschen</button>`
+            : html`<span class="dim" style="font-size:12px" title="LM Studio bietet kein Löschen über die Schnittstelle">Löschempfehlung: in LM Studio unter „Meine Modelle“</span>`) : ''}</div>`; })}
+          ${r.installed.length ? '' : html`<div class="empty">Keine Modelle bekannt (Rechner war noch nie an, während Melli nachgesehen hat).</div>`}</div></div>
+      <div style="margin-top:14px"><b>Sprache (Whisper)</b>
+        <div class="li" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 2px">
+          <span class="sp">${shortModel(r.speech.recommended.id)} <span class="dim" style="font-size:12px">${gb(r.speech.recommended.size_gb)} · ${r.speech.recommended.why}</span>
+            ${r.speech.installed.length ? html`<div class="dim" style="font-size:12px">vorhanden: ${r.speech.installed.map(shortModel).join(', ')}</div>` : ''}</span>
+          ${r.speech.has_it ? html`<span class="pill ok">schon drauf</span>`
+            : r.speech.has_server ? html`<button class="btn sm" disabled=${!mc.online || !!running(r.speech.recommended.id)} onClick=${() => download(mc, r.speech.recommended.id, '', 'whisper')}><${Icon} name="download" size=${13}/> Whisper</button>`
+            : html`<span class="dim" style="font-size:12px">Auf diesem Rechner läuft kein Whisper-Server.</span>`}</div></div>`}</div>`;
 }
 
 function DlRow({ d }) {

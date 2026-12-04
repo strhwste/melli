@@ -92,8 +92,11 @@ _CACHE: dict = {}
 
 
 def base_name(repo: str) -> str:
-    n = repo.split("/", 1)[-1]
-    return re.sub(r"[-_.](gguf|GGUF)$", "", n).lower()
+    """One name per model across uploaders: 'bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF' and 'unsloth/Qwen3-4B-Instruct-2507-GGUF' -> 'qwen3-4b-2507'."""
+    n = repo.split("/", 1)[-1].lower()
+    n = re.sub(r"[-_.]gguf$", "", n)
+    n = re.sub(r"^[a-z]+_(?=[a-z])", "", n)                  # bartowski: "<org>_<model>"
+    return re.sub(r"-(instruct|it|chat)(?=-|$)", "", n)
 
 
 def params_from(m: dict) -> float | None:
@@ -193,46 +196,42 @@ async def exact_size(c: httpx.AsyncClient, cand: dict) -> dict:
     return {**cand, "quant": q[0], "size_gb": q[1], "size_exact": True} if q else cand
 
 
-# ------------------------------------------------------------------ fit and rules
-def fits(cand: dict, machines: list[dict]) -> list[dict]:
-    """-> [{device_id, device, ctx}] the machines this candidate runs on, with the estimated context."""
-    out = []
-    for mc in machines:
-        cx = round_ctx(max_ctx(cand["size_gb"], cand["params_b"], mc["budget"]["gb"]))
-        if cx:
-            if cand.get("ctx_model"):
-                cx = min(cx, cand["ctx_model"])
-            out.append({"device_id": mc["id"], "device": mc["name"], "ctx": cx, "servers": mc["servers"]})
-    return out
+# ------------------------------------------------------------------ fit and rules (always for ONE machine)
+def ctx_on(cand: dict, gb: float | None) -> int | None:
+    """Estimated context of this candidate on a machine with `gb` for models; None = does not fit."""
+    cx = round_ctx(max_ctx(cand["size_gb"], cand["params_b"], gb))
+    if cx and cand.get("ctx_model"):
+        cx = min(cx, cand["ctx_model"])
+    return cx
 
 
-def rule_score(cand: dict, use: str) -> float:
-    """Higher is better. Size (quality) within what fits, popularity, freshness; per use case its own taste."""
+def rule_score(cand: dict, use: str, ctx: int) -> float:
+    """Higher is better. On one machine: size (quality) within what fits, popularity, freshness; per use case its own taste."""
     pop = math.log10(1 + cand["downloads"]) + 0.5 * math.log10(1 + cand["likes"])
     fresh = max(0.0, 1 - _age_days(cand["updated"]) / 365)
-    best_ctx = max((f["ctx"] for f in cand["fits"]), default=0)
     pb = cand["params_b"]
     if use == "entscheidung":
         size = -abs(math.log2(max(pb, 0.5) / 4))                   # around 4B: smart enough, fast
         return size * 3 + pop + 2 * fresh
-    need = USES[use]["ctx"]
-    ctx_ok = 1.0 if best_ctx >= need else -3.0
+    ctx_ok = 1.0 if ctx >= USES[use]["ctx"] else -3.0
     size = math.log2(pb) * 1.5
     return size + pop + 2 * fresh + ctx_ok * 2 + (2.5 if use == "entwicklung" and cand["coder"] else 0)
 
 
 def rank_rules(cands: list[dict], n: int = 3) -> dict:
+    """cands carry `ctx` for the machine at hand -> {use: [{repo, why}]}"""
     out = {}
-    for use, spec in USES.items():
-        ok = [c for c in cands if c["fits"] and (use != "entscheidung" or c["params_b"] <= 9)]
-        top = sorted(ok, key=lambda c: -rule_score(c, use))[:n]
+    for use in USES:
+        ok = [c for c in cands if use != "entscheidung" or c["params_b"] <= 9]
+        top = sorted(ok, key=lambda c: -rule_score(c, use, c["ctx"]))[:n]
         out[use] = [{"repo": c["repo"], "why": rule_why(c, use)} for c in top]
     return out
 
 
 def rule_why(c: dict, use: str) -> str:
-    best = max(c["fits"], key=lambda f: f["ctx"])
-    parts = [f"auf {best['device']} ca. {best['ctx'] // 1024}k Kontext"]
+    parts = [f"ca. {c['ctx'] // 1024}k Kontext auf diesem Rechner"]
+    if use != "entscheidung" and c["ctx"] < USES[use]["ctx"]:
+        parts = [f"nur ca. {c['ctx'] // 1024}k Kontext hier (knapp)"]
     if use == "entwicklung" and c["coder"]:
         parts.append("auf Code trainiert")
     if c["vision"]:
@@ -240,19 +239,94 @@ def rule_why(c: dict, use: str) -> str:
     return ", ".join(parts)
 
 
+# ------------------------------------------------------------------ what is already on a machine
+FAMILY = re.compile(r"([a-z]+)[-_ ]?(\d+(?:\.\d+)?)(?![\d.]*\s*b\b)")
+
+
+def family(model_id: str) -> tuple[str, float] | None:
+    """'qwen3.5-9b' -> ('qwen', 3.5), 'gemma3:12b' -> ('gemma', 3.0), 'unsloth/gemma-4-12b-it-GGUF' -> ('gemma', 4.0). None if no generation in the name."""
+    n = model_id.lower().split("/")[-1].replace("hf.co/", "")
+    m = FAMILY.search(n)
+    if not m or m.group(1) in ("q", "iq", "ud", "f", "bf", "v", "e", "a"):
+        return None
+    return m.group(1), float(m.group(2))
+
+
+def model_key(mid: str) -> str:
+    """Same model, different spelling: 'qwen3.5:9b' (Ollama), 'qwen3.5-9b' (LM Studio), 'hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M' -> 'qwen3.59b'."""
+    n = mid.lower().split("/")[-1]
+    base, _, tag = n.partition(":")
+    if tag and not re.match(r"(ud-)?(i?q\d|f16|bf16|latest)", tag):
+        base = f"{base}-{tag}"
+    return re.sub(r"[^a-z0-9.]", "", base.replace("gguf", ""))
+
+
+def check_installed(models: list[dict], gb: float | None, recs: list[dict], used: dict[str, int]) -> list[dict]:
+    """Each model on the machine -> verdict ok | zu_gross | ueberholt | doppelt | hilfsmodell, with a short note and, where it makes sense, a delete hint.
+    recs: the candidates recommended for this machine (with ctx); used: model id -> calls in the last 30 days."""
+    from .auto import NOT_CHAT, param_b
+    out, seen = [], {}
+    for m in sorted(models, key=lambda x: -(x.get("size_gb") or 0)):
+        mid, size = m["id"], m.get("size_gb") or 0
+        r = {"id": mid, "server": m["server"], "size_gb": size, "loaded": m.get("loaded"), "uses_30d": used.get(mid, 0), "verdict": "ok", "note": "", "delete": False}
+        key = model_key(mid)
+        fam = family(mid)
+        if NOT_CHAT.search(mid) or (m.get("kind") and m["kind"] != "llm"):
+            r.update(verdict="hilfsmodell", note="Hilfsmodell (z. B. für die Einstufung), klein")
+        elif gb and size and size * 1.05 + 0.8 > gb:
+            r.update(verdict="zu_gross", delete=True, note=f"{size:g} GB passen nicht in die {gb:g} GB: läuft nur teilweise auf der Grafikkarte, also sehr langsam")
+        elif key in seen:
+            r.update(verdict="doppelt", delete=True, note=f"schon vorhanden ({SERVER_NAME.get(seen[key], seen[key])})")
+        else:
+            pb = param_b(mid) or (size / (BPW / 8) if size else None)
+            ctx = round_ctx(max_ctx(size, pb, gb)) if gb and size else None
+            newer = [c for c in recs if fam and family(c["repo"]) and family(c["repo"])[0] == fam[0] and family(c["repo"])[1] > fam[1]
+                     and (not pb or pb * 0.6 <= c["params_b"] <= pb * 1.7) and (not ctx or c["ctx"] >= min(ctx, 16384))]
+            if newer:
+                n = newer[0]
+                r.update(verdict="ueberholt", delete=True, note=f"Nachfolger empfohlen: {n['repo'].split('/')[-1].replace('-GGUF', '')} ({n['ctx'] // 1024}k Kontext hier)")
+            elif ctx:
+                r["note"] = f"passt, ca. {ctx // 1024}k Kontext"
+        if r["verdict"] in ("ok", "ueberholt") and not r["uses_30d"] and not r["loaded"]:
+            r["note"] = (r["note"] + " · " if r["note"] else "") + "seit 30 Tagen nicht benutzt"
+            if size >= 10 and r["verdict"] == "ok":
+                r["delete"] = True
+        seen.setdefault(key, m["server"])
+        out.append(r)
+    return out
+
+
+SERVER_NAME = {"lmstudio": "LM Studio", "ollama": "Ollama", "whisper": "Whisper"}
+
+
+# ------------------------------------------------------------------ speech (Whisper)
+WHISPER = [  # Speaches model ids, rough size; the faster ones first within what the machine can carry
+    {"id": "deepdml/faster-whisper-large-v3-turbo-ct2", "size_gb": 1.6, "min_gpu_gb": 4, "why": "beste Qualität bei guter Geschwindigkeit (braucht Grafikkarte)"},
+    {"id": "Systran/faster-whisper-small", "size_gb": 0.5, "min_gpu_gb": 0, "why": "läuft auch ohne Grafikkarte flüssig"},
+    {"id": "Systran/faster-whisper-base", "size_gb": 0.15, "min_gpu_gb": 0, "why": "sehr klein, für schwache Rechner"},
+]
+
+WHISPER_IDS = {w["id"] for w in WHISPER}
+
+
+def speech_for(mc: dict, installed: list[str]) -> dict:
+    gpu = mc["budget"]["gb"] if mc["budget"].get("unified") is False else 0
+    pick = next(w for w in WHISPER if gpu >= w["min_gpu_gb"])
+    return {"has_server": "whisper" in mc.get("all_servers", []), "recommended": pick, "installed": installed,
+            "has_it": pick["id"] in installed}
+
+
 # ------------------------------------------------------------------ ranking by a local model
-RANK_SYS = ("Du berätst bei der Auswahl lokaler Sprachmodelle. Du bekommst die Rechner im Heimnetz und eine nummerierte Liste von Modellen, die darauf passen. "
-            "Wähle je Einsatzzweck bis zu 3 Modelle NUR aus dieser Liste (über ihre Nummer) und begründe kurz auf Deutsch (höchstens 15 Wörter). "
+RANK_SYS = ("Du berätst bei der Auswahl lokaler Sprachmodelle für EINEN Rechner. Du bekommst den Rechner und eine nummerierte Liste von Modellen, die darauf passen. "
+            "Wähle je Einsatzzweck bis zu 3 Modelle NUR aus dieser Liste (über ihre Nummer) und begründe kurz auf Deutsch (höchstens 15 Wörter, je Modell eigene Begründung). "
             "Bevorzuge aktuelle, verbreitete Modelle; für Entwicklung Code-Stärke und viel Kontext; für Entscheidung kleine, schnelle Modelle.")
 
 
-def rank_prompt(machines: list[dict], cands: list[dict]) -> str:
-    hw = "\n".join(f"- {m['name']}: {m['hardware'] or 'Hardware unbekannt'}, ca. {m['budget']['gb']:g} GB für Modelle" for m in machines if m["budget"]["gb"])
-    lst = "\n".join(f"{i}. {c['repo']} ({c['params_b']:g}B, {c['size_gb']:g} GB, Stand {c['updated']}, {c['downloads']} Downloads"
-                    + (", Bilder" if c["vision"] else "") + ", passt auf: " + ", ".join(f"{f['device']} ~{f['ctx'] // 1024}k" for f in c["fits"]) + ")"
-                    for i, c in enumerate(cands, 1))
+def rank_prompt(mc: dict, cands: list[dict]) -> str:
+    lst = "\n".join(f"{i}. {c['repo']} ({c['params_b']:g}B, {c['size_gb']:g} GB, ca. {c['ctx'] // 1024}k Kontext hier, Stand {c['updated']}, {c['downloads']} Downloads"
+                    + (", Bilder" if c["vision"] else "") + ")" for i, c in enumerate(cands, 1))
     uses = "\n".join(f"- {k}: {v['hint']}" for k, v in USES.items())
-    return f"Rechner:\n{hw}\n\nEinsatzzwecke:\n{uses}\n\nModelle:\n{lst}"
+    return f"Rechner: {mc['name']}, {mc['hardware'] or 'Hardware unbekannt'}, ca. {mc['budget']['gb']:g} GB für Modelle\n\nEinsatzzwecke:\n{uses}\n\nModelle:\n{lst}"
 
 
 def parse_rank(txt: str, n_cands: int) -> dict:
@@ -291,14 +365,11 @@ def ranker(engine) -> str | None:
     return max(rows, key=lambda a: param_b(a["m"]) or (a.get("size") or 0))["m"]
 
 
-async def rank_llm(engine, machines, cands) -> tuple[dict, str]:
-    model = ranker(engine)
-    if not model:
-        raise LookupError("im Pool ist gerade kein Modell geladen, das auswählen könnte")
+async def rank_llm(engine, mc, cands, model) -> dict:
     schema = {"type": "object", "properties": {u: {"type": "array", "items": {"type": "object", "properties": {"nr": {"type": "integer"}, "grund": {"type": "string"}},
                                                                                 "required": ["nr", "grund"]}} for u in USES}, "required": list(USES)}
     body = {"model": model, "temperature": 0.2, "max_tokens": 900, "chat_template_kwargs": {"enable_thinking": False},
-            "messages": [{"role": "system", "content": RANK_SYS}, {"role": "user", "content": rank_prompt(machines, cands)}],
+            "messages": [{"role": "system", "content": RANK_SYS}, {"role": "user", "content": rank_prompt(mc, cands)}],
             "response_format": {"type": "json_schema", "json_schema": {"name": "empfehlung", "strict": True, "schema": schema}}}
     url = engine.cfg["litellm_url"].rstrip("/") + "/v1/chat/completions"
     async with httpx.AsyncClient(timeout=180.0) as c:
@@ -311,40 +382,59 @@ async def rank_llm(engine, machines, cands) -> tuple[dict, str]:
         for _, why in ps:
             seen[why.lower()] = seen.get(why.lower(), 0) + 1
     # small models repeat one stock sentence for everything: then the plain facts say more
-    return {u: [{"repo": cands[i]["repo"], "why": why if why and seen[why.lower()] == 1 else rule_why(cands[i], u)} for i, why in ps] for u, ps in picks.items()}, model
+    return {u: [{"repo": cands[i]["repo"], "why": why if why and seen[why.lower()] == 1 else rule_why(cands[i], u)} for i, why in ps] for u, ps in picks.items()}
 
 
-async def recommend(engine, machines: list[dict], installed: set[str], use_llm: bool = True, force: bool = False) -> dict:
-    """machines: [{id, name, hardware, budget, servers}] -> {by_use, models, machines, source, note, ts}"""
+async def recommend(engine, machines: list[dict], stored: dict, used: dict, use_llm: bool = True, force: bool = False) -> dict:
+    """Per machine: what to put on it per use case, what is already on it and whether it still makes sense, which Whisper model.
+    machines: [{id, name, hardware, budget, servers, all_servers}]; stored: device id -> [{id, server, size_gb, loaded, kind}];
+    used: (device name, model id) -> calls in 30 days."""
     async with httpx.AsyncClient(headers={"user-agent": "melli"}) as c:
         cat = await catalog(c, force)
-        known = [m for m in machines if m["budget"]["gb"]]
-        biggest = max((m["budget"]["gb"] for m in known), default=0)
-        cands = [x for x in cat if x["size_gb"] * 1.05 + 0.8 < biggest][:60]
+        per: dict[int, list[dict]] = {}
+        for mc in machines:
+            gb = mc["budget"]["gb"]
+            if not gb:
+                continue
+            cs = [{**x, "ctx": ctx_on(x, gb)} for x in cat[:80]]
+            cs = [x for x in cs if x["ctx"]]
+            pre = rank_rules(cs, n=5)                                     # shortlist: what the rules like, plus the most popular that fit
+            short = {r["repo"] for rs in pre.values() for r in rs} | {x["repo"] for x in cs[:5]}
+            exact = []
+            for x in [x for x in cs if x["repo"] in short]:               # exact file size for the shortlist only (cached across machines)
+                e = await exact_size(c, x)
+                e["ctx"] = ctx_on(e, gb)
+                if e["ctx"]:
+                    exact.append(e)
+            per[mc["id"]] = exact
+    model = ranker(engine) if use_llm and engine else None
+    llm_note = "" if model or not use_llm else "im Pool ist gerade kein Modell geladen, das auswählen könnte"
+    models, out = {}, []
+    for mc in machines:
+        cands = per.get(mc["id"]) or []
+        by_use, source, note = None, "regeln", ""
+        if model and cands:
+            try:
+                by_use = await rank_llm(engine, mc, cands, model)
+                source, note = "lokal", f"ausgewählt von {model}"
+            except Exception as ex:
+                note = f"nach Regeln: lokales Modell nicht nutzbar ({type(ex).__name__}{': ' + str(ex)[:100] if str(ex) else ''})"
+        if by_use is None:
+            by_use = rank_rules(cands)
+            note = note or ("nach Regeln" + (f": {llm_note}" if llm_note else ""))
+        ctx = {x["repo"]: x["ctx"] for x in cands}
         for x in cands:
-            x["fits"] = fits(x, known)
-        cands = [x for x in cands if x["fits"]]
-        pre = rank_rules(cands, n=5)                                      # shortlist: what the rules like, plus the most popular overall
-        short = {r["repo"] for rs in pre.values() for r in rs} | {x["repo"] for x in cands[:8]}
-        cands = [x for x in cands if x["repo"] in short]
-        exact = []
-        for x in cands:                                                   # exact file size for the shortlist only (a few calls, cached)
-            e = await exact_size(c, x)
-            e["fits"] = fits(e, known)
-            if e["fits"]:
-                exact.append(e)
-        cands = exact
-    source, note, by_use = "regeln", "", None
-    if use_llm and cands:
-        try:
-            by_use, model = await rank_llm(engine, machines, cands)
-            source, note = "lokal", f"ausgewählt von {model} (lokal im Pool)"
-        except Exception as ex:
-            why = str(ex) if isinstance(ex, LookupError) else f"lokales Modell nicht nutzbar ({type(ex).__name__}{': ' + str(ex)[:120] if str(ex) else ''})"
-            note = f"nach Regeln: {why}"
-    if by_use is None:
-        by_use = rank_rules(cands)
-        note = note or "nach Regeln"
-    for x in cands:
-        x["installed"] = any(x["name"] in i.lower() for i in installed)
-    return {"by_use": by_use, "uses": USES, "models": {x["repo"]: x for x in cands}, "source": source, "note": note, "ts": time.time()}
+            models[x["repo"]] = {k: v for k, v in x.items() if k != "ctx"}
+        recs = [{**models[r["repo"]], "ctx": ctx[r["repo"]]} for rs in by_use.values() for r in rs]
+        inst = stored.get(mc["id"]) or []
+        names = {i["id"].lower() for i in inst}
+        for rs in by_use.values():
+            for r in rs:
+                r["ctx"] = ctx[r["repo"]]
+                r["installed"] = any(models[r["repo"]]["name"] in n for n in names)
+        chat = [i for i in inst if i["server"] in ("lmstudio", "ollama")]
+        speech = [i["id"] for i in inst if i["server"] == "whisper"]
+        out.append({**mc, "by_use": by_use, "source": source, "note": note,
+                    "installed": check_installed(chat, mc["budget"]["gb"], recs, {k[1]: v for k, v in used.items() if k[0] == mc["name"]}),
+                    "speech": speech_for(mc, speech)})
+    return {"machines": out, "uses": USES, "models": models, "whisper": [w["id"] for w in WHISPER], "ts": time.time()}

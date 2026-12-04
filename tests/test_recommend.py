@@ -33,6 +33,7 @@ class Budget(unittest.TestCase):
         self.assertIsNone(R.candidate({"id": "x/nomic-embed-text-GGUF", "gguf": {"total": 1e8}}))
         c = R.candidate({"id": "unsloth/Qwen3-Coder-30B-GGUF", "gguf": {"total": 30.5e9, "context_length": 262144}, "pipeline_tag": "text-generation", "lastModified": "2026-10-01T00:00:00Z"})
         self.assertEqual((c["name"], c["params_b"], c["coder"]), ("qwen3-coder-30b", 30.5, True))
+        self.assertEqual(R.base_name("bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF"), R.base_name("unsloth/Qwen3-4B-Instruct-2507-GGUF"))
 
 
 class Ranking(unittest.TestCase):
@@ -47,7 +48,7 @@ class Ranking(unittest.TestCase):
 
     def test_rules_rank_per_use(self):
         mk = lambda repo, pb, coder=False: {"repo": repo, "params_b": pb, "size_gb": pb * 0.6, "downloads": 1000, "likes": 10, "updated": "2026-11-01",
-                                            "coder": coder, "vision": False, "fits": [{"device": "PC", "device_id": 1, "ctx": 65536 if pb < 20 else 8192}]}
+                                            "coder": coder, "vision": False, "ctx": 65536 if pb < 20 else 8192}
         out = R.rank_rules([mk("a/big", 27), mk("a/coder", 14, True), mk("a/tiny", 4), mk("a/mid", 9)])
         self.assertEqual(out["entwicklung"][0]["repo"], "a/coder")
         self.assertEqual(out["entscheidung"][0]["repo"], "a/tiny")
@@ -57,19 +58,44 @@ class Ranking(unittest.TestCase):
     def test_repeated_stock_reasons_are_replaced_by_facts(self):
         from tests.test_api import make
         _, e, _ = make()
-        cands = [{"repo": f"a/m{i}", "params_b": 8, "size_gb": 5, "updated": "2026-11-01", "downloads": 1, "coder": False, "vision": False, "fits": [{"device": "PC", "ctx": 32768}]} for i in range(3)]
+        cands = [{"repo": f"a/m{i}", "params_b": 8, "size_gb": 5, "updated": "2026-11-01", "downloads": 1, "coder": False, "vision": False, "ctx": 32768} for i in range(3)]
         reply = '{"entwicklung":[{"nr":1,"grund":"Viel Kontext"}],"chat":[{"nr":2,"grund":"viel kontext"}],"entscheidung":[{"nr":3,"grund":"klein und flink"}]}'
-        orig = R.ranker; R.ranker = lambda engine: "local-8b"
         def h(req):
             return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
         orig_client = httpx.AsyncClient
         R.httpx.AsyncClient = lambda *a, **k: orig_client(transport=httpx.MockTransport(h))
         try:
-            out, model = asyncio.run(R.rank_llm(e, [], cands))
+            out = asyncio.run(R.rank_llm(e, {"name": "PC", "hardware": "", "budget": {"gb": 24}}, cands, "local-8b"))
         finally:
-            R.ranker = orig; R.httpx.AsyncClient = orig_client
-        self.assertEqual(out["entwicklung"][0]["why"], "auf PC ca. 32k Kontext")
+            R.httpx.AsyncClient = orig_client
+        self.assertEqual(out["entwicklung"][0]["why"], "ca. 32k Kontext auf diesem Rechner")
         self.assertEqual(out["entscheidung"][0]["why"], "klein und flink")
+
+
+class Installed(unittest.TestCase):
+    def test_family(self):
+        self.assertEqual(R.family("qwen3.5-9b"), ("qwen", 3.5))
+        self.assertEqual(R.family("gemma3:12b"), ("gemma", 3.0))
+        self.assertEqual(R.family("unsloth/gemma-4-12b-it-GGUF"), ("gemma", 4.0))
+        self.assertIsNone(R.family("gpt-oss-20b"))
+
+    def test_verdicts(self):
+        inst = [{"id": "qwen3:32b", "server": "ollama", "size_gb": 19.9, "kind": "llm"},             # does not fit 16 GB
+                {"id": "gemma3:12b", "server": "ollama", "size_gb": 8.1, "kind": "llm"},             # newer gemma recommended
+                {"id": "qwen3.5-9b", "server": "lmstudio", "size_gb": 5.6, "kind": "llm"},
+                {"id": "qwen3.5:9b", "server": "ollama", "size_gb": 5.6, "kind": "llm"},             # same model twice
+                {"id": "text-embedding-nomic-embed-text-v1.5", "server": "lmstudio", "size_gb": 0.1, "kind": "embedding"}]
+        recs = [{"repo": "unsloth/gemma-4-12b-it-GGUF", "params_b": 11.9, "ctx": 32768}, {"repo": "unsloth/Qwen3.8-27B-GGUF", "params_b": 27.3, "ctx": 8192}]
+        out = {(x["id"]): x for x in R.check_installed(inst, 16, recs, {"qwen3.5-9b": 4})}
+        self.assertEqual(out["qwen3:32b"]["verdict"], "zu_gross"); self.assertTrue(out["qwen3:32b"]["delete"])
+        self.assertEqual(out["gemma3:12b"]["verdict"], "ueberholt"); self.assertIn("gemma-4-12b", out["gemma3:12b"]["note"])
+        self.assertEqual(out["qwen3.5-9b"]["verdict"], "ok"); self.assertFalse(out["qwen3.5-9b"]["delete"])   # a 27B with little context is no successor of a 9B
+        self.assertEqual(out["qwen3.5:9b"]["verdict"], "doppelt")
+        self.assertEqual(out["text-embedding-nomic-embed-text-v1.5"]["verdict"], "hilfsmodell"); self.assertFalse(out["text-embedding-nomic-embed-text-v1.5"]["delete"])
+
+    def test_whisper_by_hardware(self):
+        self.assertIn("large-v3-turbo", R.speech_for({"budget": {"gb": 24, "unified": False}, "all_servers": ["whisper"]}, [])["recommended"]["id"])
+        self.assertIn("small", R.speech_for({"budget": {"gb": 24, "unified": True}, "all_servers": []}, [])["recommended"]["id"])
 
 
 class Ctl(unittest.TestCase):
@@ -154,6 +180,32 @@ class Routes(unittest.TestCase):
         self.db.put("recommend_last", {"models": {"u/M-GGUF": {"size_gb": 5.0}}})
         r = self.c.post(f"/api/devices/{self.did}/download", json={"repo": "u/M-GGUF", "server": "ollama"})   # Ollama is off, LM Studio runs
         self.assertEqual(r.status_code, 400); self.assertIn("Ollama auf PC", r.json()["detail"])
+
+    def test_delete_asks_first_refuses_lmstudio_and_calls_ollama(self):
+        from melli import modelctl as mc
+        lms = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (self.did, "lmstudio", 1234, "http://pc:1234", "online"))
+        self.db.x("UPDATE endpoints SET status='online' WHERE id=?", (self.eid,))
+        calls = []
+        async def fake_list(c, st, base): return [{"id": "gemma3:12b", "loaded": False}]
+        async def fake_del(c, st, base, model):
+            if st != "ollama": raise ValueError("LM Studio kann Modelle nur in der App löschen")
+            calls.append(model)
+        o1, o2 = mc.list_models, mc.delete; mc.list_models, mc.delete = fake_list, fake_del
+        try:
+            r = self.c.post(f"/api/devices/{self.did}/models/delete", json={"model": "gemma3:12b", "endpoint_id": self.eid})
+            self.assertEqual(r.status_code, 409)
+            r = self.c.post(f"/api/devices/{self.did}/models/delete", json={"model": "gemma3:12b", "endpoint_id": lms, "confirm": True})
+            self.assertEqual(r.status_code, 400); self.assertIn("App", r.json()["detail"])
+            r = self.c.post(f"/api/devices/{self.did}/models/delete", json={"model": "gemma3:12b", "endpoint_id": self.eid, "confirm": True})
+            self.assertEqual(r.status_code, 200)
+        finally:
+            mc.list_models, mc.delete = o1, o2
+        self.assertEqual(calls, ["gemma3:12b"])
+
+    def test_whisper_download_needs_a_whisper_server(self):
+        self.db.x("UPDATE endpoints SET status='online' WHERE id=?", (self.eid,))
+        r = self.c.post(f"/api/devices/{self.did}/download", json={"repo": "Systran/faster-whisper-small", "server": "whisper"})
+        self.assertEqual(r.status_code, 400); self.assertIn("Whisper", r.json()["detail"])
 
     def test_ranker_never_uses_a_model_that_could_leave_the_house(self):
         self.db.x("UPDATE endpoints SET status='online' WHERE id=?", (self.eid,))

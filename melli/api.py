@@ -631,12 +631,29 @@ def create_app(engine, sync: Sync) -> FastAPI:
     async def device_model_action(did: int, action: str, body: dict):
         """Load or unload one model by hand. A machine that is busy gets a warning first: loading stalls what runs there (409 until confirm=true)."""
         from . import modelctl
-        if action not in ("load", "unload"):
+        if action not in ("load", "unload", "delete"):
             raise HTTPException(404, "unknown action")
         d, e = _model_endpoint(did, body.get("endpoint_id"))
         model = body.get("model") or ""
         if not model:
             raise HTTPException(400, "model fehlt")
+        if action == "delete":                                   # Issue #6: removes the files; the page asks before, and a loaded model is refused
+            if not body.get("confirm"):
+                raise HTTPException(409, f"{model} von {d['display_name']} löschen? Das Modell ist danach weg und müsste neu heruntergeladen werden. Trotzdem fortfahren?")
+            try:
+                ms = {m["id"]: m for m in await modelctl.list_models(engine.http, e["server_type"], e["base_url"])}
+            except Exception:
+                ms = {}
+            if (ms.get(model) or {}).get("loaded"):
+                raise HTTPException(400, f"{model} ist gerade geladen. Erst entladen.")
+            try:
+                await modelctl.delete(engine.http, e["server_type"], e["base_url"], model)
+            except ValueError as ex:
+                raise HTTPException(400, str(ex))
+            except Exception as ex:
+                raise HTTPException(502, f"{d['display_name']}: {ex}")
+            db.log(did, "model_delete", model)
+            return {"ok": True, "model": model, "action": action}
         busy = engine.flow.inflight().get(d["display_name"], 0)
         if busy and not body.get("confirm"):
             verb = "Laden bremst" if action == "load" else "Entladen bricht"
@@ -668,8 +685,10 @@ def create_app(engine, sync: Sync) -> FastAPI:
             servers = sorted({e["server_type"] for e in eps if e["server_type"] in ("lmstudio", "ollama")})
             if not servers:
                 continue                                            # a machine without LM Studio/Ollama cannot hold chat models
+            all_servers = sorted({e["server_type"] for e in eps})
             inv = db.get(f"inventory:{d['id']}") or None
-            out.append({"id": d["id"], "name": d["display_name"], "hardware": d["hardware"] or "", "mem_gb": d["mem_gb"], "servers": servers,
+            out.append({"id": d["id"], "name": d["display_name"], "hardware": d["hardware"] or "", "mem_gb": d["mem_gb"], "servers": servers, "all_servers": all_servers,
+                        "endpoints": {e["server_type"]: e["id"] for e in eps},
                         "online": any(e["status"] == "online" for e in eps if e["server_type"] in servers),
                         "budget": recommend.budget(d, inv), "disk_free_gb": (inv or {}).get("disk_free_gb"), "inventory_ts": (inv or {}).get("ts")})
         return out
@@ -710,10 +729,17 @@ def create_app(engine, sync: Sync) -> FastAPI:
         machines = _pool_machines()
         if not any(m["budget"]["gb"] for m in machines):
             raise HTTPException(400, "Für keine Maschine ist der Speicher bekannt. Trag beim Gerät die Hardware oder „Speicher für Modelle“ ein.")
-        installed = {x["id"] for e in db.q("SELECT id FROM endpoints") for x in ((db.get(f"storage:{e['id']}") or {}).get("models") or [])}
-        installed |= {r["model_id"] for r in db.q("SELECT model_id FROM offers")}
+        await models_storage()                                       # fresh disk state of the machines that are on
+        stored: dict = {}
+        for m in machines:
+            for e in db.q("SELECT * FROM endpoints WHERE device_id=?", (m["id"],)):
+                if e["server_type"] in ("lmstudio", "ollama"):
+                    stored.setdefault(m["id"], []).extend({**x, "server": e["server_type"]} for x in ((db.get(f"storage:{e['id']}") or {}).get("models") or []))
+                elif e["server_type"] == "whisper":
+                    stored.setdefault(m["id"], []).extend({"id": r["model_id"], "server": "whisper", "size_gb": 0} for r in db.q("SELECT model_id FROM offers WHERE endpoint_id=?", (e["id"],)))
+        used = {(r["device"], r["model_served"]): r["n"] for r in db.q("SELECT device, model_served, COUNT(*) n FROM calls WHERE ts>? GROUP BY device, model_served", (time.time() - 30 * 86400,))}
         try:
-            out = await recommend.recommend(engine, machines, installed, use_llm=body.get("llm", True), force=bool(body.get("refresh")))
+            out = await recommend.recommend(engine, machines, stored, used, use_llm=body.get("llm", True), force=bool(body.get("refresh")))
         except RuntimeError as ex:
             raise HTTPException(502, str(ex))
         db.put("recommend_last", out)
@@ -732,20 +758,24 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not re.fullmatch(r"[\w.-]+", quant):
             raise HTTPException(400, "repo fehlt oder ist ungültig")
         last = db.get("recommend_last") or {}
-        if repo not in (last.get("models") or {}):
+        speech = repo in recommend.WHISPER_IDS
+        if repo not in (last.get("models") or {}) and not speech:
             raise HTTPException(400, "nur Modelle aus der Empfehlungsliste")
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         if not d:
             raise HTTPException(404, "device not found")
-        es = [e for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND status='online' AND server_type IN ('lmstudio','ollama')", (did,))]
+        types = ("whisper",) if speech else ("lmstudio", "ollama")
+        es = [e for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND status='online'", (did,)) if e["server_type"] in types]
         want = body.get("endpoint_id") or body.get("server")
         e = next((x for x in es if x["id"] == body.get("endpoint_id") or x["server_type"] == body.get("server")), None) if want else (es[0] if es else None)
         if not e:
-            name = {"lmstudio": "LM Studio", "ollama": "Ollama"}.get(str(body.get("server")), "")
+            name = {"lmstudio": "LM Studio", "ollama": "Ollama", "whisper": "Whisper"}.get(str(body.get("server")), "")
+            if speech and not name:
+                raise HTTPException(400, f"Auf {d['display_name']} läuft kein Whisper-Server (oder der Rechner ist aus).")
             raise HTTPException(400, f"{name} auf {d['display_name']} läuft gerade nicht." if name else f"{d['display_name']} ist aus oder hat kein LM Studio/Ollama. Erst einschalten.")
         if downloads.running_on(did, repo):
             raise HTTPException(409, "Läuft schon.")
-        size = (last["models"][repo] or {}).get("size_gb")
+        size = next(w["size_gb"] for w in recommend.WHISPER if w["id"] == repo) if speech else (last["models"][repo] or {}).get("size_gb")
         if not body.get("confirm"):
             inv = db.get(f"inventory:{did}") or {}
             warn = []

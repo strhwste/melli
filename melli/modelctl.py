@@ -113,3 +113,22 @@ async def ollama_pull(c: httpx.AsyncClient, base: str, ref: dict, on_progress) -
             if j.get("error"):
                 raise RuntimeError(j["error"])
             on_progress({"status": "completed" if j.get("status") == "success" else "downloading", "total": j.get("total"), "done": j.get("completed") or 0, "step": j.get("status")})
+
+
+async def whisper_download(c: httpx.AsyncClient, base: str, model_id: str) -> None:
+    """Speaches: POST /v1/models/{id} fetches a Whisper model from Hugging Face (returns when done)."""
+    r = await c.post(base.rstrip("/") + f"/v1/models/{model_id}", timeout=httpx.Timeout(1800.0, connect=5.0))
+    if r.status_code >= 300 and r.status_code != 409:          # 409: already there
+        raise RuntimeError(_msg(r))
+
+
+async def delete(c: httpx.AsyncClient, server_type: str, base: str, model: str) -> None:
+    """Remove a model from the disk. Only Ollama offers this; LM Studio has no endpoint for it (its app does)."""
+    if server_type == "ollama":
+        r = await c.request("DELETE", base.rstrip("/") + "/api/delete", json={"model": model}, timeout=60.0)
+        if r.status_code >= 300:
+            raise RuntimeError(_msg(r))
+        return
+    if server_type == "lmstudio":
+        raise ValueError("LM Studio kann Modelle nur in der App löschen: links „Meine Modelle“, beim Modell „…“ → „Löschen“.")
+    raise ValueError(f"{server_type}: Löschen wird für diesen Servertyp nicht unterstützt")
