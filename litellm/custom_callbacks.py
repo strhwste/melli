@@ -50,12 +50,15 @@ async def post_flow(payload):
         pass
 
 
+LOAD_EXTRA_S = 180              # `auto` picked a model that is loaded first: the configured maximum wait must not end the request during the load
+
+
 def apply_limits(data, r):
     """Optional protection against runaway requests (set in the UI): a maximum wait per request and a cap on the answer length."""
     lim = (r or {}).get("limits") or {}
     try:
         if lim.get("timeout_s"):
-            data["timeout"] = float(lim["timeout_s"])
+            data["timeout"] = float(lim["timeout_s"]) + (LOAD_EXTRA_S if (data.get("metadata") or {}).get("melli_loading") else 0)
         cap = int(lim.get("max_tokens_cap") or 0)
         if cap:
             mt = data.get("max_tokens") or data.get("max_completion_tokens") or 0
@@ -369,7 +372,7 @@ class MelliHandler(CustomLogger):
                     d = (await c.post(f"{CP}/internal/decide", content=json.dumps(payload, default=str), headers={**H, "content-type": "application/json"})).json()
                 if d.get("model"):
                     data["model"] = model = d["model"]
-                    data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=d.get("cat"))       # the waiting room may switch it, never to a smaller class
+                    data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=d.get("cat"), melli_loading=bool(d.get("loading")))       # the waiting room may switch it, never to a smaller class
                     if d.get("fallbacks"):
                         data["fallbacks"] = list(d["fallbacks"])          # LiteLLM tries these next if the chosen model fails
                     data.setdefault("metadata", {})["melli_reason"] = d.get("reason", ""); data["metadata"]["melli_detail"] = d.get("detail", "")
@@ -390,9 +393,10 @@ class MelliHandler(CustomLogger):
                 if r.get("alias_strategy") == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
                     dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
                     if dd.get("model"):
-                        data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=model)
+                        data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=model, melli_loading=bool(dd.get("loading")))
                         data["model"] = dd["model"]
                         data.setdefault("metadata", {})["melli_reason"] = dd.get("reason", ""); data["metadata"]["melli_detail"] = dd.get("detail", "")
+                        apply_limits(data, r)                  # again: a model that is loaded first gets more time
                         if dd.get("fallbacks"):
                             data["fallbacks"] = list(dd["fallbacks"])
                         return data

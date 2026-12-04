@@ -183,6 +183,7 @@ Nach X Minuten ohne große Anfragen wird wieder mit dem Standard-Kontext geladen
 - **Ersatz bei Ausfall:** Sind alle großen Rechner aus, kann das Entscheidungsmodell bzw. ein kleines Modell auf dem Mini-PC kurze, einfache Anfragen selbst beantworten (Strategie „Sparsam“).
 - **Prüfen, ob es gut entscheidet:** Ein Testsatz von 50–100 Beispielanfragen mit gewünschtem Modell liegt im Repo. Die UI zeigt die Trefferquote. Liegt sie unter 80 %, gibt es zwei Alternativen: ein Embedding-Modell mit einem einfachen Klassifikator (schneller und stabiler) oder ein kleines Feintuning auf eigenen Beispielen.
 - **Lernen aus der Nutzung (später):** Wird eine Antwort abgebrochen und mit einem größeren Modell wiederholt, landet die Anfrage als Beispiel im Testsatz.
+- **`auto` darf Modelle laden (Einstellung, Standard an):** Sind alle geladenen Modelle für eine eingestufte Aufgabe zu klein, darf `auto` ein installiertes, aber nicht geladenes Modell wählen. Bedingungen: Die Aufgabe wurde eingestuft (Klassifikator oder Entscheidungsmodell, nie bei „unbekannt“), der Rechner ist „frei“ oder im Pool-Modus, auf ihm läuft gerade keine Anfrage, und der freie Speicher reicht (F11.3). Laden kostet im Vergleich mehr als ein Modell eine Größenklasse zu groß und weniger als eins eine Klasse zu klein. Ein geladenes Modell, das passt oder etwas größer ist, gewinnt also immer. Die Begründung sagt „wird geladen auf …“, und die eingestellte maximale Wartezeit verlängert sich für diese Anfrage um 180 s.
 
 ### F5 Wake-on-LAN (Soll)
 

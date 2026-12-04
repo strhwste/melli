@@ -57,7 +57,7 @@ The pool host needs Docker, has to be in the same network as your machines and s
   <img src="docs/readme/auto.svg" width="88%" alt="Terminal: a request to model auto, its classification and which machine was chosen and why">
 </p>
 
-With `model: "auto"`, Melli classifies the task as small, medium or large and picks among the models that are **already loaded**, taking into account how many requests each machine is running and how fast it was before. Every request stores the reason (in German, see above); you can open it in *Statistik*. The thresholds are settings.
+With `model: "auto"`, Melli classifies the task as small, medium or large and picks among the models that are **already loaded**, taking into account how many requests each machine is running and how fast it was before. If every loaded model is too small for the task, it may load a bigger one on a machine that is idle and has the memory (a setting, on by default). Every request stores the reason (in German, see above); you can open it in *Statistik*. The thresholds are settings.
 
 ## Status
 

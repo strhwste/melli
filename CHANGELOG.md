@@ -6,6 +6,11 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+Everything in this section is covered by automated tests only and was checked against the LiteLLM source (v1.83.14-stable and main); none of it has been tried on real machines yet.
+
+### Pool and routing
+- `auto` may now load a better-fitting model when every loaded one is too small for the task (setting, on by default). Only for a request it has sized up, only on a machine that is "frei" or in pool mode, runs nothing and has the memory. The reason says "wird geladen auf …", and the maximum wait per request grows by 180 s for that request.
+
 ## [0.1.0] – 2026-12-02
 
 First public version.

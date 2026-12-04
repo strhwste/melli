@@ -273,6 +273,62 @@ class T7(unittest.TestCase):
         r2 = asyncio.run(auto.decide(e, {"messages": short["messages"] + [{"role": "assistant", "content": "hi"}, {"role": "user", "content": "mehr"}]}))
         self.assertEqual(r2["model"], r1["model"]); self.assertEqual(r2["reason"], "gleiche Unterhaltung")
 
+    def _sized(self, e, db, cat):
+        """decide with a classifier that always answers `cat` (no embedding server needed)"""
+        import asyncio
+        from melli import auto
+        auto.STICKY.clear()
+        db.put("decision_embedding", {"model": "emb", "base_url": "http://unused"})
+        orig = auto.classify
+        async def fake(http, cfg, text):
+            return cat, 0.9
+        auto.classify = fake
+        try:
+            return asyncio.run(auto.decide(e, {"messages": [{"role": "user", "content": "Aufgabe " + cat}]}))
+        finally:
+            auto.classify = orig
+
+    def test_auto_loads_a_bigger_model_when_ready_ones_are_too_small(self):
+        c, e, db = make(); self.pool(e, db)
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "big-27b"); self.assertTrue(r["loading"])
+        self.assertIn("wird geladen auf d0", r["reason"])
+        self.assertIn("müsste erst geladen werden", r["detail"])
+
+    def test_auto_does_not_load_when_a_ready_model_fits(self):
+        c, e, db = make(); self.pool(e, db)
+        r = self._sized(e, db, "klein")
+        self.assertEqual(r["model"], "small-0.8b"); self.assertFalse(r["loading"])
+
+    def test_auto_load_can_be_switched_off(self):
+        c, e, db = make(); self.pool(e, db)
+        db.put("auto_opts", {"load_missing": False})
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b"); self.assertFalse(r["loading"])
+
+    def test_auto_never_loads_on_a_machine_that_is_working(self):
+        c, e, db = make(); self.pool(e, db)
+        e.flow.inflight = lambda: {"d0": 1}
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b")
+
+    def test_auto_never_loads_what_does_not_fit_in_memory(self):
+        c, e, db = make(); self.pool(e, db)
+        db.x("UPDATE offers SET size_bytes=? WHERE model_id='big-27b'", (int(16e9),))
+        db.x("UPDATE devices SET gpu_stats=? WHERE display_name='d0'", (json.dumps({"mem_total": 12288, "mem_used": 2048}),))
+        r = self._sized(e, db, "gross")
+        self.assertEqual(r["model"], "small-0.8b")
+
+    def test_hook_gives_a_loading_model_more_time(self):
+        import importlib.util, sys, types
+        for mod in ("litellm", "litellm.integrations", "litellm.integrations.custom_logger"):
+            sys.modules.setdefault(mod, types.ModuleType(mod))
+        sys.modules["litellm.integrations.custom_logger"].CustomLogger = object
+        spec = importlib.util.spec_from_file_location("hook", "litellm/custom_callbacks.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        lim = {"limits": {"timeout_s": 60}}
+        self.assertEqual(m.apply_limits({"metadata": {}}, lim)["timeout"], 60.0)
+        self.assertEqual(m.apply_limits({"metadata": {"melli_loading": True}}, lim)["timeout"], 60.0 + m.LOAD_EXTRA_S)
+
     def test_t23_decision_model_enforced_enum_and_unreachable_fallback(self):
         import asyncio, json, threading
         from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -292,7 +348,8 @@ class T7(unittest.TestCase):
         db.put("decision_model", {"model": "dm", "base_url": f"http://127.0.0.1:{srv.server_address[1]}/v1"})
         r = asyncio.run(auto.decide(e, {"messages": [{"role": "user", "content": "schwere Aufgabe"}]}))
         srv.shutdown()
-        self.assertEqual(r["model"], "big-27b"); self.assertEqual(r["reason"], "Entscheidungsmodell")
+        self.assertEqual(r["model"], "big-27b"); self.assertTrue(r["reason"].startswith("Entscheidungsmodell"))
+        self.assertTrue(r["loading"]); self.assertIn("wird geladen", r["reason"])        # big-27b is not loaded: the reason says so
         self.assertEqual(sorted(seen["schema"]["properties"]["model"]["enum"]), ["big-27b", "small-0.8b"])   # cannot invent model names
         auto.STICKY.clear()
         db.put("decision_model", {"model": "dm", "base_url": "http://127.0.0.1:9/v1"})   # device off

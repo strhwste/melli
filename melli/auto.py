@@ -92,7 +92,7 @@ CAT_LABEL = {"gross": "groß"}          # internal keys stay ASCII, people read 
 
 
 def available_rows(engine) -> list[dict]:
-    rows = engine.db.q("""SELECT o.model_id m, o.loaded, o.size_bytes size, o.context_length ctx, o.loaded_context lctx, d.priority, d.display_name dn
+    rows = engine.db.q("""SELECT o.model_id m, o.loaded, o.size_bytes size, o.size_bytes size_bytes, o.context_length ctx, o.loaded_context lctx, d.priority, d.display_name dn, d.gpu_stats
                           FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                           WHERE d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus')""")
     out = []
@@ -120,7 +120,12 @@ def available(engine) -> list[dict]:
 
 
 OPTS = {"queue_weight": 0.5, "max_queue": 2, "overflow": True, "oversize_weight": 0.8, "undersize_weight": 3.0,
-        "perf_aware": True, "slow_s": 120, "max_fail_rate": 0.5, "min_calls": 3, "perf_hours": 24}
+        "perf_aware": True, "slow_s": 120, "max_fail_rate": 0.5, "min_calls": 3, "perf_hours": 24,
+        "load_missing": True, "load_weight": 1.5}
+# load_missing: `auto` may pick a model that is installed but not loaded. Only for a request it has sized up (classifier or decision
+# model), only on a machine that is "frei"/"pool-modus" with nothing running and enough free memory. load_weight is what the loading
+# costs in the comparison: more than a model one size class too big (0.8), less than one a class too small (3.0). So a loaded model that
+# fits or is a bit too big always wins, and a model is only loaded when everything ready is too small for the task.
 
 
 def opts(engine) -> dict:
@@ -183,6 +188,8 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
         q = min(inflight.get(r["dn"], 0) for r in fits)
         gap = tier_idx[m] - cat_idx
         base = o["undersize_weight"] * (-gap) if gap < 0 else o["oversize_weight"] * gap
+        if not any(r["loaded"] for r in fits):
+            base += o["load_weight"]                                   # has to be loaded first (only happens with load_missing, or when nothing is loaded)
         qcost = o["queue_weight"] * q + (10.0 if (o["overflow"] and q >= o["max_queue"]) else 0.0)
         cost = base + qcost if o["overflow"] else base * 1000 + q      # evasion off: fit decides first, load only breaks ties between equally suitable models
         table.append((cost, -max(r["priority"] for r in fits), q, m, base, fits[0]["dn"]))
@@ -195,6 +202,8 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
         for cost, _p, q, m, base, dn in table:
             gap = tier_idx[m] - cat_idx
             bits = [f"Größenklasse {size_name[tier_idx[m]]}" + (" (passt)" if gap == 0 else " (zu klein für diese Aufgabe)" if gap < 0 else " (größer als nötig)")]
+            if not any(r["loaded"] for r in rows if r["m"] == m):
+                bits.append("müsste erst geladen werden")
             if q:
                 bits.append(f"{q} laufen auf {dn}" + (" (voll)" if o["overflow"] and q >= o["max_queue"] else ""))
             st = perf.get((dn, m)) if perf else None
@@ -207,6 +216,16 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
         note = f"{ideal[5]} ausgelastet ({ideal[2]} laufen), weiche auf {chosen[5]} aus"
     note = " · ".join(x for x in (note, perf_note) if x)
     return chosen[3], note
+
+
+def loadable_rows(engine, rows: list[dict]) -> list[dict]:
+    """Installed-but-not-loaded models `auto` may load (load_missing): the machine runs nothing right now and has the memory.
+    rows come from available_rows, so the machine is already active, online and "frei"/"pool-modus"."""
+    from .litellm_sync import fits_memory
+    if not opts(engine)["load_missing"]:
+        return []
+    inflight = engine.flow.inflight()
+    return [r for r in rows if not r["loaded"] and inflight.get(r["dn"], 0) == 0 and fits_memory(r)]
 
 
 def convo_key(messages) -> str:
@@ -319,8 +338,9 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     if s and not dry and s[0] in names and time.time() - s[1] < STICKY_TTL and not sticky_busy:          # same conversation, same model (unless its machine is jammed)
         return {"model": s[0], "reason": "gleiche Unterhaltung", "ms": 0}
     f = features(req)
-    ready = [a for a in avail if a["loaded"]] or avail      # `auto` = the best of what is ready NOW; loading a model on someone's PC is not its call
+    ready = [a for a in avail if a["loaded"]] or avail      # `auto` = the best of what is ready NOW, plus (load_missing) models it may load once the task is sized up
     ready_rows = [r for r in rows_all if r["loaded"]] or rows_all
+    sized_rows = ready_rows + (loadable_rows(engine, rows_all) if ready_rows is not rows_all else [])      # once the task is sized up, loading is an option too
     choice, reason = rule_choice(f, ready)
     if not choice:
         choice, reason = rule_choice(f, avail)                # a request that no READY model can hold may still need a model that has to be loaded
@@ -336,7 +356,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
             try:
                 cat, why = await asyncio.wait_for(smart_category(target, f), timeout=min(float(engine.s("smart_timeout", SMART_DEADLINE)), SMART_DEADLINE))
                 trace: list[str] = []
-                m, note = load_aware(engine, ready_rows, cat, f, tiers, trace)
+                m, note = load_aware(engine, sized_rows, cat, f, tiers, trace)
                 if m:
                     choice = m; cat_used = cat
                     reason = f"Kluge Wahl: „{CAT_LABEL.get(cat, cat)}“" + (f", {why}" if why else "") + f" ({target[0]}, {int((time.time() - t1) * 1000)} ms)" + (f" · {note}" if note else "")
@@ -357,7 +377,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
                     return await classify(c, emb, f["head"])
             cat, score = await asyncio.wait_for(_cls(), timeout=1.2 if prefix else 5.0)
             trace = []
-            m, note = load_aware(engine, ready_rows, cat, f, tiers, trace)
+            m, note = load_aware(engine, sized_rows, cat, f, tiers, trace)
             if m:
                 cat_used = cat
                 choice, reason = m, prefix + f"Aufgabe eingestuft als „{CAT_LABEL.get(cat, cat)}“ ({round(score * 100)} % sicher, ~{f['tokens']} Token{', Code' if f['code'] else ''}{', Werkzeuge' if f['tools'] else ''}{', Bild' if f['image'] else ''})" + (f" · {note}" if note else "")
@@ -389,8 +409,12 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         if m:
             choice, reason = m, (reason or prefix + "Strategie Schnell: geladen vor Priorität") + (f" · {note}" if note else "")
             detail = " | ".join(trace)
+    loading = bool(choice) and not any(r["loaded"] for r in rows_all if r["m"] == choice)
+    if loading:
+        where = next((r["dn"] for r in sized_rows if r["m"] == choice and not r["loaded"]), "")
+        reason += f" · wird geladen{' auf ' + where if where else ''}, die erste Antwort dauert etwas länger"
     if choice and not dry:                                   # a dry run must not remember anything
         STICKY[key] = (choice, time.time())
     # second choices: other ready models, so a failure of the first does not end the request
     others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -a["priority"])) if a["m"] != choice]
-    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others[:2], "cat": cat_used, "ms": int((time.time() - t0) * 1000)}
+    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others[:2], "cat": cat_used, "loading": loading, "ms": int((time.time() - t0) * 1000)}
