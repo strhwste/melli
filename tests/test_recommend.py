@@ -107,7 +107,35 @@ class Installed(unittest.TestCase):
         self.assertIn("small", R.speech_for({"budget": {"gb": 24, "unified": True}, "all_servers": []}, [])["recommended"]["id"])
 
 
+def _gguf(meta: dict) -> bytes:
+    import struct
+    def s(x): b = x.encode(); return struct.pack("<Q", len(b)) + b
+    kv = [(k, 8, s(v)) if isinstance(v, str) else (k, 4, struct.pack("<I", v)) for k, v in meta.items()] + [("tokenizer.ggml.tokens", 9, struct.pack("<IQ", 8, 2) + s("a") + s("b"))]
+    return b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + b"".join(s(k) + struct.pack("<I", t) + v for k, t, v in kv)
+
+
 class Decision(unittest.TestCase):
+    def test_gguf_meta_reads_model_keys_and_survives_a_cut(self):
+        d = _gguf({"general.architecture": "lfm3", "lfm3.block_count": 16, "lfm3.decision.type": "lfm3-d1"})
+        self.assertEqual(R.gguf_meta(d)["lfm3.decision.type"], "lfm3-d1")
+        self.assertEqual(R.gguf_meta(d[:70]), {"general.architecture": "lfm3"})
+        self.assertEqual(R.gguf_meta(b"<html>"), {})
+
+    def test_only_ggufs_with_decision_metadata_and_one_version_count(self):
+        heads = {"a/D1-GGUF": {"general.architecture": "lfm3", "lfm3.decision.type": "lfm3-d1"}, "a/Plain-GGUF": {"general.architecture": "qwen35"}}
+        trees = {"a/D1-GGUF": ["d1-Q4_K_M.gguf", "d1-Q8_0.gguf"], "a/Plain-GGUF": ["p-Q4_K_M.gguf"], "a/Multi-GGUF": ["m-v1-Q4_K_M.gguf", "m-v2-Q4_K_M.gguf"]}
+        def h(req):
+            path = req.url.path
+            for repo, files in trees.items():
+                if path == f"/api/models/{repo}/tree/main":
+                    return httpx.Response(200, json=[{"path": f} for f in files])
+                if path.startswith(f"/{repo}/resolve/main/"):
+                    return httpx.Response(206, content=_gguf(heads.get(repo, {"general.architecture": "x", "x.decision.type": "y"})))
+            return httpx.Response(404)
+        c = httpx.AsyncClient(transport=httpx.MockTransport(h))
+        got = {r: asyncio.run(R.decision_type(c, r)) for r in trees}
+        self.assertEqual(got, {"a/D1-GGUF": "lfm3-d1", "a/Plain-GGUF": None, "a/Multi-GGUF": None})
+
     def test_decision_catalog_finds_the_gguf_sibling_and_skips_test_repos(self):
         tagged = [{"id": "org2ai/Wald-4B", "downloads": 9, "lastModified": "2026-11-01T00:00:00Z", "tags": ["systemone", "safetensors"], "gguf": {"total": 4.2e9}},
                   {"id": "ggml-org-dev/tiny-h2o-for-testing-GGUF", "downloads": 99, "lastModified": "2026-11-01T00:00:00Z", "tags": ["gguf"], "gguf": {"total": 4e9}}]
@@ -117,8 +145,12 @@ class Decision(unittest.TestCase):
                 return httpx.Response(200, json=tagged)
             if q.get("search") == "wald-4b-gguf":
                 return httpx.Response(200, json=[{"id": "someone/Wald-4B-SuperX-GGUF"}, {"id": "mradermacher/Wald-4B-GGUF"}, {"id": "org2ai/Wald-4B-GGUF"}])
+            if req.url.path == "/api/models/org2ai/Wald-4B-GGUF/tree/main":
+                return httpx.Response(200, json=[{"path": "Wald-4B-Q4_K_M.gguf"}])
+            if req.url.path.startswith("/org2ai/Wald-4B-GGUF/resolve/"):
+                return httpx.Response(206, content=_gguf({"general.architecture": "qwen35", "qwen35.decision.type": "openjev"}))
             return httpx.Response(200, json=[])
-        R._CACHE.pop("decision", None)
+        R._CACHE.pop("decision", None); R._CACHE.pop(("dtype", "org2ai/Wald-4B-GGUF"), None)
         out = asyncio.run(R.decision_catalog(httpx.AsyncClient(transport=httpx.MockTransport(h)), force=True))
         self.assertEqual([(x["repo"], x["decision"]) for x in out], [("org2ai/Wald-4B-GGUF", True)])      # own author's build first, test repo skipped
         R._CACHE.pop("decision", None)

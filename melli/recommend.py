@@ -7,7 +7,7 @@
 - ranking per use case: a LOCAL model of the pool picks from a numbered list (it can only choose, never invent a repo);
   if none answers, plain rules rank the list, and the result says so.
 All context figures are ESTIMATES: model size + KV cache from a rule of thumb, not measured on the machine."""
-import json, math, re, time
+import asyncio, json, math, re, struct, time
 import httpx
 
 HF = "https://huggingface.co"
@@ -177,12 +177,14 @@ async def decision_catalog(c: httpx.AsyncClient, force: bool = False) -> list[di
                 raw.setdefault(m["id"], m)
         except Exception:
             continue
-    out, seen = [], set()
+    cands, seen = [], set()
     for m in sorted(raw.values(), key=lambda m: -(m.get("downloads") or 0)):
+        if len(cands) >= DECISION_CHECKS:
+            break
         if _age_days((m.get("lastModified") or "")[:10]) > MAX_AGE_DAYS:
             continue
         base = re.sub(r"[-_.]gguf$", "", m["id"].split("/")[-1], flags=re.I).lower()
-        if base in seen or re.search(r"for-testing|^tiny-|ocr", m["id"], re.I):
+        if base_name(m["id"]) in seen or re.search(r"for-testing|^tiny-|ocr", m["id"], re.I):
             continue
         gguf = m["id"] if "gguf" in (m.get("tags") or []) and m["id"].lower().endswith("gguf") else None
         if not gguf:
@@ -193,19 +195,110 @@ async def decision_catalog(c: httpx.AsyncClient, force: bool = False) -> list[di
                 gguf = (own or same or [None])[0]
             except Exception:
                 gguf = None
-        if not gguf:
-            continue
-        pb = params_from(m) or params_from({"id": gguf})
+        pb = gguf and (params_from(m) or params_from({"id": gguf}))
         if not pb:
             continue
-        seen.add(base)
+        seen.add(base_name(m["id"]))
+        cands.append((m, gguf, base, pb))
+    # the Hub tag alone is not enough (seen live: Wald-4B is tagged, LM Studio refuses it), so every candidate's GGUF header is read, a few at a time
+    gate = asyncio.Semaphore(6)
+
+    async def check(repo):
+        async with gate:
+            return await decision_type(c, repo)
+    types = await asyncio.gather(*(check(g) for _, g, _, _ in cands))
+    out, kept = [], set()
+    for (m, gguf, base, pb), dtype in zip(cands, types):
+        if not dtype or base_name(gguf) in kept:
+            continue
+        kept.add(base_name(gguf))
         out.append({"repo": gguf, "source_repo": m["id"], "name": base, "params_b": pb, "size_gb": round(pb * BPW / 8, 1), "size_exact": False, "quant": QUANT,
                     "ctx_model": (m.get("gguf") or {}).get("context_length"), "updated": (m.get("lastModified") or "")[:10], "downloads": m.get("downloads") or 0,
-                    "likes": m.get("likes") or 0, "vision": False, "coder": False, "decision": True})
+                    "likes": m.get("likes") or 0, "vision": False, "coder": False, "decision": True, "decision_type": dtype})
         if len(out) >= 12:
             break
     _CACHE["decision"] = (time.time(), out)
     return out
+
+
+DECISION_CHECKS = 30                # at most this many GGUF headers are read per catalog refresh (a few MB each)
+HEAD_BYTES = 512_000                # the model keys sit right after the header, long before the vocabulary
+
+
+def gguf_meta(data: bytes) -> dict:
+    """Metadata of a GGUF file from its first bytes. Stops at the tokenizer (vocab arrays are big and come after the model keys)
+    or where the bytes end; arrays are skipped, only scalars and strings are kept."""
+    if data[:4] != b"GGUF":
+        return {}
+    fmt = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+    pos, out = 24, {}
+
+    def num(f):
+        nonlocal pos
+        v = struct.unpack_from(f, data, pos)[0]; pos += struct.calcsize(f); return v
+
+    def text():
+        nonlocal pos
+        n = num("<Q"); v = data[pos:pos + n]; pos += n
+        if pos > len(data):
+            raise struct.error("truncated")
+        return v.decode("utf8", "replace")
+
+    def value(t):
+        nonlocal pos
+        if t == 8:
+            return text()
+        if t == 9:
+            et, n = num("<I"), num("<Q")
+            for _ in range(n) if et in (8, 9) else ():
+                value(et)
+            if et not in (8, 9):
+                pos += struct.calcsize(fmt[et]) * n
+            return None
+        return num(fmt[t])
+    try:
+        for _ in range(struct.unpack_from("<Q", data, 16)[0]):
+            k = text()
+            if k.startswith("tokenizer."):
+                break
+            v = value(num("<I"))
+            if v is not None:
+                out[k] = v
+    except (struct.error, KeyError):
+        pass
+    return out
+
+
+async def decision_type(c: httpx.AsyncClient, repo: str) -> str | None:
+    """LM Studio and llama.cpp serve a GGUF through /v1/systemone only when its metadata carries „<arch>.decision.type“.
+    -> that type, or None. Repos holding several versions are left out: LM Studio picks one of them by itself (live: Wald-4B v1.2 instead of v2.1)."""
+    key = ("dtype", repo)
+    hit = _CACHE.get(key)
+    if hit and time.time() - hit[0] < CACHE_S:
+        return hit[1]
+    dtype = None
+    try:
+        r = await c.get(f"{HF}/api/models/{repo}/tree/main", params={"recursive": "true"}, timeout=15.0)
+        r.raise_for_status()
+        _CACHE[("tree", repo)] = (time.time(), r.json())   # exact_size needs the same list later
+        files = sorted((f for f in r.json() if quant_file(f.get("path", "")) is not None), key=lambda f: f["path"])   # split: part 1 holds the header
+        if len({quant_file(f["path"]) for f in files}) == 1:
+            r = await c.get(f"{HF}/{repo}/resolve/main/{files[0]['path']}", headers={"Range": f"bytes=0-{HEAD_BYTES - 1}"}, timeout=60.0, follow_redirects=True)
+            meta = gguf_meta(r.content) if r.status_code in (200, 206) else {}
+            dtype = next((str(v) for k, v in meta.items() if k.endswith(".decision.type")), None)
+    except Exception:
+        return None                                   # not cached: next refresh tries again
+    _CACHE[key] = (time.time(), dtype)
+    return dtype
+
+
+def quant_file(path: str, want: str = QUANT) -> str | None:
+    """-> the version prefix of a Q4_K_M GGUF ('wald-4b-v2.1-'), None for other files. Split parts share one prefix."""
+    name = path.rpartition("/")[2].lower()
+    if not name.endswith(".gguf") or "mmproj" in name:
+        return None
+    m = re.search(rf"(?:^|[-_.])((?:ud-)?{re.escape(want.lower())})(?:[-_.]|$)", name)
+    return name[:m.start(1)] if m else None
 
 
 def pick_quant(files: list[dict], want: str = QUANT) -> tuple[str, float] | None:
