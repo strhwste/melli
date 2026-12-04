@@ -54,7 +54,7 @@ def mount(app, db, sync, cfg, authed):
         base = (cfg.get("endpoint_url") or f"http://{host}:4000").rstrip("/")
         out = {"mode": m, "marketplace": f"{base}/claude-code/marketplace.json", "skills": []}
         if m == "hub":
-            d = check(await ll("GET", "/skill-hub/skills", params={"limit": 200}), "Skills lesen")
+            d = check(await ll("GET", "/skill-hub/skills", params={"limit": 100}), "Skills lesen")             # the hub allows at most 100
             out["skills"] = [{"name": s.get("name"), "description": s.get("description") or "", "version": s.get("version") or "", "public": s.get("visibility") != "private",
                               "downloads": s.get("download_count") or 0} for s in d.get("skills", [])]
         elif m == "marketplace":

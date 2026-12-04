@@ -29,6 +29,8 @@ def make(mode):
         if (hub and mode != "hub") or (mkt and mode == "none"):
             return httpx.Response(404, json={"detail": "Not Found"})
         if req.method == "GET" and p == "/skill-hub/skills":
+            if int(req.url.params.get("limit", 50)) > 100:
+                return httpx.Response(422, json={"detail": "limit"})       # as in LiteLLM main
             return httpx.Response(200, json={"skills": [{"name": "haus-regeln", "description": "So arbeiten wir", "version": "1.0", "visibility": "public"}]})
         if req.method == "GET" and p == "/claude-code/plugins":
             return httpx.Response(200, json={"plugins": [{"id": "1", "name": "haus-regeln", "description": "x", "enabled": True, "source": {"source": "github", "repo": "org/r"}}], "count": 1})
