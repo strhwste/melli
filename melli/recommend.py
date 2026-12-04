@@ -1,0 +1,345 @@
+"""Issue #6: which models fit the machines in the pool, what is stored where, what is worth downloading.
+
+- memory budget per machine: what a model may use (GPU memory, or most of the RAM on Macs and machines without a GPU)
+- storage: installed models per machine with their size (cached, so switched-off machines still show their last state)
+- candidates from Hugging Face (GGUF, the format LM Studio and Ollama both load), cached for a day.
+  Only generic search parameters leave the house, never a device name or anything about the user.
+- ranking per use case: a LOCAL model of the pool picks from a numbered list (it can only choose, never invent a repo);
+  if none answers, plain rules rank the list, and the result says so.
+All context figures are ESTIMATES: model size + KV cache from a rule of thumb, not measured on the machine."""
+import json, math, re, time
+import httpx
+
+HF = "https://huggingface.co"
+AUTHORS = ["lmstudio-community", "unsloth", "bartowski", "ggml-org"]
+QUANT = "Q4_K_M"                  # the usual sweet spot; LM Studio and Ollama both understand it
+BPW = 4.85                        # bits per weight of Q4_K_M, for a size estimate before the exact file size is known
+CACHE_S = 24 * 3600
+MAX_AGE_DAYS = 550                # older models are mostly overtaken
+SKIP = re.compile(r"embed|rerank|whisper|tts|bge|e5-|minilm|clip|ocr|vae|lora|draft|-mtp|abliterat|uncensor", re.I)
+
+# GPU memory of common cards in GB (the power presets name the same cards). Unified-memory machines are not in here: RAM decides.
+VRAM = {"rtx 5090": 32, "rtx 4090": 24, "rtx 3090": 24, "rtx 5080": 16, "rtx 4080 laptop": 12, "rtx 4080": 16, "rtx 4070 ti": 12, "rtx 4070": 12,
+        "rtx 3080": 10, "rtx 3070": 8, "rtx 3060": 12, "rtx 4060 laptop": 8, "rtx 4060": 8, "rtx 2080 ti": 11, "gtx 1080 ti": 11, "gtx 1060": 6,
+        "rx 7900 xtx": 24, "rx 7900 xt": 20, "dgx spark": 110}
+UNIFIED = re.compile(r"apple|mac|m[1-5]\b|m-serie|strix|ryzen ai|igpu|uhd|iris|notebook|mini-pc|nur cpu|raspberry", re.I)
+USES = {"entwicklung": {"label": "Entwicklung", "ctx": 32768, "hint": "Code, Werkzeuge, lange Dateien: braucht viel Kontext"},
+        "chat": {"label": "Chat", "ctx": 8192, "hint": "Alltagsfragen, Texte: Qualität vor Kontext"},
+        "entscheidung": {"label": "Entscheidung", "ctx": 4096, "hint": "kurze Einstufungen (z. B. für „auto“): klein und schnell"}}
+
+
+# ------------------------------------------------------------------ hardware
+def budget(dev: dict, inv: dict | None = None) -> dict:
+    """-> {gb, source, unified}: how many GB a model (+ its context) may use on this machine. gb None = unknown."""
+    if dev.get("mem_gb"):
+        return {"gb": float(dev["mem_gb"]), "source": "von dir eingetragen", "unified": None}
+    hw = (dev.get("hardware") or "").strip()
+    g = dev.get("gpu_stats")
+    if isinstance(g, str) and g:
+        try:
+            g = json.loads(g)
+        except Exception:
+            g = None
+    if isinstance(g, dict) and g.get("mem_total"):
+        return {"gb": round(g["mem_total"] / 1024, 1), "source": "vom Melli-Agent gemessen (GPU)", "unified": False}
+    unified = bool(UNIFIED.search(hw)) if hw else None
+    m = re.search(r"(\d{1,3})\s*gb", hw, re.I)
+    if m:
+        gb = float(m.group(1))
+        return {"gb": round(gb * 0.75, 1) if unified else gb, "source": f"aus „{hw}“" + (" (¾ des Arbeitsspeichers)" if unified else ""), "unified": unified}
+    low = hw.lower()
+    hit = max((k for k in VRAM if k in low), key=len, default=None)
+    if hit:
+        return {"gb": float(VRAM[hit]), "source": f"typischer Grafikspeicher einer {hw}", "unified": hit == "dgx spark"}
+    if inv and inv.get("mem_total_mb") and (unified or not (inv.get("gpu") or inv.get("gpus"))):
+        return {"gb": round(inv["mem_total_mb"] / 1024 * 0.7, 1), "source": "aus der Bestandsaufnahme (70 % des Arbeitsspeichers)", "unified": True}
+    return {"gb": None, "source": "unbekannt: trag beim Gerät „Speicher für Modelle“ ein", "unified": unified}
+
+
+def kv_gb_per_1k(params_b: float) -> float:
+    """KV cache per 1000 tokens of context, rule of thumb for current GQA models at fp16 (8B ≈ 0.13 GB, 32B ≈ 0.4 GB)."""
+    return 0.012 * params_b + 0.03
+
+
+def max_ctx(size_gb: float, params_b: float | None, budget_gb: float | None) -> int | None:
+    """Estimated context that still fits next to the weights. None = does not fit / unknown."""
+    if not budget_gb or not size_gb:
+        return None
+    free = budget_gb - size_gb * 1.05 - 0.8            # weights + runtime overhead
+    if free <= 0:
+        return None
+    pb = params_b or size_gb / (BPW / 8)
+    k = int(free / kv_gb_per_1k(pb) * 1000)
+    return k if k >= 2048 else None
+
+
+def round_ctx(n: int | None) -> int | None:
+    if not n:
+        return None
+    for v in (262144, 131072, 65536, 32768, 16384, 8192, 4096, 2048):
+        if n >= v:
+            return v
+    return None
+
+
+# ------------------------------------------------------------------ storage
+def total_gb(models: list[dict]) -> float:
+    return round(sum(m.get("size_gb") or 0 for m in models), 1)
+
+
+# ------------------------------------------------------------------ Hugging Face candidates
+_CACHE: dict = {}
+
+
+def base_name(repo: str) -> str:
+    n = repo.split("/", 1)[-1]
+    return re.sub(r"[-_.](gguf|GGUF)$", "", n).lower()
+
+
+def params_from(m: dict) -> float | None:
+    from .auto import param_b
+    t = (m.get("gguf") or {}).get("total")
+    if t:
+        return round(t / 1e9, 1)
+    return param_b(m["id"])
+
+
+def candidate(m: dict) -> dict | None:
+    """One Hugging Face list entry -> a candidate, or None when it is not a chat model we can use."""
+    rid = m.get("id") or ""
+    if SKIP.search(rid) or m.get("pipeline_tag") not in (None, "text-generation", "image-text-to-text"):
+        return None
+    pb = params_from(m)
+    if not pb or pb < 0.5:
+        return None
+    g = m.get("gguf") or {}
+    lm = (m.get("lastModified") or m.get("createdAt") or "")[:10]
+    return {"repo": rid, "name": base_name(rid), "params_b": pb, "size_gb": round(pb * BPW / 8, 1), "size_exact": False, "quant": QUANT,
+            "ctx_model": g.get("context_length"), "arch": g.get("architecture"), "updated": lm, "downloads": m.get("downloads") or 0,
+            "likes": m.get("likes") or 0, "vision": m.get("pipeline_tag") == "image-text-to-text",
+            "coder": bool(re.search(r"cod(e|er|ing)|dev|swe|agent", rid, re.I))}
+
+
+def _age_days(day: str) -> float:
+    try:
+        return (time.time() - time.mktime(time.strptime(day, "%Y-%m-%d"))) / 86400
+    except Exception:
+        return 9999
+
+
+async def catalog(c: httpx.AsyncClient, force: bool = False) -> list[dict]:
+    """Popular and trending GGUF chat models of well-known quantizers, one entry per base model (most downloaded upload wins)."""
+    hit = _CACHE.get("catalog")
+    if hit and not force and time.time() - hit[0] < CACHE_S:
+        return hit[1]
+    raw = []
+    for a in AUTHORS:
+        for sort, n in (("downloads", 40), ("trendingScore", 20)):
+            params = [("author", a), ("filter", "gguf"), ("sort", sort), ("limit", str(n)),
+                      ("expand[]", "gguf"), ("expand[]", "downloads"), ("expand[]", "likes"), ("expand[]", "lastModified"), ("expand[]", "pipeline_tag"), ("expand[]", "createdAt")]
+            try:
+                r = await c.get(HF + "/api/models", params=params, timeout=20.0)
+                r.raise_for_status()
+                raw += r.json()
+            except Exception:
+                continue
+    if not raw:
+        raise RuntimeError("Hugging Face nicht erreichbar")
+    best: dict = {}
+    for m in raw:
+        cd = candidate(m)
+        if not cd or _age_days(cd["updated"]) > MAX_AGE_DAYS:
+            continue
+        b = best.get(cd["name"])
+        if not b or (cd["downloads"], cd["likes"]) > (b["downloads"], b["likes"]):
+            best[cd["name"]] = cd
+    out = sorted(best.values(), key=lambda x: -(x["downloads"] + 50 * x["likes"]))
+    _CACHE["catalog"] = (time.time(), out)
+    return out
+
+
+def pick_quant(files: list[dict], want: str = QUANT) -> tuple[str, float] | None:
+    """-> (quant tag, GB) of the Q4_K_M file(s) of a repo. Plain Q4_K_M first, else Unsloth's „UD-Q4_K_M“.
+    Split files count together; copies in other sub folders (old formats, MTP drafts) are ignored."""
+    sizes: dict[str, int] = {}
+    for f in files:
+        path = f.get("path", "")
+        if not path.lower().endswith(".gguf") or "mmproj" in path.lower():
+            continue
+        folder, _, name = path.rpartition("/")
+        m = re.search(rf"(?:^|[-_.])((?:ud-)?{re.escape(want.lower())})(?:[-_.]|$)", name.lower())
+        if not m or (folder and folder.lower() not in (m.group(1), want.lower())):
+            continue
+        tag = "UD-" + want if m.group(1).startswith("ud-") else want
+        sizes[tag] = sizes.get(tag, 0) + (f.get("size") or (f.get("lfs") or {}).get("size") or 0)
+    for tag in (want, "UD-" + want):
+        if sizes.get(tag):
+            return tag, round(sizes[tag] / 1e9, 1)
+    return None
+
+
+async def exact_size(c: httpx.AsyncClient, cand: dict) -> dict:
+    key = ("tree", cand["repo"])
+    hit = _CACHE.get(key)
+    if not hit or time.time() - hit[0] > CACHE_S:
+        try:
+            r = await c.get(f"{HF}/api/models/{cand['repo']}/tree/main", params={"recursive": "true"}, timeout=15.0)
+            r.raise_for_status()
+            hit = (time.time(), r.json())
+        except Exception:
+            hit = (time.time(), [])
+        _CACHE[key] = hit
+    q = pick_quant(hit[1], cand["quant"])
+    return {**cand, "quant": q[0], "size_gb": q[1], "size_exact": True} if q else cand
+
+
+# ------------------------------------------------------------------ fit and rules
+def fits(cand: dict, machines: list[dict]) -> list[dict]:
+    """-> [{device_id, device, ctx}] the machines this candidate runs on, with the estimated context."""
+    out = []
+    for mc in machines:
+        cx = round_ctx(max_ctx(cand["size_gb"], cand["params_b"], mc["budget"]["gb"]))
+        if cx:
+            if cand.get("ctx_model"):
+                cx = min(cx, cand["ctx_model"])
+            out.append({"device_id": mc["id"], "device": mc["name"], "ctx": cx, "servers": mc["servers"]})
+    return out
+
+
+def rule_score(cand: dict, use: str) -> float:
+    """Higher is better. Size (quality) within what fits, popularity, freshness; per use case its own taste."""
+    pop = math.log10(1 + cand["downloads"]) + 0.5 * math.log10(1 + cand["likes"])
+    fresh = max(0.0, 1 - _age_days(cand["updated"]) / 365)
+    best_ctx = max((f["ctx"] for f in cand["fits"]), default=0)
+    pb = cand["params_b"]
+    if use == "entscheidung":
+        size = -abs(math.log2(max(pb, 0.5) / 4))                   # around 4B: smart enough, fast
+        return size * 3 + pop + 2 * fresh
+    need = USES[use]["ctx"]
+    ctx_ok = 1.0 if best_ctx >= need else -3.0
+    size = math.log2(pb) * 1.5
+    return size + pop + 2 * fresh + ctx_ok * 2 + (2.5 if use == "entwicklung" and cand["coder"] else 0)
+
+
+def rank_rules(cands: list[dict], n: int = 3) -> dict:
+    out = {}
+    for use, spec in USES.items():
+        ok = [c for c in cands if c["fits"] and (use != "entscheidung" or c["params_b"] <= 9)]
+        top = sorted(ok, key=lambda c: -rule_score(c, use))[:n]
+        out[use] = [{"repo": c["repo"], "why": rule_why(c, use)} for c in top]
+    return out
+
+
+def rule_why(c: dict, use: str) -> str:
+    best = max(c["fits"], key=lambda f: f["ctx"])
+    parts = [f"auf {best['device']} ca. {best['ctx'] // 1024}k Kontext"]
+    if use == "entwicklung" and c["coder"]:
+        parts.append("auf Code trainiert")
+    if c["vision"]:
+        parts.append("versteht Bilder")
+    return ", ".join(parts)
+
+
+# ------------------------------------------------------------------ ranking by a local model
+RANK_SYS = ("Du berätst bei der Auswahl lokaler Sprachmodelle. Du bekommst die Rechner im Heimnetz und eine nummerierte Liste von Modellen, die darauf passen. "
+            "Wähle je Einsatzzweck bis zu 3 Modelle NUR aus dieser Liste (über ihre Nummer) und begründe kurz auf Deutsch (höchstens 15 Wörter). "
+            "Bevorzuge aktuelle, verbreitete Modelle; für Entwicklung Code-Stärke und viel Kontext; für Entscheidung kleine, schnelle Modelle.")
+
+
+def rank_prompt(machines: list[dict], cands: list[dict]) -> str:
+    hw = "\n".join(f"- {m['name']}: {m['hardware'] or 'Hardware unbekannt'}, ca. {m['budget']['gb']:g} GB für Modelle" for m in machines if m["budget"]["gb"])
+    lst = "\n".join(f"{i}. {c['repo']} ({c['params_b']:g}B, {c['size_gb']:g} GB, Stand {c['updated']}, {c['downloads']} Downloads"
+                    + (", Bilder" if c["vision"] else "") + ", passt auf: " + ", ".join(f"{f['device']} ~{f['ctx'] // 1024}k" for f in c["fits"]) + ")"
+                    for i, c in enumerate(cands, 1))
+    uses = "\n".join(f"- {k}: {v['hint']}" for k, v in USES.items())
+    return f"Rechner:\n{hw}\n\nEinsatzzwecke:\n{uses}\n\nModelle:\n{lst}"
+
+
+def parse_rank(txt: str, n_cands: int) -> dict:
+    """The model's answer -> {use: [(index, why)]}. Anything not on the list is dropped; an empty result raises."""
+    txt = re.sub(r"<think>.*?</think>", "", txt or "", flags=re.S)
+    m = re.search(r"\{.*\}", txt, re.S)
+    if not m:
+        raise ValueError("keine JSON-Antwort")
+    data = json.loads(m.group(0))
+    out = {}
+    for use in USES:
+        picks = []
+        for p in data.get(use) or []:
+            try:
+                i = int(p.get("nr")) if isinstance(p, dict) else int(p)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= i <= n_cands and i - 1 not in [x[0] for x in picks]:
+                picks.append((i - 1, str((p.get("grund") if isinstance(p, dict) else "") or "").strip()[:160]))
+        out[use] = picks[:3]
+    if not any(out.values()):
+        raise ValueError("keine gültige Auswahl")
+    return out
+
+
+def ranker(engine) -> str | None:
+    """The biggest LOADED chat model of the pool that only runs locally (no external or partner route for that name)."""
+    from .auto import available, param_b
+    rows = [a for a in available(engine) if a["loaded"]]
+    def local(m):
+        r = engine.route_check(m)
+        return r.get("rule", "lokal") == "lokal" and not r.get("has_remote") and not r.get("has_external")
+    rows = [a for a in rows if local(a["m"])]
+    if not rows:
+        return None
+    return max(rows, key=lambda a: param_b(a["m"]) or (a.get("size") or 0))["m"]
+
+
+async def rank_llm(engine, machines, cands) -> tuple[dict, str]:
+    model = ranker(engine)
+    if not model:
+        raise LookupError("im Pool ist gerade kein Modell geladen, das auswählen könnte")
+    schema = {"type": "object", "properties": {u: {"type": "array", "items": {"type": "object", "properties": {"nr": {"type": "integer"}, "grund": {"type": "string"}},
+                                                                                "required": ["nr", "grund"]}} for u in USES}, "required": list(USES)}
+    body = {"model": model, "temperature": 0.2, "max_tokens": 900, "chat_template_kwargs": {"enable_thinking": False},
+            "messages": [{"role": "system", "content": RANK_SYS}, {"role": "user", "content": rank_prompt(machines, cands)}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "empfehlung", "strict": True, "schema": schema}}}
+    url = engine.cfg["litellm_url"].rstrip("/") + "/v1/chat/completions"
+    async with httpx.AsyncClient(timeout=180.0) as c:
+        r = await c.post(url, json=body, headers={"Authorization": f"Bearer {engine.db.get('client_key', '')}", "user-agent": "melli-empfehlung"})
+        r.raise_for_status()
+    txt = r.json()["choices"][0]["message"].get("content") or ""
+    picks = parse_rank(txt, len(cands))
+    return {u: [{"repo": cands[i]["repo"], "why": why or rule_why(cands[i], u)} for i, why in ps] for u, ps in picks.items()}, model
+
+
+async def recommend(engine, machines: list[dict], installed: set[str], use_llm: bool = True, force: bool = False) -> dict:
+    """machines: [{id, name, hardware, budget, servers}] -> {by_use, models, machines, source, note, ts}"""
+    async with httpx.AsyncClient(headers={"user-agent": "melli"}) as c:
+        cat = await catalog(c, force)
+        known = [m for m in machines if m["budget"]["gb"]]
+        biggest = max((m["budget"]["gb"] for m in known), default=0)
+        cands = [x for x in cat if x["size_gb"] * 1.05 + 0.8 < biggest][:60]
+        for x in cands:
+            x["fits"] = fits(x, known)
+        cands = [x for x in cands if x["fits"]]
+        pre = rank_rules(cands, n=5)                                      # shortlist: what the rules like, plus the most popular overall
+        short = {r["repo"] for rs in pre.values() for r in rs} | {x["repo"] for x in cands[:8]}
+        cands = [x for x in cands if x["repo"] in short]
+        exact = []
+        for x in cands:                                                   # exact file size for the shortlist only (a few calls, cached)
+            e = await exact_size(c, x)
+            e["fits"] = fits(e, known)
+            if e["fits"]:
+                exact.append(e)
+        cands = exact
+    source, note, by_use = "regeln", "", None
+    if use_llm and cands:
+        try:
+            by_use, model = await rank_llm(engine, machines, cands)
+            source, note = "lokal", f"ausgewählt von {model} (lokal im Pool)"
+        except Exception as ex:
+            why = str(ex) if isinstance(ex, LookupError) else f"lokales Modell nicht nutzbar ({type(ex).__name__}{': ' + str(ex)[:120] if str(ex) else ''})"
+            note = f"nach Regeln: {why}"
+    if by_use is None:
+        by_use = rank_rules(cands)
+        note = note or "nach Regeln"
+    for x in cands:
+        x["installed"] = any(x["name"] in i.lower() for i in installed)
+    return {"by_use": by_use, "uses": USES, "models": {x["repo"]: x for x in cands}, "source": source, "note": note, "ts": time.time()}

@@ -24,7 +24,7 @@ log = logging.getLogger("melli")
 ph = PasswordHasher()
 SESSION_TTL = 12 * 3600
 PATCHABLE = {"display_name", "priority", "state", "wol_enabled", "auto_wake", "ssh_user", "ssh_port", "mac", "scan_policy",
-             "device_class", "sleep_after_min", "usage_state", "ha_power_entity", "ha_switch_entity", "wake_via", "hardware", "watts_idle", "watts_load"}
+             "device_class", "sleep_after_min", "usage_state", "ha_power_entity", "ha_switch_entity", "wake_via", "hardware", "watts_idle", "watts_load", "mem_gb"}
 
 
 class Login(BaseModel):
@@ -142,6 +142,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
             body["priority"] = max(1, min(10, int(body["priority"])))
         if "wake_via" in body and body["wake_via"] not in ("wol", "plug", "both"):
             raise HTTPException(400, "bad wake_via")
+        if "mem_gb" in body and body["mem_gb"] is not None:
+            body["mem_gb"] = max(0.0, min(2048.0, float(body["mem_gb"]))) or None
         if "sleep_after_min" in body and body["sleep_after_min"] is not None:
             body["sleep_after_min"] = max(0, int(body["sleep_after_min"])) or None
         for k in ("wol_enabled", "auto_wake"):
@@ -657,6 +659,108 @@ def create_app(engine, sync: Sync) -> FastAPI:
             pass
         return {"ok": True, "model": model, "action": action, "count": n}
 
+    # ---- Issue #6: stored models, memory per machine, recommendations, downloads ----
+    def _pool_machines():
+        from . import recommend
+        out = []
+        for d in db.q("SELECT * FROM devices WHERE state IN ('active','paused') ORDER BY display_name"):
+            eps = db.q("SELECT * FROM endpoints WHERE device_id=?", (d["id"],))
+            servers = sorted({e["server_type"] for e in eps if e["server_type"] in ("lmstudio", "ollama")})
+            if not servers:
+                continue                                            # a machine without LM Studio/Ollama cannot hold chat models
+            inv = db.get(f"inventory:{d['id']}") or None
+            out.append({"id": d["id"], "name": d["display_name"], "hardware": d["hardware"] or "", "mem_gb": d["mem_gb"], "servers": servers,
+                        "online": any(e["status"] == "online" for e in eps if e["server_type"] in servers),
+                        "budget": recommend.budget(d, inv), "disk_free_gb": (inv or {}).get("disk_free_gb"), "inventory_ts": (inv or {}).get("ts")})
+        return out
+
+    @app.get("/api/models/storage", dependencies=[Depends(authed)])
+    async def models_storage():
+        """What lies on each machine's disk. Machines that are off show what was there the last time they were on."""
+        from . import modelctl, recommend
+        res = []
+        for m in _pool_machines():
+            servers = []
+            for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND server_type IN ('lmstudio','ollama')", (m["id"],)):
+                key = f"storage:{e['id']}"
+                if e["status"] == "online":
+                    try:
+                        ms = await modelctl.list_models(engine.http, e["server_type"], e["base_url"])
+                        ms = [{k: x[k] for k in ("id", "name", "size_gb", "loaded", "kind")} for x in ms]
+                        db.put(key, {"ts": time.time(), "models": ms})
+                        servers.append({"server": e["server_type"], "live": True, "ts": time.time(), "models": ms}); continue
+                    except Exception as ex:
+                        err = f"{type(ex).__name__}"
+                else:
+                    err = ""
+                old = db.get(key) or {}
+                servers.append({"server": e["server_type"], "live": False, "ts": old.get("ts"), "models": old.get("models") or [], "error": err})
+            res.append({**m, "servers": servers, "total_gb": round(sum(recommend.total_gb(s["models"]) for s in servers), 1)})
+        return {"machines": res, "total_gb": round(sum(r["total_gb"] for r in res), 1)}
+
+    @app.get("/api/models/recommend", dependencies=[Depends(authed)])
+    def models_recommend_get():
+        return {"machines": _pool_machines(), "last": db.get("recommend_last") or None}
+
+    @app.post("/api/models/recommend", dependencies=[Depends(authed)])
+    async def models_recommend(body: dict | None = None):
+        """Look on Hugging Face and let a local model of the pool pick per use case (rules if none answers). Takes up to a few minutes."""
+        from . import recommend
+        body = body or {}
+        machines = _pool_machines()
+        if not any(m["budget"]["gb"] for m in machines):
+            raise HTTPException(400, "Für keine Maschine ist der Speicher bekannt. Trag beim Gerät die Hardware oder „Speicher für Modelle“ ein.")
+        installed = {x["id"] for e in db.q("SELECT id FROM endpoints") for x in ((db.get(f"storage:{e['id']}") or {}).get("models") or [])}
+        installed |= {r["model_id"] for r in db.q("SELECT model_id FROM offers")}
+        try:
+            out = await recommend.recommend(engine, machines, installed, use_llm=body.get("llm", True), force=bool(body.get("refresh")))
+        except RuntimeError as ex:
+            raise HTTPException(502, str(ex))
+        db.put("recommend_last", out)
+        return {"machines": machines, "last": out}
+
+    @app.get("/api/models/downloads", dependencies=[Depends(authed)])
+    async def model_downloads():
+        from . import downloads
+        return await downloads.refresh(engine)
+
+    @app.post("/api/devices/{did}/download", dependencies=[Depends(authed)])
+    async def model_download(did: int, body: dict):
+        """Fetch one recommended model onto a machine. Only on a click; a busy machine or too little free disk asks first (409 until confirm=true)."""
+        from . import downloads, recommend
+        repo, quant = str(body.get("repo") or ""), str(body.get("quant") or recommend.QUANT)
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not re.fullmatch(r"[\w.-]+", quant):
+            raise HTTPException(400, "repo fehlt oder ist ungültig")
+        last = db.get("recommend_last") or {}
+        if repo not in (last.get("models") or {}):
+            raise HTTPException(400, "nur Modelle aus der Empfehlungsliste")
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d:
+            raise HTTPException(404, "device not found")
+        es = [e for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND status='online' AND server_type IN ('lmstudio','ollama')", (did,))]
+        e = next((x for x in es if x["id"] == body.get("endpoint_id") or x["server_type"] == body.get("server")), None) or (es[0] if es else None)
+        if not e:
+            raise HTTPException(400, f"{d['display_name']} ist aus oder hat kein LM Studio/Ollama. Erst einschalten.")
+        if downloads.running_on(did, repo):
+            raise HTTPException(409, "Läuft schon.")
+        size = (last["models"][repo] or {}).get("size_gb")
+        if not body.get("confirm"):
+            inv = db.get(f"inventory:{did}") or {}
+            warn = []
+            if size and inv.get("disk_free_gb") is not None and inv["disk_free_gb"] < size * 1.1:
+                warn.append(f"Laut letzter Bestandsaufnahme sind nur {inv['disk_free_gb']} GB frei, das Modell braucht ca. {size:g} GB.")
+            busy = engine.flow.inflight().get(d["display_name"], 0)
+            if busy:
+                warn.append(f"Auf {d['display_name']} laufen gerade {busy} Anfragen; der Download kann sie bremsen.")
+            if warn:
+                raise HTTPException(409, " ".join(warn) + " Trotzdem herunterladen?")
+        try:
+            return await downloads.start(engine, d, e, repo, quant, size)
+        except (ValueError, RuntimeError) as ex:
+            raise HTTPException(502, f"{d['display_name']}: {ex}")
+        except Exception as ex:
+            raise HTTPException(502, f"{d['display_name']}: {type(ex).__name__}: {ex}")
+
     @app.post("/api/devices/{did}/inventory", dependencies=[Depends(authed)])
     async def inventory(did: int):
         from . import inventory as inv
@@ -672,7 +776,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
         except Exception as ex:
             raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
         db.log(did, "inventory")
-        return inv.parse(res["stdout"])
+        out = inv.parse(res["stdout"])
+        db.put(f"inventory:{did}", {k: out.get(k) for k in ("mem_total_mb", "disk_total_gb", "disk_free_gb", "gpu", "gpus", "cpu")} | {"ts": time.time()})   # Issue #6: memory and free disk for the Models page
+        return out
 
     # ---- F17 batch jobs ----
     @app.post("/api/jobs", dependencies=[Depends(authed)])

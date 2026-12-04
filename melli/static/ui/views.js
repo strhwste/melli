@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { html, Icon, api, toast, copy, shortModel, clientLabel, deviceKind, deviceState, fmtTime } from './core.js';
 import { Flow } from './flow.js';
-import { OpenRouter } from './openrouter.js';
 import { DeviceHardware, DeviceInventory, DeviceSetup, DeviceModels } from './device.js';
 import { SshGuide } from './access.js';
 
@@ -202,11 +201,4 @@ export function DeviceDetail({ device: d, actions, back, reload }) {
 }
 
 /* ---------------------------------------------------------------- Modelle */
-export function Models({ models }) {
-  return html`<div><div class="page-h"><h1>Modelle</h1><span class="sp dim">${models.length} im Pool</span></div>
-    <div class="card"><div class="log">${models.map((m) => html`<div class="li" key=${m.model} style="flex-wrap:wrap">
-      <div class="sp" style="min-width:200px"><b>${shortModel(m.model)}</b><div class="dim mono" style="font-size:11px">${m.model}</div></div>
-      <div>${m.devices.map((d) => html`<span key=${d.device} class=${'pill ' + (d.status !== 'online' ? 'bad' : d.loaded ? 'ok' : '')} style="margin-left:6px"><span class=${'dot ' + (d.status !== 'online' ? 'off' : d.loaded ? 'ok' : '')}></span>${d.device}${d.status !== 'online' ? ' · aus' : d.loaded ? ' · geladen' : ' · verfügbar'}</span>`)}</div></div>`)}
-      ${models.length ? '' : html`<div class="empty">Noch keine Modelle. Nimm eine Maschine in den Pool auf.</div>`}</div></div>
-    <h2>Lokal oder OpenRouter?</h2><${OpenRouter}/></div>`;
-}
+export { Models } from './models.js';

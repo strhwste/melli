@@ -1,5 +1,6 @@
 """Manual model management on a machine: list what is installed, load a model into memory, unload it again.
 LM Studio (REST /api/v1/models[/load|/unload]) and Ollama (keep_alive) are supported. Melli never loads anything by itself (F9 stays the user's call)."""
+import json
 import httpx
 
 SLOW = httpx.Timeout(300.0, connect=3.0)          # loading a 27B model from disk takes a while
@@ -65,3 +66,50 @@ def _msg(r: httpx.Response) -> str:
         return (e.get("message") if isinstance(e, dict) else e) or r.text[:200]
     except Exception:
         return r.text[:200] or f"HTTP {r.status_code}"
+
+
+# ---------------------------------------------------------------- download (Issue #6): always started by the user, never by Melli itself
+def download_ref(server_type: str, repo: str, quant: str) -> dict:
+    """What the server needs to fetch a Hugging Face GGUF repo in one quantization."""
+    if server_type == "lmstudio":                 # LM Studio 0.4+: POST /api/v1/models/download takes a Hugging Face link + quantization
+        return {"model": f"https://huggingface.co/{repo}", "quantization": quant}
+    if server_type == "ollama":                   # Ollama pulls GGUF straight from Hugging Face as hf.co/<repo>:<quant>
+        return {"model": f"hf.co/{repo}:{quant}"}
+    raise ValueError(f"{server_type}: Herunterladen wird für diesen Servertyp nicht unterstützt")
+
+
+async def lms_download(c: httpx.AsyncClient, base: str, ref: dict) -> dict:
+    """-> {job_id, status, total, done}. status 'already_downloaded' needs no job."""
+    r = await c.post(base.rstrip("/") + "/api/v1/models/download", json=ref, timeout=60.0)
+    if r.status_code == 404:
+        raise RuntimeError("Dieses LM Studio kann noch nicht per Schnittstelle herunterladen (ab Version 0.4). Bitte LM Studio aktualisieren.")
+    if r.status_code >= 300:
+        raise RuntimeError(_msg(r))
+    j = r.json()
+    return {"job_id": j.get("job_id"), "status": j.get("status") or "downloading", "total": j.get("total_size_bytes"), "done": 0}
+
+
+async def lms_status(c: httpx.AsyncClient, base: str, job_id: str) -> dict:
+    r = await c.get(base.rstrip("/") + f"/api/v1/models/download/status/{job_id}", timeout=10.0)
+    if r.status_code >= 300:
+        raise RuntimeError(_msg(r))
+    j = r.json()
+    return {"status": j.get("status") or "downloading", "total": j.get("total_size_bytes"), "done": j.get("downloaded_bytes") or 0, "speed": j.get("bytes_per_second")}
+
+
+async def ollama_pull(c: httpx.AsyncClient, base: str, ref: dict, on_progress) -> None:
+    """Streams /api/pull and reports {status, total, done} as it goes. Raises on an error line."""
+    async with c.stream("POST", base.rstrip("/") + "/api/pull", json={"model": ref["model"], "stream": True}, timeout=httpx.Timeout(None, connect=5.0)) as r:
+        if r.status_code >= 300:
+            await r.aread()
+            raise RuntimeError(_msg(r))
+        async for line in r.aiter_lines():
+            if not line.strip():
+                continue
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            if j.get("error"):
+                raise RuntimeError(j["error"])
+            on_progress({"status": "completed" if j.get("status") == "success" else "downloading", "total": j.get("total"), "done": j.get("completed") or 0, "step": j.get("status")})
