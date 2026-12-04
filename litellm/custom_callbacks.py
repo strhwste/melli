@@ -116,6 +116,60 @@ def apply_profile(data, meta, call_type):
     return data
 
 
+def tool_name(t):
+    """name and description of a tool in the OpenAI, Responses or Anthropic shape"""
+    if not isinstance(t, dict):
+        return "", ""
+    f = t.get("function") if isinstance(t.get("function"), dict) else t
+    return str(f.get("name") or ""), str(f.get("description") or "")
+
+
+def last_user_text(data):
+    for m in reversed(data.get("messages") or data.get("input") or []) if isinstance(data.get("messages") or data.get("input"), list) else []:
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                return c
+            if isinstance(c, list):
+                return " ".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") in ("text", "input_text"))
+    return ""
+
+
+def used_tools(data):
+    """tools the conversation already called: they must stay, or a multi-step task breaks halfway"""
+    out = set()
+    for m in data.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        for tc in m.get("tool_calls") or []:
+            out.add(((tc or {}).get("function") or {}).get("name", ""))
+        if isinstance(m.get("content"), list):
+            out.update(p.get("name", "") for p in m["content"] if isinstance(p, dict) and p.get("type") == "tool_use")
+    out.discard("")
+    return sorted(out)
+
+
+TOOLFILTER_MIN = 13          # below this many tools there is nothing worth filtering
+
+
+async def filter_tools(data):
+    """Tool filter (#5, melli/toolfilter.py): only the tools that fit the question go to the model. Control unreachable -> all tools."""
+    tools = data.get("tools")
+    if not isinstance(tools, list) or len(tools) < TOOLFILTER_MIN:
+        return data
+    try:
+        body = {"query": last_user_text(data), "tools": [dict(zip(("name", "description"), tool_name(t))) for t in tools], "used": used_tools(data)}
+        async with httpx.AsyncClient(timeout=4) as c:
+            r = await c.post(f"{CP}/internal/toolfilter", content=json.dumps(body), headers={**H, "content-type": "application/json"})
+        keep = r.json().get("keep") if r.status_code == 200 else None
+        if keep and len(keep) < len(tools):
+            data["tools"] = [tools[i] for i in keep if 0 <= i < len(tools)]
+            data.setdefault("metadata", {})["melli_toolnote"] = f"Werkzeuge vorgefiltert: {len(data['tools'])} von {len(tools)}"
+    except Exception as ex:
+        print(f"[melli-hook] tool filter failed: {type(ex).__name__}: {ex}", flush=True)
+    return data
+
+
 MEDIA_CALLS = {"transcription", "atranscription", "speech", "aspeech", "image_generation", "aimage_generation"}
 AUDIO_CALLS = {"transcription", "atranscription", "speech", "aspeech"}
 ONDEMAND_WAIT_S = 130          # control waits up to 90 s for the container; some headroom on top
@@ -285,7 +339,7 @@ class MelliHandler(CustomLogger):
             asyncio.create_task(post_flow({"kind": "dispatch", "id": cid, "device": info.get("device") or info.get("partner") or ("extern" if info.get("external") else ""),
                                            "loaded": bool(info.get("loaded")), "deployment": did, "served": kwargs.get("model", ""), "external": bool(info.get("external")),
                                            "reason": "Modell geladen" if info.get("loaded") else "Modell verfügbar",
-                                           "decision": md.get("melli_reason", ""), "why": WHY.pop(did, "") + (" · Auswahl: " + md["melli_detail"] if md.get("melli_detail") else "")}))
+                                           "decision": " · ".join(x for x in (md.get("melli_reason", ""), md.get("melli_toolnote", "")) if x), "why": WHY.pop(did, "") + (" · Auswahl: " + md["melli_detail"] if md.get("melli_detail") else "")}))
         except Exception as ex:
             print(f"[melli-hook] dispatch failed: {type(ex).__name__}: {ex}", flush=True)
 
@@ -380,6 +434,8 @@ class MelliHandler(CustomLogger):
         meta = (getattr(user_api_key_dict, "metadata", None) or {})
         if call_type not in ("embeddings", "aembedding"):
             apply_profile(data, meta, call_type)
+            if meta.get("melli_toolfilter"):
+                await filter_tools(data)
         hdrs = {k.lower(): v for k, v in ((data.get("proxy_server_request") or {}).get("headers") or {}).items()}
         try:
             hops = int(hdrs.get("x-melli-hops", 0))

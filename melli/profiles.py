@@ -72,16 +72,16 @@ def key_body(body: dict) -> dict:
     alias = str(body.get("alias") or "client")[:60]
     if body.get("profile") == "kind":
         guards = [str(g) for g in (body.get("guardrails") or [])]
-        md = {"local_only": True, "profile": "kind", "melli_guardrails": guards, "melli_hint": KID_HINT if body.get("hint", True) else "",
+        md = {"local_only": True, "profile": "kind", "melli_toolfilter": bool(body.get("toolfilter")), "melli_guardrails": guards, "melli_hint": KID_HINT if body.get("hint", True) else "",
               "melli_tools": kid_permission(body.get("tools") or {})["mcp_tool_permissions"]}
         return {"key_alias": alias, "metadata": md, "object_permission": kid_permission(body.get("tools") or {})}
-    return {"key_alias": alias, "metadata": {"local_only": bool(body.get("local_only"))}, "object_permission": dict(FULL)}
+    return {"key_alias": alias, "metadata": {"local_only": bool(body.get("local_only")), "melli_toolfilter": bool(body.get("toolfilter"))}, "object_permission": dict(FULL)}
 
 
 def describe(md: dict) -> dict:
     """What the console shows about a key's profile."""
     md = md or {}
-    return {"profile": md.get("profile") or "voll", "guardrails": md.get("melli_guardrails") or [], "hint": bool(md.get("melli_hint")),
+    return {"profile": md.get("profile") or "voll", "guardrails": md.get("melli_guardrails") or [], "hint": bool(md.get("melli_hint")), "toolfilter": bool(md.get("melli_toolfilter")),
             "tools": md.get("melli_tools") or {}}
 
 
@@ -148,6 +148,17 @@ def mount(app, db, sync, cfg, authed):
         await ll("POST", "/guardrails", json=kid_guard_spec())
         db.log(None, "guardrail", f"{KID_GUARD} angelegt")
         return {"ok": True, "name": KID_GUARD}
+
+    @app.put("/api/keys/{token}/toolfilter", dependencies=[Depends(authed)])
+    async def set_toolfilter(token: str, body: dict):
+        """Switch the tool filter (toolfilter.py) on or off for one key, e.g. the one Home Assistant uses."""
+        keys = {k["token"]: k for k in (await ll("GET", "/key/list", params={"return_full_object": "true", "size": 100})).get("keys", [])}
+        k = keys.get(token)
+        if not k:
+            raise HTTPException(404, "Schlüssel nicht gefunden")
+        md = {**(k.get("metadata") or {}), "melli_toolfilter": bool(body.get("on"))}
+        await ll("POST", "/key/update", json={"key": token, "metadata": md})
+        return {"ok": True, "toolfilter": md["melli_toolfilter"]}
 
     @app.put("/api/keys/{token}/rights", dependencies=[Depends(authed)])
     async def set_rights(token: str, body: dict):

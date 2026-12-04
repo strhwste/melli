@@ -14,6 +14,7 @@ Everything in this section is covered by automated tests only and was checked ag
 ### Access profiles
 - Keys for children (or anyone who should not have everything): only the MCP tools you tick (read-only ones are pre-ticked), LiteLLM's built-in word filter "melli-kinderschutz" on question and answer, a short child-friendly system note, always local only. Rights can be changed later. The console stays admin-only.
 - MCP servers registered by Melli now sit in the access group "melli-alle" instead of being open to every key; Melli moves existing servers and keys over once (keys first). Stinson partner keys no longer see MCP tools. Keys created directly in LiteLLM need the group to see tools.
+- Tool filter per key: when a client sends many tools (Home Assistant sends about 70), only the ones that fit the question go to the model (default at most 12, tools already used in the conversation always stay). Uses the embedding model set for `auto`; without it, all tools pass. LiteLLM's own semantic tool filter is not used because it is global and also removes the client's own tools (e.g. OpenCode's).
 - Guardrails per key normally need a LiteLLM Enterprise licence; Melli's hook adds a key's guardrails to each request instead, which LiteLLM runs for free.
 
 ## [0.1.0] – 2026-12-02

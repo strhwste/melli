@@ -261,7 +261,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
-    SETTABLE = {"auto_opts", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    SETTABLE = {"auto_opts", "tool_filter", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
@@ -878,6 +878,19 @@ def create_app(engine, sync: Sync) -> FastAPI:
             a = db.one("SELECT models FROM aliases WHERE name=?", (body["alias"],))
             cands = json.loads(a["models"]) if a else None
         return await auto.decide(engine, body, dry=bool(body.get("dry")), candidates=cands)
+
+    @app.post("/internal/toolfilter", dependencies=[Depends(internal)])
+    async def internal_toolfilter(body: dict):
+        """#5: which of the request's tools fit the question (keys with the tool filter on). No embedding model -> keep all."""
+        from . import toolfilter
+        tools = body.get("tools") or []
+        emb = engine.s("decision_embedding")
+        if not emb or not emb.get("model") or not emb.get("base_url"):
+            return {"keep": list(range(len(tools))), "of": len(tools), "note": "kein Embedding-Modell eingestellt"}
+        try:
+            return await toolfilter.select(engine.http, emb, str(body.get("query") or ""), tools, int(toolfilter.opts(engine)["top_k"]), body.get("used") or [])
+        except Exception as ex:
+            return {"keep": list(range(len(tools))), "of": len(tools), "note": f"Embedding nicht erreichbar ({type(ex).__name__})"}
 
     @app.post("/internal/admit", dependencies=[Depends(internal)])
     async def internal_admit(body: dict):          # async on purpose: runs on the event loop, one at a time, so no two admits hand out the same slot
