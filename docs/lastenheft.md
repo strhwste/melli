@@ -16,7 +16,7 @@ Es übernimmt vier Aufgaben:
 **Rahmen:**
 
 - **Einsatzort:** Heimnetz mit einem Subnetz, z. B. 192.168.1.0/24, mit 2–10 Rechnern.
-- **Nutzer:** eine Person als Administrator, keine Mandanten.
+- **Nutzer:** eine Person als Administrator, keine Mandanten. Andere Personen im Haushalt oder kleinen Team bekommen eigene API-Schlüssel mit Zugangsprofil (F18), aber keinen Zugang zur Oberfläche.
 - **Geräte:** gemischt, z. B. ein PC mit RTX 3090, ein Mac und Laptops. Die Rechner sind oft aus und werden bei Bedarf eingeschaltet.
 - **Betrieb:** Das Tool läuft dauerhaft auf einem sparsamen Gerät, einem Mini-PC.
 - **Grundsatz:** Die API-Kompatibilität (OpenAI, Anthropic) wird **nicht selbst gebaut**, sondern von LiteLLM als Abhängigkeit übernommen. Eigener Code nur für Discovery, Pool-Logik und Oberfläche.
@@ -354,6 +354,16 @@ Auf denselben Rechnern laufen oft mehr als Sprachmodelle. Das Tool findet und ro
 | Batch-Jobs | beliebig | – | – | Job-Warteschlange: große Mengen Anfragen, die nachts oder auf freien Geräten abgearbeitet werden |
 
 Die Ports sind Standardwerte und in der Konfiguration erweiterbar. Batch-Jobs nutzen die Strategie „Sparsam“ und laufen nur auf Geräten, die frei und am Strom sind. Fortschritt und Abbruch sind in der UI sichtbar. Ein Beispiel ist die Auswertung mehrerer Tausend Datensätze über Nacht.
+
+### F18 Zugangsprofile für Familie und kleines Team (Soll)
+
+Nicht jeder Schlüssel darf alles. Melli setzt dafür LiteLLM-Bordmittel zusammen, die ohne Enterprise-Lizenz gehen, und zeigt sie in einem Formular statt in LiteLLMs eigener Oberfläche.
+
+- **F18.1 MCP-Rechte über eine Zugriffsgruppe:** Jeder MCP-Server, den Melli einträgt, hängt in der Zugriffsgruppe „melli-alle“ statt an `allow_all_keys` (solche Server sieht in LiteLLM jeder Schlüssel, auch einer mit eigener Serverliste). Normale Schlüssel bekommen die Gruppe. Bestehende Server und Schlüssel stellt Melli einmal um, erst die Schlüssel, dann die Server. Schlüssel von Stinson-Partnern bekommen keine Werkzeuge. Schlüssel, die jemand direkt in LiteLLM anlegt, sehen erst Werkzeuge, wenn sie die Gruppe bekommen.
+- **F18.2 Kinder-Zugang:** eigener Schlüssel mit ausgewählten Servern und Werkzeugen (`object_permission.mcp_servers`, `mcp_tool_permissions`). Vorausgewählt sind Werkzeuge, die nur lesen: nach der MCP-Angabe `readOnlyHint`, sonst nach dem Namen (get, list, search …). Später hinzugefügte Server sieht der Zugang nicht. Ein Kinder-Zugang ist immer „nur lokal“ (F9.6).
+- **F18.3 Schutzfilter:** LiteLLM bindet Guardrails an Schlüssel nur mit Lizenz, führt aber in der Anfrage genannte Guardrails frei aus. Der Schlüssel trägt seine Liste in den Metadaten, der Melli-Hook schreibt sie in jede Anfrage. Melli legt auf Knopfdruck „melli-kinderschutz“ an: LiteLLMs eingebauten Wortfilter mit den Kategorien Kinderschutz, Selbstverletzung, Gewalt, Waffen und der deutschen Schimpfwortliste, für die Frage parallel zur Antwort und für die Antwort selbst. Ein Wortfilter versteht keinen Zusammenhang, die meisten Listen sind englisch. Das sagt die UI auch so.
+- **F18.4 Kindgerechter Hinweis:** Der Hook stellt eine kurze System-Nachricht vor das Gespräch (altersgerecht antworten, bei Problemen an Eltern oder die Nummer gegen Kummer verweisen). Abschaltbar je Zugang.
+- **F18.5 Ändern:** Werkzeuge, Filter und Hinweis eines Kinder-Zugangs lassen sich jederzeit ändern. Budgets gibt es bewusst nicht, alles läuft lokal.
 
 ## Gestaltung der Oberfläche
 

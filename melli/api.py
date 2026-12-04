@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from . import net, ssh
 from .litellm_sync import Sync, save_secret
 from . import usage, tailscale as ts
+from . import profiles
 
 log = logging.getLogger("melli")
 ph = PasswordHasher()
@@ -994,12 +995,14 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.post("/api/keys", dependencies=[Depends(authed)])
     async def make_key(body: dict):
-        """Per-client key (N5); local_only keys never leave the home network (F9.6)."""
-        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(),
-                                 json={"key_alias": body.get("alias", "client"), "metadata": {"local_only": bool(body.get("local_only"))}})
+        """Per-client key (N5); local_only keys never leave the home network (F9.6). profile "kind": a child's key (#5, profiles.py)."""
+        kb = profiles.key_body(body)
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json=kb)
         if r.status_code >= 300:
             raise HTTPException(502, r.text[:200])
-        return {"key": r.json()["key"], "local_only": bool(body.get("local_only"))}
+        if kb["metadata"].get("profile"):
+            db.log(None, "key-made", f"{kb['key_alias']} ({kb['metadata']['profile']})")
+        return {"key": r.json()["key"], "local_only": bool(kb["metadata"].get("local_only")), **profiles.describe(kb["metadata"])}
 
     # ---- MCP gateway (LiteLLM's built-in one; Melli only manages the list) ----
     import re as _re
@@ -1018,6 +1021,10 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.get("/api/mcp", dependencies=[Depends(authed)])
     async def mcp_list(request: Request):
+        try:
+            await app.state.ensure_access()        # #5: servers move from allow_all_keys to the group "melli-alle" (once)
+        except Exception:
+            pass
         servers = await _mcp("GET", "/v1/mcp/server")
         try:
             health = {h["server_id"]: h.get("status") for h in await _mcp("GET", "/v1/mcp/server/health")}
@@ -1087,7 +1094,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
         if res["exit"] != 0:
             raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-200:])
-        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": c["key"], "alias": c["key"], "transport": "http", "url": f"http://{host}:{c['port']}/mcp", "auth_type": "none", "allow_all_keys": True, "description": c["text"]})
+        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": c["key"], "alias": c["key"], "transport": "http", "url": f"http://{host}:{c['port']}/mcp", "auth_type": "none", **profiles.SERVER_OPEN, "description": c["text"]})
         run = _launched(); run[sv["server_id"]] = {"key": c["key"], "device_id": d["id"], "container": name}; db.put("mcp_launched", run)
         db.log(d["id"], "mcp-started", c["key"])
         return {"id": sv["server_id"], "note": "Der Server braucht etwa eine halbe Minute zum Starten, dann steht er als erreichbar da."}
@@ -1182,7 +1189,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
         if res["exit"] != 0:
             raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-200:])
-        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": name, "alias": name, "transport": "http", "url": f"http://{d['last_ip']}:{port}/mcp", "auth_type": "none", "allow_all_keys": True, "description": str(body.get("description", ""))[:300]})
+        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": name, "alias": name, "transport": "http", "url": f"http://{d['last_ip']}:{port}/mcp", "auth_type": "none", **profiles.SERVER_OPEN, "description": str(body.get("description", ""))[:300]})
         run[sv["server_id"]] = {"key": name, "device_id": d["id"], "container": cname, "port": port}; db.put("mcp_launched", run)
         db.log(d["id"], "mcp-started", name)
         return {"id": sv["server_id"], "note": "Der Server startet gerade (bis zu 1–2 Minuten beim ersten Mal) und steht dann als erreichbar da."}
@@ -1210,7 +1217,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, "Adresse muss mit http:// oder https:// beginnen")
         if body.get("transport", "http") not in ("http", "sse"):
             raise HTTPException(400, "Art: http oder sse")
-        out = {"transport": body.get("transport", "http"), "allow_all_keys": True}
+        out = {"transport": body.get("transport", "http"), **profiles.SERVER_OPEN}
         if name: out.update(server_name=name, alias=name)
         if url: out["url"] = url
         tok = body.get("token")
@@ -1312,7 +1319,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, "Benutzername: nur Buchstaben, Ziffern, Punkt, Strich")
         if len(pw) < 10 or any(c in pw for c in "\n\r\0"):
             raise HTTPException(400, "Passwort: mindestens 10 Zeichen")
-        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": "hermes", "metadata": {"created_by": "melli", "hermes": True}})
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": "hermes", "metadata": {"created_by": "melli", "hermes": True}, "object_permission": dict(profiles.FULL)})
         if r.status_code >= 300:
             raise HTTPException(502, "LiteLLM: " + r.text[:150])
         key, api_key = r.json()["key"], secrets.token_hex(24)
@@ -1531,7 +1538,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         for k in await litellm_keys():
             md = k.get("metadata") or {}
             out.append({"id": k["token"], "alias": k.get("key_alias") or "", "token": k.get("key_name") or "", "local_only": bool(md.get("local_only")), "partner": bool(md.get("partner")),
-                        "default": k.get("key_alias") == DEFAULT_ALIAS, "created": k.get("created_at"), "spend": k.get("spend") or 0})
+                        "default": k.get("key_alias") == DEFAULT_ALIAS, "created": k.get("created_at"), "spend": k.get("spend") or 0, **profiles.describe(md)})
         return sorted(out, key=lambda k: (not k["default"], k["alias"]))
 
     @app.delete("/api/keys/{token}", dependencies=[Depends(authed)])
@@ -1552,7 +1559,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     async def rotate_default_key():
         """New key first, then the old one is removed: there is never a moment without a valid default key."""
         old = next((k for k in await litellm_keys() if k.get("key_alias") == DEFAULT_ALIAS), None)
-        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": DEFAULT_ALIAS + "-new", "metadata": {"created_by": "melli"}})
+        r = await sync.http.post(f"{cfg['litellm_url']}/key/generate", headers=sync.headers(), json={"key_alias": DEFAULT_ALIAS + "-new", "metadata": {"created_by": "melli"}, "object_permission": dict(profiles.FULL)})
         if r.status_code >= 300:
             raise HTTPException(502, r.text[:150])
         new = r.json()["key"]
@@ -1739,6 +1746,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     # ---- Melli as an MCP server (/mcp, registered in LiteLLM's gateway by the switch in the settings) ----
     import httpx as _httpx
     from . import mcp_server
+    profiles.mount(app, db, sync, cfg, authed)
 
     async def _self_call(method: str, path: str, body=None):
         """Run one web UI route in-process with a short-lived session: the MCP tools get exactly the UI's checks."""

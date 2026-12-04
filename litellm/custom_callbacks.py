@@ -91,6 +91,31 @@ def client_identity(data, user_api_key_dict):
             "msgs": len(data.get("messages") or []), "chars": sum(len(str(m.get("content", ""))) for m in (data.get("messages") or []) if isinstance(m, dict))}
 
 
+def apply_profile(data, meta, call_type):
+    """Access profiles (#5, melli/profiles.py): the key's guardrails go into the request (LiteLLM runs request guardrails without a licence,
+    key-bound ones only with one), and a child's key gets its short system note in front of the conversation."""
+    guards = [g for g in (meta.get("melli_guardrails") or []) if isinstance(g, str) and g]
+    if guards:
+        have = data.get("guardrails") if isinstance(data.get("guardrails"), list) else []
+        data["guardrails"] = list(have) + [g for g in guards if g not in have]
+    hint = meta.get("melli_hint")
+    if not hint or not isinstance(hint, str):
+        return data
+    if call_type == "anthropic_messages":
+        s = data.get("system")
+        data["system"] = ([{"type": "text", "text": hint}] + s) if isinstance(s, list) else (hint + ("\n\n" + s if s else ""))
+    elif call_type in ("responses", "aresponses"):
+        ins = data.get("instructions")
+        data["instructions"] = hint + ("\n\n" + ins if ins else "")
+    elif isinstance(data.get("messages"), list):
+        msgs = data["messages"]
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
+            msgs[0] = {**msgs[0], "content": hint + "\n\n" + msgs[0]["content"]}
+        else:
+            msgs.insert(0, {"role": "system", "content": hint})
+    return data
+
+
 MEDIA_CALLS = {"transcription", "atranscription", "speech", "aspeech", "image_generation", "aimage_generation"}
 AUDIO_CALLS = {"transcription", "atranscription", "speech", "aspeech"}
 ONDEMAND_WAIT_S = 130          # control waits up to 90 s for the container; some headroom on top
@@ -353,6 +378,8 @@ class MelliHandler(CustomLogger):
         # F16: requests that arrive from a partner (key metadata) or carry hops are pinned to local devices, never forwarded again
         import time as _t
         meta = (getattr(user_api_key_dict, "metadata", None) or {})
+        if call_type not in ("embeddings", "aembedding"):
+            apply_profile(data, meta, call_type)
         hdrs = {k.lower(): v for k, v in ((data.get("proxy_server_request") or {}).get("headers") or {}).items()}
         try:
             hops = int(hdrs.get("x-melli-hops", 0))

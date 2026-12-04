@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
 import { Addresses, PhoneSignIn, PasswordForm, SshGuide, ShareGuide } from './access.js';
+import { KidAccess } from './profiles.js';
 
 /* Settings live inside the app now (no more hidden classic page). Every section saves on its own and says so. */
 
@@ -89,12 +90,13 @@ function Access() {
       <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${savePat}><${Icon} name="save"/> Speichern</button><button class="btn ghost" onClick=${() => { setPat(''); api('/api/settings', { method: 'PUT', body: { app_patterns: null } }).then(() => { loadS(); toast('Zurückgesetzt'); }); }}>Auf Standard zurücksetzen</button></div><//>
     <${Section} title="API-Schlüssel" sub="Jedes Tool oder jede Person kann einen eigenen Schlüssel haben. Ein Schlüssel „nur lokal“ verlässt nie das Heimnetz, auch wenn ein Modell einen externen Anbieter nutzt.">
       <div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Name</th><th>Schlüssel</th><th>Art</th><th>angelegt</th><th></th></tr></thead><tbody>
-        ${(keys || []).map((k) => html`<tr key=${k.id}><td><b>${k.alias || '–'}</b></td><td class="mono dim">${k.token || '••••'}</td><td>${k.local_only ? html`<span class="pill ok"><${Icon} name="shield" size=${12}/> nur lokal</span>` : html`<span class="pill">normal</span>`}</td><td class="mono dim">${k.created ? new Date(k.created).toLocaleDateString('de-DE') : '–'}</td>
+        ${(keys || []).map((k) => html`<tr key=${k.id}><td><b>${k.alias || '–'}</b></td><td class="mono dim">${k.token || '••••'}</td><td>${k.profile === 'kind' ? html`<span class="pill acc">Kind</span> ` : ''}${k.local_only ? html`<span class="pill ok"><${Icon} name="shield" size=${12}/> nur lokal</span>` : html`<span class="pill">normal</span>`}</td><td class="mono dim">${k.created ? new Date(k.created).toLocaleDateString('de-DE') : '–'}</td>
           <td class="r"><button class="btn sm danger" onClick=${() => del(k)} aria-label="Schlüssel löschen"><${Icon} name="trash-2" size=${13}/></button></td></tr>`)}
         ${keys && !keys.length ? html`<tr><td colspan="5" class="empty">Keine Schlüssel.</td></tr>` : ''}</tbody></table></div>
       <div class="row" style="margin-top:12px"><input placeholder="Name, z. B. hermes-desktop" value=${alias} onInput=${(e) => setAlias(e.target.value)}/><label class="row" style="gap:6px"><input type="checkbox" checked=${local} onChange=${(e) => setLocal(e.target.checked)}/> nur lokal</label><button class="btn pri" onClick=${create}><${Icon} name="key-round"/> Schlüssel anlegen</button></div>
       ${newKey ? html`<div class="attn" style="margin:12px 0 0"><${Icon} name="key-round" size=${20}/><div class="sp"><b>Neuer Schlüssel, nur jetzt sichtbar</b><div class="mono" style="word-break:break-all">${newKey}</div></div><button class="btn" onClick=${() => copy(newKey, 'Schlüssel kopiert')}><${Icon} name="copy" size=${14}/> Kopieren</button></div>` : ''}
-      <p class="dim" style="margin:10px 0 0">Schlüssel tauschen: neuen anlegen, im Tool eintragen, den alten löschen.</p><//></div>`;
+      <p class="dim" style="margin:10px 0 0">Schlüssel tauschen: neuen anlegen, im Tool eintragen, den alten löschen. Normale Schlüssel sehen alle Werkzeuge (MCP), die Melli eingetragen hat.</p><//>
+    <${KidAccess} keys=${keys} reloadKeys=${loadK}/></div>`;
 }
 
 /* ---------------------------------------------------------------- Modelle & Routing */
