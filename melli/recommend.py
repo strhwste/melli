@@ -299,21 +299,48 @@ def check_installed(models: list[dict], gb: float | None, recs: list[dict], used
 SERVER_NAME = {"lmstudio": "LM Studio", "ollama": "Ollama", "whisper": "Whisper"}
 
 
-# ------------------------------------------------------------------ speech (Whisper)
-WHISPER = [  # Speaches model ids, rough size; the faster ones first within what the machine can carry
-    {"id": "deepdml/faster-whisper-large-v3-turbo-ct2", "size_gb": 1.6, "min_gpu_gb": 4, "why": "beste Qualität bei guter Geschwindigkeit (braucht Grafikkarte)"},
+# ------------------------------------------------------------------ speech (Whisper server = Speaches)
+WHISPER = [  # fallback when the server's own registry is not reachable; Speaches model ids, rough size
+    {"id": "deepdml/faster-whisper-large-v3-turbo-ct2", "size_gb": 1.6, "min_gpu_gb": 4, "why": "beste Qualität bei guter Geschwindigkeit, auch für Echtzeit (braucht Grafikkarte)"},
     {"id": "Systran/faster-whisper-small", "size_gb": 0.5, "min_gpu_gb": 0, "why": "läuft auch ohne Grafikkarte flüssig"},
     {"id": "Systran/faster-whisper-base", "size_gb": 0.15, "min_gpu_gb": 0, "why": "sehr klein, für schwache Rechner"},
 ]
-
 WHISPER_IDS = {w["id"] for w in WHISPER}
+# preference when the server offers them (newest first); a pattern on the registry id -> why, needs GPU
+PREFER = [(r"parakeet-tdt-0\.6b-v3", "Parakeet v3: sehr schnell, 25 europäische Sprachen inkl. Deutsch, läuft auch auf der CPU", 0, 0.7),
+          (r"large-v3-turbo", "Whisper large-v3-turbo: beste Whisper-Qualität bei guter Geschwindigkeit (braucht Grafikkarte)", 4, 1.6),
+          (r"faster-whisper-small$", "Whisper small: läuft auch ohne Grafikkarte flüssig", 0, 0.5)]
+# newer speech models that the usual Whisper server does not run yet: shown as a hint, set up with the machine (device page)
+NEWER = [{"id": "nvidia/parakeet-tdt-0.6b-v3", "why": "schnell, 25 europäische Sprachen inkl. Deutsch"},
+         {"id": "nvidia/nemotron-3.5-asr-streaming-0.6b", "why": "Echtzeit (Streaming), während gesprochen wird"},
+         {"id": "Qwen/Qwen3-ASR-1.7B", "why": "viele Sprachen, sehr verbreitet"}]
 
 
-def speech_for(mc: dict, installed: list[str]) -> dict:
+def speech_for(mc: dict, installed: list[str], registry: list[str] | None = None) -> dict:
+    """registry: model ids the machine's Whisper server can load (GET /v1/registry), None if unknown."""
     gpu = mc["budget"]["gb"] if mc["budget"].get("unified") is False else 0
-    pick = next(w for w in WHISPER if gpu >= w["min_gpu_gb"])
+    pick = None
+    for pat, why, need_gpu, size in PREFER if registry else []:
+        hit = next((r for r in registry if re.search(pat, r, re.I)), None)
+        if hit and gpu >= need_gpu:
+            pick = {"id": hit, "size_gb": size, "why": why}
+            break
+    if not pick:
+        w = next(w for w in WHISPER if gpu >= w["min_gpu_gb"])
+        pick = {k: w[k] for k in ("id", "size_gb", "why")}
+    newer = [n for n in NEWER if not any(n["id"].split("/")[-1].lower() in r.lower() for r in (registry or []))]
     return {"has_server": "whisper" in mc.get("all_servers", []), "recommended": pick, "installed": installed,
-            "has_it": pick["id"] in installed}
+            "has_it": pick["id"] in installed, "newer": newer, "from_server": bool(registry)}
+
+
+async def speech_registry(c: httpx.AsyncClient, base: str) -> list[str] | None:
+    try:
+        r = await c.get(base.rstrip("/") + "/v1/registry", params={"task": "automatic-speech-recognition"}, timeout=10.0)
+        r.raise_for_status()
+        j = r.json()
+        return [m["id"] for m in (j.get("data") if isinstance(j, dict) else j) or [] if isinstance(m, dict) and m.get("id")]
+    except Exception:
+        return None
 
 
 # ------------------------------------------------------------------ ranking by a local model
@@ -385,7 +412,7 @@ async def rank_llm(engine, mc, cands, model) -> dict:
     return {u: [{"repo": cands[i]["repo"], "why": why if why and seen[why.lower()] == 1 else rule_why(cands[i], u)} for i, why in ps] for u, ps in picks.items()}
 
 
-async def recommend(engine, machines: list[dict], stored: dict, used: dict, use_llm: bool = True, force: bool = False) -> dict:
+async def recommend(engine, machines: list[dict], stored: dict, used: dict, use_llm: bool = True, force: bool = False, speech_bases: dict | None = None) -> dict:
     """Per machine: what to put on it per use case, what is already on it and whether it still makes sense, which Whisper model.
     machines: [{id, name, hardware, budget, servers, all_servers}]; stored: device id -> [{id, server, size_gb, loaded, kind}];
     used: (device name, model id) -> calls in 30 days."""
@@ -407,6 +434,7 @@ async def recommend(engine, machines: list[dict], stored: dict, used: dict, use_
                 if e["ctx"]:
                     exact.append(e)
             per[mc["id"]] = exact
+        regs = {did: await speech_registry(c, base) for did, base in (speech_bases or {}).items()}
     model = ranker(engine) if use_llm and engine else None
     llm_note = "" if model or not use_llm else "im Pool ist gerade kein Modell geladen, das auswählen könnte"
     models, out = {}, []
@@ -436,5 +464,5 @@ async def recommend(engine, machines: list[dict], stored: dict, used: dict, use_
         speech = [i["id"] for i in inst if i["server"] == "whisper"]
         out.append({**mc, "by_use": by_use, "source": source, "note": note,
                     "installed": check_installed(chat, mc["budget"]["gb"], recs, {k[1]: v for k, v in used.items() if k[0] == mc["name"]}),
-                    "speech": speech_for(mc, speech)})
+                    "speech": speech_for(mc, speech, regs.get(mc["id"]))})
     return {"machines": out, "uses": USES, "models": models, "whisper": [w["id"] for w in WHISPER], "ts": time.time()}

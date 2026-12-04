@@ -93,6 +93,13 @@ class Installed(unittest.TestCase):
         self.assertEqual(out["qwen3.5:9b"]["verdict"], "doppelt")
         self.assertEqual(out["text-embedding-nomic-embed-text-v1.5"]["verdict"], "hilfsmodell"); self.assertFalse(out["text-embedding-nomic-embed-text-v1.5"]["delete"])
 
+    def test_speech_prefers_newer_models_the_server_offers(self):
+        reg = ["Systran/faster-whisper-small", "istupakov/parakeet-tdt-0.6b-v3-onnx", "deepdml/faster-whisper-large-v3-turbo-ct2"]
+        sp = R.speech_for({"budget": {"gb": 6, "unified": False}, "all_servers": ["whisper"]}, [], reg)
+        self.assertIn("parakeet", sp["recommended"]["id"]); self.assertTrue(sp["from_server"])
+        self.assertNotIn("nvidia/parakeet-tdt-0.6b-v3", [n["id"] for n in sp["newer"]])          # the server can run it: no longer a hint
+        self.assertIn("Qwen/Qwen3-ASR-1.7B", [n["id"] for n in sp["newer"]])
+
     def test_whisper_by_hardware(self):
         self.assertIn("large-v3-turbo", R.speech_for({"budget": {"gb": 24, "unified": False}, "all_servers": ["whisper"]}, [])["recommended"]["id"])
         self.assertIn("small", R.speech_for({"budget": {"gb": 24, "unified": True}, "all_servers": []}, [])["recommended"]["id"])

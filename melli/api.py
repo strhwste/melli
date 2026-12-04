@@ -739,7 +739,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
                     stored.setdefault(m["id"], []).extend({"id": r["model_id"], "server": "whisper", "size_gb": 0} for r in db.q("SELECT model_id FROM offers WHERE endpoint_id=?", (e["id"],)))
         used = {(r["device"], r["model_served"]): r["n"] for r in db.q("SELECT device, model_served, COUNT(*) n FROM calls WHERE ts>? GROUP BY device, model_served", (time.time() - 30 * 86400,))}
         try:
-            out = await recommend.recommend(engine, machines, stored, used, use_llm=body.get("llm", True), force=bool(body.get("refresh")))
+            speech_bases = {m["id"]: e["base_url"] for m in machines for e in db.q("SELECT * FROM endpoints WHERE device_id=? AND server_type='whisper' AND status='online'", (m["id"],))}
+            out = await recommend.recommend(engine, machines, stored, used, use_llm=body.get("llm", True), force=bool(body.get("refresh")), speech_bases=speech_bases)
         except RuntimeError as ex:
             raise HTTPException(502, str(ex))
         db.put("recommend_last", out)
@@ -758,7 +759,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or not re.fullmatch(r"[\w.-]+", quant):
             raise HTTPException(400, "repo fehlt oder ist ungültig")
         last = db.get("recommend_last") or {}
-        speech = repo in recommend.WHISPER_IDS
+        offered = {(m.get("speech") or {}).get("recommended", {}).get("id") for m in (last.get("machines") or []) if m.get("id") == did}
+        speech = repo in recommend.WHISPER_IDS or repo in offered
         if repo not in (last.get("models") or {}) and not speech:
             raise HTTPException(400, "nur Modelle aus der Empfehlungsliste")
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
@@ -775,7 +777,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, f"{name} auf {d['display_name']} läuft gerade nicht." if name else f"{d['display_name']} ist aus oder hat kein LM Studio/Ollama. Erst einschalten.")
         if downloads.running_on(did, repo):
             raise HTTPException(409, "Läuft schon.")
-        size = next(w["size_gb"] for w in recommend.WHISPER if w["id"] == repo) if speech else (last["models"][repo] or {}).get("size_gb")
+        size = next((w["size_gb"] for w in recommend.WHISPER if w["id"] == repo), None) if speech else (last["models"][repo] or {}).get("size_gb")
         if not body.get("confirm"):
             inv = db.get(f"inventory:{did}") or {}
             warn = []

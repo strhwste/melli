@@ -120,7 +120,8 @@ function MachineCard({ mc, r, last, dls, busy, download, remove }) {
             ${r.speech.installed.length ? html`<div class="dim" style="font-size:12px">vorhanden: ${r.speech.installed.map(shortModel).join(', ')}</div>` : ''}</span>
           ${r.speech.has_it ? html`<span class="pill ok">schon drauf</span>`
             : r.speech.has_server ? html`<button class="btn sm" disabled=${!mc.online || !!running(r.speech.recommended.id)} onClick=${() => download(mc, r.speech.recommended.id, '', 'whisper')}><${Icon} name="download" size=${13}/> Whisper</button>`
-            : html`<span class="dim" style="font-size:12px">Auf diesem Rechner läuft kein Whisper-Server.</span>`}</div></div>`}</div>`;
+            : html`<span class="dim" style="font-size:12px">Auf diesem Rechner läuft noch kein Whisper-Server.</span>`}</div>
+        ${(r.speech.newer || []).length ? html`<div class="dim" style="font-size:12px">Neuere Sprachmodelle, die der Whisper-Server ${r.speech.from_server ? 'hier' : ''} noch nicht laden kann: ${r.speech.newer.map((n) => `${shortModel(n.id)} (${n.why})`).join(' · ')}. Sie brauchen eine eigene Laufzeit auf dem Rechner.</div>` : ''}</div>`}</div>`;
 }
 
 function DlRow({ d }) {
