@@ -22,6 +22,9 @@ Everything in this section is covered by automated tests only and was checked ag
 - Tool filter per key: when a client sends many tools (Home Assistant sends about 70), only the ones that fit the question go to the model (default at most 12, tools already used in the conversation always stay). Uses the embedding model set for `auto`; without it, all tools pass. LiteLLM's own semantic tool filter is not used because it is global and also removes the client's own tools (e.g. OpenCode's).
 - Guardrails per key normally need a LiteLLM Enterprise licence; Melli's hook adds a key's guardrails to each request instead, which LiteLLM runs for free.
 
+### Skills
+- New "Skills für alle" section under Werkzeuge: shows LiteLLM's skill catalog with the command to add it to Claude Code. With the newer LiteLLM Skills Hub you upload a ZIP with a SKILL.md; with v1.83 you register a Claude Code plugin from a git repository. Older LiteLLM: Melli says the catalog is missing.
+
 ## [0.1.0] – 2026-12-02
 
 First public version.

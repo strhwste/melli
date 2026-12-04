@@ -371,6 +371,10 @@ Nicht jeder Schlüssel darf alles. Melli setzt dafür LiteLLM-Bordmittel zusamme
 - **F18.6 Werkzeuge vorfiltern (je Schlüssel):** Schickt ein Programm sehr viele Werkzeuge mit (Home Assistant rund 70), gehen nur die zur Frage passenden ans Modell, höchstens eine einstellbare Zahl (Standard 12). Melli vergleicht die Frage per Embedding-Modell (dasselbe wie für `auto`) mit Name und Beschreibung jedes Werkzeugs. Werkzeuge, die im Gespräch schon aufgerufen wurden, bleiben immer. Fehlt das Embedding-Modell oder antwortet es nicht, gehen alle Werkzeuge durch. LiteLLMs eigener „MCP semantic tool filter“ wird bewusst nicht benutzt: Er gilt global und filtert alle Werkzeuge einer Anfrage, in v1.83 fallen dabei sogar die eigenen Werkzeuge von OpenCode weg.
 - **F18.5 Ändern:** Werkzeuge, Filter und Hinweis eines Kinder-Zugangs lassen sich jederzeit ändern. Budgets gibt es bewusst nicht, alles läuft lokal.
 
+### F20 Skills für alle Agenten (Kann)
+
+Anleitungen und Arbeitsweisen (Ordner mit einer SKILL.md), die alle Agenten im Haushalt oder Team nutzen. LiteLLM führt den Katalog, Melli zeigt ihn unter „Werkzeuge“ und füllt ihn. Claude Code holt ihn über `claude plugin marketplace add <LiteLLM>/claude-code/marketplace.json`. Melli erkennt die LiteLLM-Version: Mit dem neueren Skills Hub (`/skill-hub/skills`) lädt man eine ZIP-Datei hoch (bis 10 MB). Mit v1.83 (`/claude-code/plugins`) trägt man ein Claude-Code-Plugin aus einem Git-Repository ein (org/repo, Git-URL, optional Unterordner). Kennt LiteLLM keins von beiden, sagt Melli das. Melli prüft den Inhalt eines Skills nicht.
+
 ## Gestaltung der Oberfläche
 
 Die Oberfläche ist dunkel, ruhig und technisch, im Stil von OpenCode: fast schwarzer Grund, feine Linien, Monospace für alles Technische und eine einzige Akzentfarbe. Animationen zeigen, was gerade im Pool passiert, nicht nur Dekoration.

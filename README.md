@@ -50,6 +50,7 @@ The pool host needs Docker, has to be in the same network as your machines and s
 - **Clear errors:** `Modell qwen liegt nur auf pc-3090, und der ist aus.` instead of a timeout.
 - **Statistics** per sender and machine: tokens, speed, estimated power, and what the same tokens would have cost on OpenRouter.
 - **Console:** live view, load/unload models, SSH terminal per machine, setup with Ansible, sign-in by QR code, MCP servers for all clients under `/mcp`.
+- **Family and team:** keys for children with only the tools you tick, a word filter and a child-friendly note; a tool filter per key for clients that send many tools (Home Assistant); your own web search (SearXNG) with one button; a shared skill catalog for Claude Code.
 
 ## How `auto` decides
 

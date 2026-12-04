@@ -2,6 +2,7 @@ import { useEffect, useState } from 'preact/hooks';
 import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
 import { Addresses, PhoneSignIn, PasswordForm, SshGuide, ShareGuide } from './access.js';
 import { KidAccess } from './profiles.js';
+import { Skills } from './skills.js';
 
 /* Settings live inside the app now (no more hidden classic page). Every section saves on its own and says so. */
 
@@ -307,7 +308,8 @@ function McpServers() {
         <${Field} label="Adresse"><input class="mono" value=${f.url} onInput=${(e) => setF({ ...f, url: e.target.value })} placeholder="http://…"/><//>
         <${Field} label="Art"><select value=${f.transport} onChange=${(e) => setF({ ...f, transport: e.target.value })}><option value="http">HTTP (empfohlen)</option><option value="sse">SSE (älter)</option></select><//>
         <${Field} label="Schlüssel (optional)" hint="Wird als Bearer-Token mitgeschickt."><input type="password" autocomplete="off" value=${f.token} onInput=${(e) => setF({ ...f, token: e.target.value })}/><//></div>
-      <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//></div>`;
+      <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//>
+    <${Skills}/></div>`;
 }
 
 /* ---------------------------------------------------------------- Sprachdienste nur bei Bedarf */

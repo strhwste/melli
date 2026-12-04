@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from . import net, ssh
 from .litellm_sync import Sync, save_secret
 from . import usage, tailscale as ts
-from . import profiles
+from . import profiles, skills
 
 log = logging.getLogger("melli")
 ph = PasswordHasher()
@@ -1802,6 +1802,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     import httpx as _httpx
     from . import mcp_server
     profiles.mount(app, db, sync, cfg, authed)
+    skills.mount(app, db, sync, cfg, authed)
 
     async def _self_call(method: str, path: str, body=None):
         """Run one web UI route in-process with a short-lived session: the MCP tools get exactly the UI's checks."""
