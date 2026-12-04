@@ -8,7 +8,7 @@ DEFAULT_APP_PATTERNS = [
     ["opencode", "OpenCode"], ["claude-cli|claude-code|claude code|anthropic/", "Claude Code"], ["hermes", "Hermes"], ["cursor", "Cursor"],
     ["continue", "Continue"], ["open-webui|openwebui", "Open WebUI"], ["aider", "Aider"], ["cline|roo", "Cline"], ["zed", "Zed"],
     ["litellm", "LiteLLM"], ["openai/js|openai-node|node-fetch|axios", "OpenAI-SDK (JS)"], ["openai/python|x-stainless", "OpenAI-SDK (Python)"],
-    ["python-requests|httpx|aiohttp|urllib", "Python-Skript"], ["curl", "curl"],
+    ["^melli-", "Melli selbst"], ["python-requests|httpx|aiohttp|urllib", "Python-Skript"], ["curl", "curl"],
 ]
 
 

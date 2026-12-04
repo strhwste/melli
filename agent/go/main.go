@@ -149,7 +149,33 @@ func gpu() *GPU {
 		return nil
 	}
 	f := func(s string) float64 { v, _ := strconv.ParseFloat(strings.TrimSpace(s), 64); return v }
-	return &GPU{f(p[0]), f(p[1]), f(p[2]), f(p[3])}
+	g := &GPU{f(p[0]), f(p[1]), f(p[2]), f(p[3])}
+	if runtime.GOOS == "windows" {
+		// On laptops with two graphics chips (Intel + NVIDIA, e.g. Surface Book) nvidia-smi showed 114 MiB while the Task Manager
+		// showed 2.1 GB. Windows' own counters are what the Task Manager shows; the biggest dedicated use of any adapter is the NVIDIA one.
+		if v, ok := winDedicatedMiB(); ok && v > g.MemUsed {
+			g.MemUsed = v
+		}
+	}
+	return g
+}
+
+// winDedicatedMiB: dedicated graphics memory in use, from Windows' performance counters (WMI class names are the same in every
+// Windows language, unlike the counter paths of Get-Counter). Largest adapter, in MiB.
+func winDedicatedMiB() (float64, bool) {
+	o := run("powershell", "-NoProfile", "-Command",
+		"Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUAdapterMemory | ForEach-Object { $_.DedicatedUsage }")
+	best, ok := 0.0, false
+	for _, l := range strings.Split(o, "\n") {
+		v, err := strconv.ParseFloat(strings.TrimSpace(l), 64)
+		if err == nil {
+			ok = true
+			if v > best {
+				best = v
+			}
+		}
+	}
+	return best / 1048576, ok
 }
 
 func macs() []string {

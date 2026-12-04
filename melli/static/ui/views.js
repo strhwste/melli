@@ -73,8 +73,45 @@ export function Overview({ devices, proposals, flow, requests, client, reload, o
 
     <div class="only-desktop"><h2>Tools verbinden</h2><${Connect} client=${client}/></div>
     <div class="only-mobile" style="margin-top:20px"><a class="btn" style="width:100%;justify-content:center" href="#settings/general" onClick=${() => setTimeout(() => location.reload(), 0)}><${Icon} name="plug" size=${16}/> Tools und Handy verbinden</a></div>
+    <${Review}/>
     <${Version}/>
   </div>`;
+}
+
+/* Melli looks at herself: findings of the last 7 days from the statistics, each with an issue draft the user can open on GitHub. */
+export function Review() {
+  const [r, setR] = useState(null), [open, setOpen] = useState(null), [showIgn, setShowIgn] = useState(false);
+  const load = () => api('/api/review?days=7').then(setR).catch(() => {});
+  useEffect(() => { load(); }, []);
+  if (!r) return '';
+  const day = (ts) => new Date(ts * 1000).toLocaleString('de-DE', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const ign = async (f, on) => { try { await api('/api/review/ignore', { method: 'POST', body: { key: f.key, ignore: on } }); load(); } catch (e) { toast(e.message); } };
+  const act = r.findings.filter((f) => !f.ignored), hidden = r.findings.filter((f) => f.ignored);
+  const fresh = act.filter((f) => !f.fixed_maybe);
+  const tone = { hoch: 'bad', mittel: 'busy', niedrig: '' };
+  const one = (f) => html`<div key=${f.key} style="padding:12px 0;border-top:1px solid var(--line)">
+    <div class="row" style="gap:8px;flex-wrap:wrap"><b>${f.title}</b>
+      <span class=${'pill ' + (f.fixed_maybe ? 'ok' : tone[f.severity])}>${f.fixed_maybe ? 'vielleicht behoben' : f.severity}</span></div>
+    <div class="dim" style="margin-top:4px">${f.text}</div>
+    <div class="dim" style="margin-top:4px;font-size:13px">Zuletzt ${day(f.last)}${f.fixed_maybe ? html` · seit ${Math.floor(f.quiet_days)} Tag${Math.floor(f.quiet_days) === 1 ? '' : 'en'} nicht mehr, seitdem ${f.since_versions.length} neue Version${f.since_versions.length === 1 ? '' : 'en'} (<span class="mono">${f.since_versions.slice(-1)[0]}</span>)` : ''}</div>
+    <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap">
+      <button class="btn" onClick=${() => setOpen(open === f.key ? null : f.key)}><${Icon} name="pencil" size=${15}/> Issue-Entwurf</button>
+      <button class="btn ghost" onClick=${() => ign(f, !f.ignored)}>${f.ignored ? 'Wieder zeigen' : 'Ignorieren'}</button></div>
+    ${open === f.key ? html`<div class="card" style="margin-top:10px">
+      <div class="dim" style="font-size:13px">So würde das Issue aussehen. Nur Zahlen, keine Inhalte von Anfragen; Rechnernamen sind ersetzt. Melli schickt nichts selbst: „Auf GitHub öffnen“ zeigt den Entwurf dort, angelegt wird er erst mit deinem Klick.</div>
+      <b style="display:block;margin-top:8px">${f.issue.title}</b>
+      <pre style="white-space:pre-wrap;font-size:13px;margin:6px 0">${f.issue.body}</pre>
+      <div class="row" style="gap:8px"><button class="btn" onClick=${() => copy(f.issue.title + '\n\n' + f.issue.body)}><${Icon} name="copy" size=${15}/> Kopieren</button>
+        <a class="btn pri" href=${f.issue.url} target="_blank" rel="noopener"><${Icon} name="external-link" size=${15}/> Auf GitHub öffnen</a></div></div>` : ''}
+  </div>`;
+  return html`<h2>Wochenbericht</h2>
+    <div class="card">
+      <div>${r.calls.toLocaleString('de-DE')} Anfragen in 7 Tagen, ${r.failed} fehlgeschlagen${r.versions.length ? ` · ${r.versions.length} neue Version${r.versions.length === 1 ? '' : 'en'} in der Zeit` : ''}.
+        ${act.length ? (fresh.length ? ` ${fresh.length} Punkt${fresh.length === 1 ? '' : 'e'} zum Anschauen.` : ' Alles Gefundene ist vielleicht schon behoben.') : ' Nichts Auffälliges.'}</div>
+      ${act.map(one)}
+      ${hidden.length ? html`<button class="btn ghost" style="margin-top:8px" onClick=${() => setShowIgn(!showIgn)}>${showIgn ? 'Ignorierte ausblenden' : `${hidden.length} ignoriert`}</button>` : ''}
+      ${showIgn ? hidden.map(one) : ''}
+    </div>`;
 }
 
 /* Which Melli runs: release number, then the exact change it was built from (date and title of the last change, link to GitHub). */

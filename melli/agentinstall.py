@@ -162,9 +162,15 @@ async def install(engine, d: dict, token: str) -> dict:
                 "$exe = Join-Path $env:LOCALAPPDATA 'Melli\\melli-agent.exe'\n"
                 "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'MelliAgent' -Value ('\"' + $exe + '\"')\n"
                 "$p = Start-Process -FilePath $exe -ArgumentList '--once' -Wait -PassThru -WindowStyle Hidden\n"
-                "exit $p.ExitCode"), check=False)
+                "$code = $p.ExitCode\n"
+                # a program started from SSH ends with the SSH session; a one-off task with /IT runs it in the signed-in user's session now
+                "schtasks /Create /TN MelliAgentStart /TR $exe /SC ONCE /ST 23:59 /IT /F | Out-Null\n"
+                "schtasks /Run /TN MelliAgentStart | Out-Null; $run = $LASTEXITCODE\n"
+                "schtasks /Delete /TN MelliAgentStart /F | Out-Null\n"
+                "if ($run -eq 0) { Write-Output 'MELLI-STARTED' }\n"
+                "exit $code"), check=False)
             ok, why = _report_ok(r.exit_status, "")
-            started = "startet bei der nächsten Anmeldung"
+            started = "läuft wieder" if "MELLI-STARTED" in (r.stdout or "") else "startet bei der nächsten Anmeldung"
         elif os_ == "darwin":
             r = await conn.run(f"\"$HOME/{exe_rel}\" --once", check=False)
             ok, why = _report_ok(r.exit_status, r.stdout)

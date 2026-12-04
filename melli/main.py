@@ -29,6 +29,11 @@ def build():
 
     @app.on_event("startup")
     async def start():
+        try:
+            from . import review
+            review.note_version(engine)                # the weekly report sets findings against versions
+        except Exception:
+            logging.exception("could not note the version")
         asyncio.create_task(engine.run())
         asyncio.create_task(sync.run())
         asyncio.create_task(engine.ondemand.run())

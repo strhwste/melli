@@ -14,8 +14,13 @@ hook_before=$(git rev-parse HEAD:litellm/custom_callbacks.py 2>/dev/null || echo
 git merge --ff-only -q origin/main
 echo "aktualisiert: $before -> $(git rev-parse HEAD)"
 # what the dashboard shows as "Version": the commit this build comes from (melli/_build.json is ignored by git)
-printf '{"commit":"%s","date":"%s","subject":%s}\n' "$(git rev-parse HEAD)" "$(git log -1 --format=%cI)" \
-  "$(git log -1 --format=%s | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read().strip()))')" > melli/_build.json
+# plus the last changes with their dates, so the weekly report knows which version came after a problem
+python3 - > melli/_build.json <<'PY'
+import json, subprocess
+g = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True).stdout.strip()
+recent = [l.split("\x1f", 2) for l in g("log", "-60", "--format=%H%x1f%cI%x1f%s").splitlines()]
+print(json.dumps({"commit": g("rev-parse", "HEAD"), "date": g("log", "-1", "--format=%cI"), "subject": g("log", "-1", "--format=%s"), "recent": recent}))
+PY
 docker compose -p melli --env-file .env up -d --build control
 if [ "$hook_before" != "$(git rev-parse HEAD:litellm/custom_callbacks.py)" ]; then
   # The routing hook lives inside LiteLLM; it only reloads on a restart, which aborts running requests (~45 s).

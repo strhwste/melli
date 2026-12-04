@@ -329,6 +329,19 @@ def create_app(engine, sync: Sync) -> FastAPI:
     def history():
         return db.q("SELECT h.ts, h.kind, h.detail, d.display_name device FROM history h LEFT JOIN devices d ON d.id=h.device_id WHERE h.ts>? ORDER BY h.ts DESC LIMIT 500", (time.time() - 7 * 86400,))
 
+    @app.get("/api/review", dependencies=[Depends(authed)])
+    def review_report(days: int = 7):
+        from . import review
+        return review.findings(engine, max(1, min(int(days), 60)))
+
+    @app.post("/api/review/ignore", dependencies=[Depends(authed)])
+    def review_ignore(body: dict):
+        keys = set(engine.s("review_ignored", []) or [])
+        k = str(body.get("key") or "")[:200]
+        (keys.add if body.get("ignore", True) else keys.discard)(k)
+        engine.db.put("review_ignored", sorted(keys)[-500:])
+        return {"ok": True}
+
     @app.get("/api/requests", dependencies=[Depends(authed)])
     def requests_log():
         from . import calllog
