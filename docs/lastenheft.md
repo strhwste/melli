@@ -355,6 +355,10 @@ Auf denselben Rechnern laufen oft mehr als Sprachmodelle. Das Tool findet und ro
 
 Die Ports sind Standardwerte und in der Konfiguration erweiterbar. Batch-Jobs nutzen die Strategie „Sparsam“ und laufen nur auf Geräten, die frei und am Strom sind. Fortschritt und Abbruch sind in der UI sichtbar. Ein Beispiel ist die Auswertung mehrerer Tausend Datensätze über Nacht.
 
+### F19 Websuche mit einem Knopf (Soll)
+
+Unter „Fertige Werkzeuge zum Starten“ startet Melli auf einer Maschine mit Docker und SSH die eigene Suchmaschine SearXNG (Port 9210) mit einer settings.yml, die das JSON-Format einschaltet, einen eigenen Schlüssel setzt und den Bot-Limiter abschaltet. Erst wenn eine echte Suche mit `format=json` antwortet, startet Melli den MCP-Wrapper (`mcp-searxng`, Port 9211, Werkzeuge `searxng_web_search` und `web_url_read`), trägt ihn in der Zugriffsgruppe „melli-alle“ ein und legt in LiteLLM das Suchwerkzeug „searxng“ für `/v1/search` an. Kennt LiteLLM `/search_tools` noch nicht, gibt es nur das MCP-Werkzeug und einen Hinweis. Entfernen löscht beide Container und das Suchwerkzeug. Für Kinder-Zugänge sind beide Werkzeuge vorausgewählt, weil sie nur lesen.
+
 ### F18 Zugangsprofile für Familie und kleines Team (Soll)
 
 Nicht jeder Schlüssel darf alles. Melli setzt dafür LiteLLM-Bordmittel zusammen, die ohne Enterprise-Lizenz gehen, und zeigt sie in einem Formular statt in LiteLLMs eigener Oberfläche.

@@ -1062,7 +1062,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
         {"key": "time", "name": "Uhrzeit und Zeitzonen", "port": 9201, "pip": "mcp-server-time", "cmd": "mcp-server-time --local-timezone=Europe/Berlin",
          "text": "Aktuelle Uhrzeit und Umrechnung zwischen Zeitzonen. Modelle wissen sonst nicht, wie spät es ist."},
         {"key": "fetch", "name": "Webseiten lesen", "port": 9202, "pip": "mcp-server-fetch", "cmd": "mcp-server-fetch",
-         "text": "Holt eine Webseite und gibt den Text an das Modell. Die Anfrage geht von diesem Rechner ins Internet."}]
+         "text": "Holt eine Webseite und gibt den Text an das Modell. Die Anfrage geht von diesem Rechner ins Internet."},
+        {"key": "searxng", "name": "Websuche (eigene Suchmaschine)", "port": 9211, "special": "searxng",
+         "text": "Startet SearXNG, eine eigene Suchmaschine, dazu das Werkzeug „Websuche“ für alle Tools und die Suche von LiteLLM (/v1/search). Die Suchbegriffe gehen von diesem Rechner an Suchmaschinen wie DuckDuckGo, ohne Konto und ohne Werbeprofil."}]
 
     def _launched() -> dict:
         return db.get("mcp_launched", {}) or {}
@@ -1080,7 +1082,6 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"entries": [{**{k: v for k, v in c.items() if k not in ("pip", "cmd")}, "running": next((r for r in run.values() if r.get("key") == c["key"]), None) is not None} for c in MCP_CATALOG],
                 "hosts": hosts, "ideas": [
                     {"name": "Home Assistant", "text": "Geräte und Szenen steuern: oben unter „Server hinzufügen“ (braucht einen Zugriffstoken)."},
-                    {"name": "SearXNG", "text": "Websuche über deine eigene Suchmaschine. Dafür gibt es MCP-Wrapper aus der Community, die du wie „Eigener MCP-Server“ eintragen kannst."},
                     {"name": "Context7 (Fremddienst)", "text": "Aktuelle Programmierdokumentation. Läuft bei einem Anbieter im Internet, deine Suchbegriffe verlassen also dein Netz."}]}
 
     @app.post("/api/mcp/launch", dependencies=[Depends(authed)])
@@ -1093,6 +1094,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(400, "Maschine mit SSH-Zugang wählen")
         if any(r.get("key") == c["key"] for r in _launched().values()):
             raise HTTPException(409, "läuft schon")
+        if c.get("special") == "searxng":
+            return await _launch_searxng(d)
         name = "melli-mcp-" + c["key"]
         host = d["last_ip"]
         cmd = (f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped -p {c['port']}:8080 --memory 300m python:3.12-slim "
@@ -1111,6 +1114,40 @@ def create_app(engine, sync: Sync) -> FastAPI:
         run = _launched(); run[sv["server_id"]] = {"key": c["key"], "device_id": d["id"], "container": name}; db.put("mcp_launched", run)
         db.log(d["id"], "mcp-started", c["key"])
         return {"id": sv["server_id"], "note": "Der Server braucht etwa eine halbe Minute zum Starten, dann steht er als erreichbar da."}
+
+    async def _docker(d, cmd: str, timeout: int):
+        try:
+            res = await ssh.run(cfg, d, cmd, timeout=timeout)
+        except PermissionError as ex:
+            raise HTTPException(409, str(ex))
+        except OSError as ex:
+            raise HTTPException(502, f"{d['display_name']}: SSH nicht erreichbar ({type(ex).__name__}). Dort ist SSH nicht eingerichtet oder der Rechner ist aus. Wähle den Pool-Rechner oder richte SSH ein.")
+        except Exception as ex:
+            raise HTTPException(502, f"ssh failed: {type(ex).__name__}: {ex}")
+        if res["exit"] != 0:
+            raise HTTPException(502, "docker: " + (res["stderr"] or res["stdout"])[-200:])
+        return res
+
+    async def _launch_searxng(d):
+        """#5: SearXNG + MCP wrapper + LiteLLM search tool, see searxng.py. Checked with a real JSON search before anything is registered."""
+        from . import searxng as sx
+        host = d["last_ip"]
+        await _docker(d, sx.start_cmd(), 300)
+        ok, why = await sx.ready(engine.http, host)
+        if not ok:
+            raise HTTPException(502, f"SearXNG wurde gestartet, beantwortet aber keine Suche: {why}. Container „{sx.CONTAINER}“ auf {d['display_name']} ansehen.")
+        await _docker(d, _container_cmd(sx.MCP_CONTAINER, sx.MCP_PORT, host, "npm", ["npx", "-y", sx.MCP_PACKAGE], {"SEARXNG_URL": sx.base_url(host)}), 300)
+        sv = await _mcp("POST", "/v1/mcp/server", json={"server_name": "searxng", "alias": "searxng", "transport": "http", "url": f"http://{host}:{sx.MCP_PORT}/mcp", "auth_type": "none",
+                                                         **profiles.SERVER_OPEN, "description": "Websuche über die eigene Suchmaschine (SearXNG)"})
+        tool_id, extra = None, ""
+        try:
+            tool_id = (await _mcp("POST", "/search_tools", json=sx.search_tool_spec(host))).get("search_tool_id")
+        except HTTPException:
+            extra = " Die Suche über /v1/search kennt diese LiteLLM-Version noch nicht, das Werkzeug „Websuche“ geht trotzdem."
+        run = _launched(); run[sv["server_id"]] = {"key": "searxng", "device_id": d["id"], "container": f"{sx.MCP_CONTAINER} {sx.CONTAINER}", "port": sx.MCP_PORT, "search_tool_id": tool_id}
+        db.put("mcp_launched", run)
+        db.log(d["id"], "mcp-started", "searxng")
+        return {"id": sv["server_id"], "note": "Suchmaschine läuft. Das Werkzeug „Websuche“ startet noch (beim ersten Mal 1–2 Minuten)." + extra}
 
     # ---- search the official MCP registry and install from it ----
     REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
@@ -1266,6 +1303,11 @@ def create_app(engine, sync: Sync) -> FastAPI:
     async def mcp_delete(sid: str):
         await _mcp("DELETE", f"/v1/mcp/server/{sid}")
         run = _launched(); info = run.pop(sid, None)
+        if info and info.get("search_tool_id"):
+            try:
+                await _mcp("DELETE", f"/search_tools/{info['search_tool_id']}")
+            except HTTPException:
+                pass
         if info:                                              # started by Melli: stop its container too
             d = db.one("SELECT * FROM devices WHERE id=?", (info["device_id"],))
             try:

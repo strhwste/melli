@@ -27,7 +27,7 @@ KID_HINT = ("Du sprichst mit einem Kind. Antworte freundlich, einfach und alters
 # hooks), post_call checks the answer, also when it streams.
 KID_GUARD_CATEGORIES = ["harmful_child_safety", "harmful_self_harm", "harmful_violence", "harmful_illegal_weapons", "harm_toxic_abuse_de"]
 
-READ_NAME = re.compile(r"^(get|list|search|read|fetch|find|query|lookup|show|describe|current|web_search|searxng_web_search)", re.I)
+READ_NAME = re.compile(r"^(get|list|search|read|fetch|find|query|lookup|show|describe|current|web_search|searxng_web_search|web_url_read)", re.I)
 
 
 def kid_guard_spec() -> dict:

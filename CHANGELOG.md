@@ -11,6 +11,9 @@ Everything in this section is covered by automated tests only and was checked ag
 ### Pool and routing
 - `auto` may now load a better-fitting model when every loaded one is too small for the task (setting, on by default). Only for a request it has sized up, only on a machine that is "frei" or in pool mode, runs nothing and has the memory. The reason says "wird geladen auf …", and the maximum wait per request grows by 180 s for that request.
 
+### Tools
+- Web search with one button: Melli starts SearXNG on a machine with Docker (JSON API on, limiter off), checks a real search, then adds the MCP tool "Websuche" for all clients and LiteLLM's search endpoint `/v1/search/searxng`. Removing it deletes both containers and the search tool.
+
 ### Access profiles
 - Keys for children (or anyone who should not have everything): only the MCP tools you tick (read-only ones are pre-ticked), LiteLLM's built-in word filter "melli-kinderschutz" on question and answer, a short child-friendly system note, always local only. Rights can be changed later. The console stays admin-only.
 - MCP servers registered by Melli now sit in the access group "melli-alle" instead of being open to every key; Melli moves existing servers and keys over once (keys first). Stinson partner keys no longer see MCP tools. Keys created directly in LiteLLM need the group to see tools.
