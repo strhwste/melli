@@ -297,3 +297,33 @@ class DecisionRouting(unittest.TestCase):
         self.assertEqual(systemone_choice({"answers": {"k": {"probabilities": {"gross": 0.9}}}}, "k", opts), "gross")
         with self.assertRaises(ValueError):
             systemone_choice({"answers": {}}, "k", opts)
+
+
+class Resume(unittest.TestCase):
+    def test_failed_lmstudio_download_is_continued(self):
+        calls = []
+        def h(req):
+            calls.append(req.url.path)
+            if req.url.path == "/api/v1/models/download":
+                return httpx.Response(200, json={"job_id": f"job_{len(calls)}", "status": "downloading", "total_size_bytes": 100})
+            return httpx.Response(200, json={"status": "failed", "total_size_bytes": 100, "downloaded_bytes": 40})
+        orig = downloads.httpx.AsyncClient
+        downloads.httpx.AsyncClient = lambda *a, **k: orig(transport=httpx.MockTransport(h))
+        class E:
+            class db:
+                @staticmethod
+                def log(*a): pass
+            class bus:
+                @staticmethod
+                def publish(*a): pass
+        downloads.JOBS.clear()
+        try:
+            j = asyncio.run(downloads.start(E, {"id": 1, "display_name": "PC"}, {"server_type": "lmstudio", "base_url": "http://pc:1234"}, "u/M-GGUF", "Q4_K_M", 1.0))
+            asyncio.run(downloads.refresh(E))
+            v = downloads.view()[0]
+            self.assertEqual((v["status"], v["resumed"]), ("downloading", 1))
+            for _ in range(downloads.RESUME_MAX + 1):
+                asyncio.run(downloads.refresh(E))
+            self.assertEqual(downloads.view()[0]["status"], "failed")                     # gives up after RESUME_MAX
+        finally:
+            downloads.httpx.AsyncClient = orig; downloads.JOBS.clear()

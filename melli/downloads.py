@@ -5,6 +5,7 @@ import httpx
 from . import modelctl
 
 JOBS: dict[str, dict] = {}
+RESUME_MAX = 5
 
 
 def view() -> list[dict]:
@@ -23,7 +24,8 @@ async def start(engine, dev: dict, ep: dict, repo: str, quant: str, size_gb: flo
     if ep["server_type"] == "lmstudio":
         async with httpx.AsyncClient() as c:
             r = await modelctl.lms_download(c, ep["base_url"], ref)
-        job.update(status="completed" if r["status"] == "already_downloaded" else r["status"], total=r["total"] or job["total"], _job=r["job_id"], _base=ep["base_url"])
+        job.update(status="completed" if r["status"] == "already_downloaded" else r["status"], total=r["total"] or job["total"], _job=r["job_id"], _base=ep["base_url"],
+                   _ref=ref, resumed=0)
         if r["status"] in ("already_downloaded", "completed"):
             job["ended"] = time.time()
     JOBS[jid] = job
@@ -70,6 +72,13 @@ async def refresh(engine) -> list[dict]:
             async with httpx.AsyncClient() as c:
                 s = await modelctl.lms_status(c, job["_base"], job["_job"])
             job.update(status=s["status"], total=s["total"] or job["total"], done=s["done"], speed=s.get("speed"))
+            if s["status"] == "failed" and job.get("resumed", 0) < RESUME_MAX and job.get("_ref"):
+                # LM Studio drops long downloads now and then (seen live twice, after 250 MB and 1.3 GB); a new request continues where it stopped
+                async with httpx.AsyncClient() as c:
+                    r = await modelctl.lms_download(c, job["_base"], job["_ref"])
+                job.update(_job=r["job_id"], status="completed" if r["status"] == "already_downloaded" else r["status"], resumed=job.get("resumed", 0) + 1,
+                           error=f"abgebrochen, {job.get('resumed', 0) + 1}× fortgesetzt")
+                continue
             if s["status"] in ("completed", "failed"):
                 job["ended"] = time.time()
                 _done(engine, job)
