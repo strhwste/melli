@@ -121,7 +121,9 @@ def available(engine) -> list[dict]:
 
 OPTS = {"queue_weight": 0.5, "max_queue": 2, "overflow": True, "oversize_weight": 0.8, "undersize_weight": 3.0,
         "perf_aware": True, "slow_s": 120, "max_fail_rate": 0.5, "min_calls": 3, "perf_hours": 24,
-        "load_missing": True, "load_weight": 1.5}
+        "load_missing": True, "load_weight": 1.5, "allow_external": False, "external_model": ""}
+# allow_external: when no local model is available at all, `auto` may send the request to an external provider (Einstellungen →
+# Externe Anbieter), and adds one as the last fallback. Never for "nur lokal" keys (children's keys are always local), never for partners.
 # load_missing: `auto` may pick a model that is installed but not loaded. Only for a request it has sized up (classifier or decision
 # model), only on a machine that is "frei"/"pool-modus" with nothing running and enough free memory. load_weight is what the loading
 # costs in the comparison: more than a model one size class too big (0.8), less than one a class too small (3.0). So a loaded model that
@@ -226,6 +228,16 @@ def loadable_rows(engine, rows: list[dict]) -> list[dict]:
         return []
     inflight = engine.flow.inflight()
     return [r for r in rows if not r["loaded"] and inflight.get(r["dn"], 0) == 0 and fits_memory(r)]
+
+
+def external_targets(engine, req: dict) -> list[str]:
+    """External model names `auto` may use for this request, the preferred one first. Empty unless switched on and allowed for the key."""
+    o = opts(engine)
+    if not o["allow_external"] or req.get("local_only"):
+        return []
+    names = [x["name"] for x in engine.db.q("SELECT name FROM externals WHERE enabled=1 AND rule!='lokal' ORDER BY name")]
+    pref = o.get("external_model")
+    return ([pref] if pref in names else []) + [n for n in names if n != pref]
 
 
 def convo_key(messages) -> str:
@@ -409,12 +421,16 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         if m:
             choice, reason = m, (reason or prefix + "Strategie Schnell: geladen vor Priorität") + (f" · {note}" if note else "")
             detail = " | ".join(trace)
-    loading = bool(choice) and not any(r["loaded"] for r in rows_all if r["m"] == choice)
+    ext = external_targets(engine, req)
+    if not choice and ext:
+        choice, reason = ext[0], f"kein lokales Modell verfügbar, weiche auf den externen Anbieter {ext[0]} aus"
+    loading = bool(choice) and choice in names and not any(r["loaded"] for r in rows_all if r["m"] == choice)
     if loading:
         where = next((r["dn"] for r in sized_rows if r["m"] == choice and not r["loaded"]), "")
         reason += f" · wird geladen{' auf ' + where if where else ''}, die erste Antwort dauert etwas länger"
     if choice and not dry:                                   # a dry run must not remember anything
         STICKY[key] = (choice, time.time())
     # second choices: other ready models, so a failure of the first does not end the request
-    others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -a["priority"])) if a["m"] != choice]
-    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others[:2], "cat": cat_used, "loading": loading, "ms": int((time.time() - t0) * 1000)}
+    others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -a["priority"])) if a["m"] != choice][:2]
+    others += [x for x in ext[:1] if x != choice]                       # external as the very last resort, if allowed
+    return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others, "cat": cat_used, "loading": loading, "ms": int((time.time() - t0) * 1000)}

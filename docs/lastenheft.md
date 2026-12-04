@@ -222,6 +222,7 @@ Nach X Minuten ohne große Anfragen wird wieder mit dem Standard-Kontext geladen
 - **F9.3** Reihenfolge bei „Lokal, sonst extern“: erst lokale Geräte, dann optional Wake-on-LAN mit einstellbarer Wartezeit (z. B. 60 s), erst danach der externe Anbieter.
 - **F9.4** Monatsbudget je Anbieter, abgebildet über LiteLLM-Budgets. Ist es erreicht, wird nur noch lokal geroutet.
 - **F9.5** Jede Antwort ist als lokal oder extern gekennzeichnet, im Protokoll der UI und per Antwort-Header. Die UI zeigt die externen Kosten pro Monat.
+- **F9.7** `auto` darf auf einen externen Anbieter ausweichen (Einstellung, Standard aus): nur wenn im Pool gar kein Modell verfügbar ist, und als letzter Ersatz in der Fallback-Liste. Nie für Schlüssel „nur lokal“, Kinder-Zugänge (F18), Stinson-Partner oder weitergeleitete Anfragen; der Hook sagt Melli das bei jeder Entscheidung. Kostenlose Modelle von OpenRouter (`:free`) lassen sich wie jeder andere Anbieter eintragen. Melli tut das bewusst nicht automatisch, weil solche Anbieter Anfragen oft speichern oder zum Training nutzen.
 - **F9.6** API-Schlüssel für Clients lassen sich als „nur lokal“ markieren. Anfragen mit so einem Schlüssel verlassen nie das Heimnetz, egal welche Regel für das Modell gilt. Gedacht ist das für sensible Daten.
 
 Umsetzung über LiteLLM-Bordmittel: Fallback-Ketten je Modellgruppe, Budgets und Schlüssel-Berechtigungen. Die genauen Konfigurationsfelder vor der Umsetzung in der LiteLLM-Doku prüfen.

@@ -170,6 +170,11 @@ async def filter_tools(data):
     return data
 
 
+def local_key(meta, hops=0):
+    """may `auto` pick an external provider for this key? Not for "nur lokal" keys (children's keys included), partners or forwarded requests."""
+    return bool(meta.get("local_only") or meta.get("partner") or meta.get("profile") == "kind" or hops)
+
+
 MEDIA_CALLS = {"transcription", "atranscription", "speech", "aspeech", "image_generation", "aimage_generation"}
 AUDIO_CALLS = {"transcription", "atranscription", "speech", "aspeech"}
 ONDEMAND_WAIT_S = 130          # control waits up to 90 s for the container; some headroom on top
@@ -450,7 +455,7 @@ class MelliHandler(CustomLogger):
                 data["model"] = model = "local/" + model
         if model == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
             try:
-                payload = {k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}
+                payload = {**{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}, "local_only": local_key(meta, hops)}
                 async with httpx.AsyncClient(timeout=5) as c:
                     d = (await c.post(f"{CP}/internal/decide", content=json.dumps(payload, default=str), headers={**H, "content-type": "application/json"})).json()
                 if d.get("model"):
@@ -474,7 +479,7 @@ class MelliHandler(CustomLogger):
                     raise HTTPException(status_code=413, detail=f"Anfrage braucht ca. {cs['need']} Token Kontext, verfügbar sind {cs['have']}{extra}.")
                 apply_limits(data, r)
                 if r.get("alias_strategy") == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
-                    dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
+                    dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, "local_only": local_key(meta, hops), **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
                     if dd.get("model"):
                         data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=model, melli_loading=bool(dd.get("loading")))
                         data["model"] = dd["model"]

@@ -319,6 +319,33 @@ class T7(unittest.TestCase):
         r = self._sized(e, db, "gross")
         self.assertEqual(r["model"], "small-0.8b")
 
+    def test_auto_external_only_when_allowed_and_never_for_local_keys(self):
+        import asyncio
+        from melli import auto
+        auto.STICKY.clear()
+        c, e, db = make()
+        db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-mini','openrouter/x','lokal-sonst-extern',1)")
+        hi = {"messages": [{"role": "user", "content": "hallo"}]}
+        self.assertIsNone(asyncio.run(auto.decide(e, hi))["model"])                         # off by default: no local model, no answer
+        db.put("auto_opts", {"allow_external": True})
+        r = asyncio.run(auto.decide(e, hi))
+        self.assertEqual(r["model"], "cloud-mini"); self.assertIn("externen Anbieter", r["reason"]); self.assertFalse(r["loading"])
+        auto.STICKY.clear()
+        self.assertIsNone(asyncio.run(auto.decide(e, {**hi, "local_only": True}))["model"])   # "nur lokal" / child: never outside
+        self.pool(e, db); auto.STICKY.clear()
+        r = asyncio.run(auto.decide(e, {"messages": [{"role": "user", "content": "noch was"}]}))
+        self.assertEqual(r["model"], "small-0.8b"); self.assertEqual(r["fallbacks"][-1], "cloud-mini")   # local first, external last resort
+
+    def test_hook_marks_keys_that_must_stay_local(self):
+        import importlib.util, sys, types
+        for mod in ("litellm", "litellm.integrations", "litellm.integrations.custom_logger"):
+            sys.modules.setdefault(mod, types.ModuleType(mod))
+        sys.modules["litellm.integrations.custom_logger"].CustomLogger = object
+        spec = importlib.util.spec_from_file_location("hook", "litellm/custom_callbacks.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        self.assertFalse(m.local_key({}))
+        self.assertTrue(m.local_key({"local_only": True})); self.assertTrue(m.local_key({"profile": "kind"}))
+        self.assertTrue(m.local_key({"partner": "p1"})); self.assertTrue(m.local_key({}, hops=1))
+
     def test_hook_gives_a_loading_model_more_time(self):
         import importlib.util, sys, types
         for mod in ("litellm", "litellm.integrations", "litellm.integrations.custom_logger"):

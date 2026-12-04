@@ -11,6 +11,8 @@ Everything in this section is covered by automated tests only and was checked ag
 ### Pool and routing
 - `auto` may now load a better-fitting model when every loaded one is too small for the task (setting, on by default). Only for a request it has sized up, only on a machine that is "frei" or in pool mode, runs nothing and has the memory. The reason says "wird geladen auf …", and the maximum wait per request grows by 180 s for that request.
 
+- `auto` may fall back to an external provider when no local model is available at all (setting, off by default). Never for "nur lokal" keys, child keys, Stinson partners or forwarded requests.
+
 ### Tools
 - Web search with one button: Melli starts SearXNG on a machine with Docker (JSON API on, limiter off), checks a real search, then adds the MCP tool "Websuche" for all clients and LiteLLM's search endpoint `/v1/search/searxng`. Removing it deletes both containers and the search tool.
 
