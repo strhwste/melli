@@ -116,6 +116,29 @@ def best_per_model(rows: list[dict]) -> list[dict]:
     return list(best.values())
 
 
+def second_choices(engine, rows_all: list[dict], choice: str, infl: dict, n: int = 2) -> list[str]:
+    """What LiteLLM tries when the first model fails (also a failed load: LiteLLM falls back on that 400, seen live).
+    Loaded models on a machine with nothing running first, among them the bigger ones (too big beats failed); a busy machine
+    would queue the retry until it times out (live: fallback to a 27B on a busy PC timed out). If no machine has a loaded model
+    free, one model that surely fits next to what is loaded (known size, no unloading needed) may be loaded instead."""
+    def free(r):
+        return infl.get(r["dn"], 0) == 0
+    loaded = [r for r in rows_all if r["loaded"] and r["m"] != choice]
+    loaded.sort(key=lambda r: (not free(r), -(r.get("size") or 0), -r["priority"]))
+    out: list[str] = []
+    for r in loaded:
+        if r["m"] not in out:
+            out.append(r["m"])
+    if not any(free(r) for r in loaded):
+        try:
+            fit = [r for r in loadable_rows(engine, rows_all) if r["m"] != choice and r["m"] not in out and not r.get("evict") and free(r)]
+        except Exception:
+            fit = []
+        fit.sort(key=lambda r: -(r.get("size") or 0))
+        out = [x["m"] for x in fit[:1]] + out
+    return out[:n]
+
+
 def available(engine) -> list[dict]:
     return best_per_model(available_rows(engine))
 
@@ -290,7 +313,7 @@ def recently_used(engine, dn: str, model: str, minutes: float) -> bool:
     return bool(hit)
 
 
-def evict_plan(engine, r: dict, o: dict) -> list[dict] | None:
+def evict_plan(engine, r: dict, o: dict, need: float | None = None) -> list[dict] | None:
     """What must be unloaded on r's machine before r fits. [] = fits already. None = unknown, or not possible without touching a protected model.
     Memory: the machine's budget (set by the user, measured, or from the hardware) minus the models loaded there; every size must be known."""
     from .recommend import budget
@@ -298,7 +321,7 @@ def evict_plan(engine, r: dict, o: dict) -> list[dict] | None:
         return None
     loaded = _loaded_on(engine, r["did"])
     free = budget(r)["gb"] - sum(x["size_bytes"] for x in loaded) / 1e9 - speech_reserve(engine, r["did"])
-    need = r["size_bytes"] / 1e9 * 1.1 + 1.0                             # same margin as fits_memory
+    need = need or r["size_bytes"] / 1e9 * 1.1 + 1.0                     # same margin as fits_memory
     if free >= need:
         return []
     if not o["make_room"]:
@@ -332,6 +355,50 @@ async def evict(engine, row: dict) -> list[str]:
     if done:
         engine.db.log(row["did"], "evict", f"entladen für {row['m']}: {', '.join(done)}")
     return done
+
+
+SMALL_CTX = 8192
+RETRIED: dict = {}
+_BG_TASKS: set = set()
+
+
+async def retry_small_context(engine, device: str, model: str) -> str:
+    """After LM Studio failed to load a model (on demand, with its own default context, which can be huge: 262k for bonsai-27b),
+    try ONCE per hour to load it explicitly with a small context, unloading idle models if needed (same rules as make_room).
+    Only when it then surely fits (known sizes, margin 5 % + 0.3 GB for 8k context). Success lifts the block. -> what happened."""
+    from . import modelctl
+    k = (device, model); now = time.time()
+    if now - RETRIED.get(k, 0) < engine.LOAD_FAIL_S:
+        return "schon versucht"
+    RETRIED[k] = now
+    r = engine.db.one("""SELECT o.model_id m, o.size_bytes, o.context_length ctx, e.server_type, e.base_url, d.id did, d.display_name dn,
+                                d.hardware, d.mem_gb, d.gpu_stats FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
+                         WHERE d.display_name=? AND o.model_id=? AND e.server_type='lmstudio' AND o.loaded=0 AND COALESCE(o.kind,'')=''""", (device, model))
+    if not r or not r["size_bytes"]:
+        return "Größe unbekannt"
+    if engine.flow.inflight().get(device, 0):
+        return "Rechner beschäftigt"
+    ctx = min(SMALL_CTX, r["ctx"] or SMALL_CTX)
+    plan = evict_plan(engine, r, opts(engine), need=r["size_bytes"] / 1e9 * 1.05 + 0.3)
+    if plan is None:
+        engine.db.log(r["did"], "load_retry", f"{model}: passt auch mit {ctx} Token Kontext nicht in den Speicher, kein zweiter Versuch")
+        return "passt nicht"
+    if plan:
+        gone = await evict(engine, {**r, "evict": plan})
+        if len(gone) < len(plan):
+            return "Entladen fehlgeschlagen"
+    try:
+        async with httpx.AsyncClient() as c:
+            await modelctl.load(c, "lmstudio", r["base_url"].removesuffix("/v1"), model, context=ctx)
+    except Exception as ex:
+        engine.db.log(r["did"], "load_retry", f"{model} mit {ctx} Token Kontext: {str(ex)[:150]}")
+        return "fehlgeschlagen"
+    engine.db.x("UPDATE offers SET loaded=1, loaded_context=? WHERE model_id=? AND endpoint_id IN (SELECT id FROM endpoints WHERE device_id=? AND server_type='lmstudio')",
+                (ctx, model, r["did"]))
+    if engine.bad.pop(k, None):
+        engine.changed()
+    engine.db.log(r["did"], "load_retry", f"{model} mit {ctx} Token Kontext geladen" + (f" (dafür {', '.join(x['m'] for x in plan)} entladen)" if plan else ""))
+    return "geladen"
 
 
 def external_targets(engine, req: dict) -> list[str]:
@@ -578,7 +645,8 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     if s and not dry and s[0] in names and time.time() - s[1] < STICKY_TTL and not sticky_busy:          # same conversation, same model (unless its machine is jammed)
         if private is not False:
             req["local_only"] = True
-        return {"model": s[0], "reason": "gleiche Unterhaltung" + (f" · {pwhy}" if pwhy else ""), "private": private is not False, "ms": 0}
+        return {"model": s[0], "reason": "gleiche Unterhaltung" + (f" · {pwhy}" if pwhy else ""), "private": private is not False, "ms": 0,
+                "fallbacks": second_choices(engine, rows_all, s[0], infl)}      # live: a sticky request whose model failed to load had nothing to fall back on
     f = features(req)
     ready = [a for a in avail if a["loaded"]] or avail      # `auto` = the best of what is ready NOW, plus (load_missing) models it may load once the task is sized up
     ready_rows = [r for r in rows_all if r["loaded"]] or rows_all
@@ -700,7 +768,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         STICKY[key] = (choice, time.time())
     # second choices: other ready models, so a failure of the first does not end the request
     # loaded first, among them the bigger ones: a model too big for the task beats a failed request
-    others = [a["m"] for a in sorted(ready, key=lambda a: (-a["loaded"], -(a.get("size") or 0), -a["priority"])) if a["m"] != choice][:2]
+    others = second_choices(engine, rows_all, choice, infl)
     others += [x for x in ext[:1] if x != choice]                       # external as the very last resort, if allowed
     return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others, "cat": cat_used, "loading": loading, "private": private is not False,
             "ms": int((time.time() - t0) * 1000)}

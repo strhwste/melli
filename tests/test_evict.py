@@ -104,3 +104,68 @@ class Speech(unittest.TestCase):
         self.assertEqual([x["m"] for x in auto.evict_plan(e, mid, auto.opts(e))], ["small-2b"])
         db.x("DELETE FROM offers WHERE endpoint_id=?", (wh,))
         self.assertEqual(auto.evict_plan(e, mid, auto.opts(e)), [])                          # without Whisper it fits next to the 2B
+
+
+class Fallbacks(unittest.TestCase):
+    """What LiteLLM tries after the first model fails, and the second attempt after a failed load."""
+    def setUp(self):
+        auto.STICKY.clear(); auto.RETRIED.clear()
+        self.c, self.e, self.db = make()
+        self.w = self.db.x("INSERT INTO devices(display_name,state,mac,usage_state,hardware,priority) VALUES('Wohnzimmer','active','aa:bb:cc:dd:ee:01','frei','RTX 3090',5)")
+        self.s = self.db.x("INSERT INTO devices(display_name,state,mac,usage_state,hardware,priority) VALUES('Surface','active','aa:bb:cc:dd:ee:02','frei','GTX 1060 Mobile',5)")
+        we = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (self.w, "lmstudio", 1234, "http://w:1234", "online"))
+        se = self.db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (self.s, "lmstudio", 1234, "http://s:1234", "online"))
+        for eid, m, loaded, size, kind in [(we, "big-27b", 1, 17, ""), (se, "small-2b", 1, 1.5, ""), (se, "d1-2b", 1, 1.5, "decision"),
+                                           (se, "bonsai-27b", 0, 4.7, ""), (se, "mid-4b", 0, 2.4, "")]:
+            self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,size_bytes,kind,context_length) VALUES(?,?,?,?,?,262144)", (eid, m, loaded, int(size * GB), kind))
+        from melli import modelctl
+        self.orig = modelctl.load, modelctl.unload
+        self.loads, self.unloads = [], []
+        async def load(c, st, base, model, context=None, extra=None):
+            self.loads.append((model, context))
+        async def unload(c, st, base, model):
+            self.unloads.append(model); return 1
+        modelctl.load, modelctl.unload = load, unload
+
+    def tearDown(self):
+        from melli import modelctl
+        modelctl.load, modelctl.unload = self.orig
+
+    def test_free_machines_first_never_the_decision_model(self):
+        rows = auto.available_rows(self.e)
+        self.assertNotIn("d1-2b", [r["m"] for r in rows])
+        self.assertEqual(auto.second_choices(self.e, rows, "bonsai-27b", {}), ["big-27b", "small-2b"])          # bigger loaded first
+        self.assertEqual(auto.second_choices(self.e, rows, "bonsai-27b", {"Wohnzimmer": 1}), ["small-2b", "big-27b"])  # busy PC last (live: timed out)
+
+    def test_nothing_loaded_free_then_one_that_surely_fits(self):
+        rows = auto.available_rows(self.e)
+        out = auto.second_choices(self.e, rows, "x", {"Wohnzimmer": 1, "Surface": 1})
+        self.assertEqual(out, ["big-27b", "small-2b"])                    # loadable models need a free machine too: nothing to add
+
+    def test_sticky_conversation_has_fallbacks_too(self):
+        req = {"messages": [{"role": "user", "content": "Hallo"}]}
+        auto.STICKY[auto.convo_key(req["messages"])] = ("small-2b", time.time())
+        r = asyncio.run(auto.decide(self.e, req))
+        self.assertEqual(r["reason"][:19], "gleiche Unterhaltung"[:19]); self.assertTrue(r["fallbacks"])
+
+    def test_retry_with_small_context_when_it_fits(self):
+        self.db.x("UPDATE offers SET loaded=0 WHERE model_id='small-2b'")
+        self.e.report_result("Surface", "mid-4b", False, 'Failed to load model "mid-4b"')
+        self.assertTrue(self.e.is_bad("Surface", "mid-4b"))
+        self.assertEqual(asyncio.run(auto.retry_small_context(self.e, "Surface", "mid-4b")), "geladen")
+        self.assertEqual(self.loads, [("mid-4b", 8192)])
+        self.assertFalse(self.e.is_bad("Surface", "mid-4b"))
+        self.assertEqual(self.db.one("SELECT loaded, loaded_context FROM offers WHERE model_id='mid-4b'")["loaded_context"], 8192)
+        self.assertEqual(asyncio.run(auto.retry_small_context(self.e, "Surface", "mid-4b")), "schon versucht")
+
+    def test_no_retry_when_it_cannot_fit_or_size_unknown(self):
+        # bonsai 4.7 GB on 6 GB next to the 2B and d1 (both recently idle, but needs 5.24 > 6 - 0 only after unloading both)
+        self.db.x("INSERT INTO calls(id,ts,end_ts,device,model_served,ok) VALUES('c1',?,?,'Surface','small-2b',1)", (time.time() - 60, time.time() - 50))
+        self.assertEqual(asyncio.run(auto.retry_small_context(self.e, "Surface", "bonsai-27b")), "passt nicht")
+        self.assertEqual(self.loads, []); self.assertEqual(self.unloads, [])
+        self.db.x("UPDATE offers SET size_bytes=NULL WHERE model_id='mid-4b'")
+        self.assertEqual(asyncio.run(auto.retry_small_context(self.e, "Surface", "mid-4b")), "Größe unbekannt")
+
+    def test_busy_machine_gets_no_retry(self):
+        self.e.flow.inflight = lambda: {"Surface": 1}
+        self.assertEqual(asyncio.run(auto.retry_small_context(self.e, "Surface", "mid-4b")), "Rechner beschäftigt")

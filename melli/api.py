@@ -928,6 +928,11 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if body.get("kind") == "end":
             engine.ondemand.end(str(body.get("id") or ""))
             engine.report_result(body.get("device", ""), body.get("model", ""), bool(body.get("ok")), body.get("error", ""))
+            if not body.get("ok") and "failed to load" in str(body.get("error") or "").lower() and body.get("device") and engine.s("load_retry", True) is not False:
+                import asyncio
+                from . import auto
+                t = asyncio.create_task(auto.retry_small_context(engine, body["device"], body.get("model", "")))   # in the background: the request has already failed over
+                auto._BG_TASKS.add(t); t.add_done_callback(auto._BG_TASKS.discard)
             r = engine.flow.reqs.get(body["id"])
             if r:
                 try:
