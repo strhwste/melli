@@ -328,6 +328,9 @@ class T7(unittest.TestCase):
         hi = {"messages": [{"role": "user", "content": "hallo"}]}
         self.assertIsNone(asyncio.run(auto.decide(e, hi))["model"])                         # off by default: no local model, no answer
         db.put("auto_opts", {"allow_external": True})
+        r = asyncio.run(auto.decide(e, hi))                                                   # privacy check on, no decision model to clear it: stays local
+        self.assertIsNone(r["model"]); self.assertTrue(r["private"]); self.assertIn("kein Decision-Modell", r["reason"])
+        db.put("privacy", {"enabled": False}); auto.STICKY.clear()
         r = asyncio.run(auto.decide(e, hi))
         self.assertEqual(r["model"], "cloud-mini"); self.assertIn("externen Anbieter", r["reason"]); self.assertFalse(r["loading"])
         auto.STICKY.clear()

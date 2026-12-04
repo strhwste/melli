@@ -385,6 +385,7 @@ async def smart_category(target: tuple, f: dict, extra: dict | None = None, answ
 async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: bool = False, candidates: list[str] | None = None) -> dict:
     import asyncio
     t0 = time.time()
+    req = dict(req)                                                     # the privacy gate marks it local_only; never change the caller's dict
     detail = ""
     rows_all = available_rows(engine)
     if candidates:
@@ -395,7 +396,8 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     from . import privacy
     pcfg = privacy.settings(engine)
     gate = pcfg["enabled"] and not req.get("local_only")               # a key that must stay local is never checked, never opened up
-    private, pwhy = (None, "") if gate else (True, "")                  # None = not cleared yet; only an explicit „unbedenklich“ clears it
+    # None = not cleared yet, only an explicit „unbedenklich“ clears it. Check switched off = as before (only the key decides).
+    private, pwhy = (None, "") if gate else (bool(req.get("local_only")), "")
     hit = privacy.rule_hit(pcfg, privacy.text_of(req)) if gate else None
     if hit:
         private, pwhy = True, f"Datenschutz: {hit} erkannt, bleibt lokal"
@@ -483,7 +485,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         if m:
             choice, reason = m, (reason or prefix + "Strategie Schnell: geladen vor Priorität") + (f" · {note}" if note else "")
             detail = " | ".join(trace)
-    if private is None and o.get("allow_external"):                    # could go out and is not cleared yet: ask a decision model now
+    if private is None and o.get("allow_external") and not choice:     # would go out (nothing local) and is not cleared yet: ask a decision model now
         target = decision_target(engine, dm)
         if target and len(target) > 2 and target[2] == "decision":
             try:
@@ -497,9 +499,11 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         req["local_only"] = True                                         # fail-closed: external_targets() below sees a local-only request
     if pwhy and (private or o.get("allow_external")):
         reason = (reason + " · " if reason else "") + pwhy
+    if not choice and private is not False and o.get("allow_external"):
+        reason = (reason + " · " if reason else "") + "gerade ist kein Rechner frei, die Anfrage wartet nicht auf die Cloud"
     ext = external_targets(engine, req)
     if not choice and ext:
-        choice, reason = ext[0], f"kein lokales Modell verfügbar, weiche auf den externen Anbieter {ext[0]} aus"
+        choice, reason = ext[0], f"kein lokales Modell verfügbar, weiche auf den externen Anbieter {ext[0]} aus" + (f" · {pwhy}" if pwhy else "")
     loading = bool(choice) and choice in names and not any(r["loaded"] for r in rows_all if r["m"] == choice)
     if loading:
         where = next((r["dn"] for r in sized_rows if r["m"] == choice and not r["loaded"]), "")

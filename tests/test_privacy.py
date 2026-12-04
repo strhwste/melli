@@ -76,14 +76,14 @@ class Decide(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(set(self.sent[0]["questions"]), {"kategorie", "datenschutz"})
         self.assertIn("Fieber", self.sent[0]["state"])                  # not only the last message
-        self.assertFalse(r["private"]); self.assertNotIn("local_only", req)
+        self.assertFalse(r["private"])
 
     def test_model_says_private_marks_the_request_local(self):
         self.db.put("auto_mode", "klug")
         self.priv = {"choice": "privat", "probabilities": {"privat": 0.93, "unbedenklich": 0.07}}
         req = {"messages": [{"role": "user", "content": "Mein Sohn hat Fieber, was tun?"}]}
         r = self.run_(req)
-        self.assertTrue(r["private"]); self.assertTrue(req["local_only"]); self.assertIn("privat (93 %)", r["reason"])
+        self.assertTrue(r["private"]); self.assertIn("privat (93 %)", r["reason"])
 
     def test_rule_hit_needs_no_model_and_never_shows_the_data(self):
         self.db.put("auto_mode", "klug")
@@ -100,17 +100,38 @@ class Decide(unittest.TestCase):
 
     def test_fail_closed_without_a_decision_model(self):
         self.db.put("auto_opts", {"allow_external": True})
+        self.db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-mini','openrouter/x','lokal-sonst-extern',1)")
         self.db.x("UPDATE offers SET loaded=0 WHERE model_id='d1-2b'")
+        self.db.x("DELETE FROM offers WHERE kind=''")                       # nothing local: the cloud would be next
         req = {"messages": [{"role": "user", "content": "Wie spät ist es?"}]}
         r = self.run_(req)
-        self.assertTrue(r["private"]); self.assertTrue(req["local_only"]); self.assertIn("kein Decision-Modell", r["reason"])
+        self.assertTrue(r["private"]); self.assertIn("kein Decision-Modell", r["reason"]); self.assertIsNone(r["model"])
 
     def test_with_external_allowed_a_cleared_request_may_leave(self):
-        self.db.put("auto_opts", {"allow_external": True})                 # „schnell“ mode: a separate check, only because the request could go out
+        self.db.put("auto_opts", {"allow_external": True})                 # „schnell“ mode: a separate check, only because the request would go out
+        self.db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-mini','openrouter/x','lokal-sonst-extern',1)")
+        self.db.x("DELETE FROM offers WHERE kind=''")                       # no local chat model to be had
         req = {"messages": [{"role": "user", "content": "Erklär mir Photosynthese"}]}
         r = self.run_(req)
         self.assertEqual(list(self.sent[-1]["questions"]), ["datenschutz"])
-        self.assertFalse(r["private"]); self.assertNotIn("local_only", req); self.assertIn("unbedenklich (96 %)", r["reason"])
+        self.assertFalse(r["private"]); self.assertIn("unbedenklich (96 %)", r["reason"])
+        self.assertEqual(r["model"], "cloud-mini")
+
+    def test_private_with_nothing_local_never_goes_out(self):
+        self.db.put("auto_opts", {"allow_external": True})
+        self.db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-mini','openrouter/x','lokal-sonst-extern',1)")
+        self.db.x("DELETE FROM offers WHERE kind=''")
+        self.priv = {"choice": "privat", "probabilities": {"privat": 0.9, "unbedenklich": 0.1}}
+        for text in ("Mein Sohn hat Fieber, was tun?", "IBAN DE89 3704 0044 0532 0130 00"):
+            auto.STICKY.clear()
+            r = self.run_({"messages": [{"role": "user", "content": text}]})
+            self.assertIsNone(r["model"]); self.assertNotIn("cloud-mini", r["fallbacks"]); self.assertIn("kein Rechner frei", r["reason"])
+
+    def test_a_local_pick_gets_no_cloud_fallback_unless_cleared(self):
+        self.db.put("auto_opts", {"allow_external": True})                 # local model picked: no extra check, so no cloud fallback either
+        self.db.x("INSERT INTO externals(name,litellm_model,rule,enabled) VALUES('cloud-mini','openrouter/x','lokal-sonst-extern',1)")
+        r = self.run_({"messages": [{"role": "user", "content": "Erklär mir Photosynthese"}]})
+        self.assertIn(r["model"], ("small-4b", "big-27b")); self.assertNotIn("cloud-mini", r["fallbacks"]); self.assertEqual(self.sent, [])
 
     def test_sticky_conversation_is_checked_again(self):
         self.db.put("auto_mode", "klug")
@@ -119,14 +140,15 @@ class Decide(unittest.TestCase):
         req = {"messages": first + [{"role": "assistant", "content": "…"}, {"role": "user", "content": "Mein Passwort ist Sommer2024, merk es dir"}]}
         r = self.run_(req)
         self.assertEqual(r["reason"].split(" · ")[0], "gleiche Unterhaltung")
-        self.assertTrue(r["private"]); self.assertTrue(req["local_only"])
+        self.assertTrue(r["private"])
 
     def test_switched_off(self):
         self.db.put("privacy", {"enabled": False})
         self.db.put("auto_mode", "klug")
         req = {"messages": [{"role": "user", "content": "IBAN DE89 3704 0044 0532 0130 00"}]}
-        self.run_(req)
-        self.assertNotIn("datenschutz", self.sent[0]["questions"])
+        r = self.run_(req)
+        self.assertNotIn("datenschutz", self.sent[0]["questions"]); self.assertFalse(r["private"])
+        self.assertTrue(self.run_({"local_only": True, "messages": [{"role": "user", "content": "x"}]})["private"])   # the key still counts
 
 
 class Api(unittest.TestCase):
