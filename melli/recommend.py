@@ -306,7 +306,12 @@ async def rank_llm(engine, machines, cands) -> tuple[dict, str]:
         r.raise_for_status()
     txt = r.json()["choices"][0]["message"].get("content") or ""
     picks = parse_rank(txt, len(cands))
-    return {u: [{"repo": cands[i]["repo"], "why": why or rule_why(cands[i], u)} for i, why in ps] for u, ps in picks.items()}, model
+    seen: dict[str, int] = {}
+    for ps in picks.values():
+        for _, why in ps:
+            seen[why.lower()] = seen.get(why.lower(), 0) + 1
+    # small models repeat one stock sentence for everything: then the plain facts say more
+    return {u: [{"repo": cands[i]["repo"], "why": why if why and seen[why.lower()] == 1 else rule_why(cands[i], u)} for i, why in ps] for u, ps in picks.items()}, model
 
 
 async def recommend(engine, machines: list[dict], installed: set[str], use_llm: bool = True, force: bool = False) -> dict:

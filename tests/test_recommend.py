@@ -54,6 +54,24 @@ class Ranking(unittest.TestCase):
         self.assertNotIn("a/big", [r["repo"] for r in out["entscheidung"]])
 
 
+    def test_repeated_stock_reasons_are_replaced_by_facts(self):
+        from tests.test_api import make
+        _, e, _ = make()
+        cands = [{"repo": f"a/m{i}", "params_b": 8, "size_gb": 5, "updated": "2026-11-01", "downloads": 1, "coder": False, "vision": False, "fits": [{"device": "PC", "ctx": 32768}]} for i in range(3)]
+        reply = '{"entwicklung":[{"nr":1,"grund":"Viel Kontext"}],"chat":[{"nr":2,"grund":"viel kontext"}],"entscheidung":[{"nr":3,"grund":"klein und flink"}]}'
+        orig = R.ranker; R.ranker = lambda engine: "local-8b"
+        def h(req):
+            return httpx.Response(200, json={"choices": [{"message": {"content": reply}}]})
+        orig_client = httpx.AsyncClient
+        R.httpx.AsyncClient = lambda *a, **k: orig_client(transport=httpx.MockTransport(h))
+        try:
+            out, model = asyncio.run(R.rank_llm(e, [], cands))
+        finally:
+            R.ranker = orig; R.httpx.AsyncClient = orig_client
+        self.assertEqual(out["entwicklung"][0]["why"], "auf PC ca. 32k Kontext")
+        self.assertEqual(out["entscheidung"][0]["why"], "klein und flink")
+
+
 class Ctl(unittest.TestCase):
     def test_download_refs(self):
         self.assertEqual(modelctl.download_ref("lmstudio", "u/M-GGUF", "Q4_K_M"), {"model": "https://huggingface.co/u/M-GGUF", "quantization": "Q4_K_M"})
