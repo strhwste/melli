@@ -354,9 +354,25 @@ Auf denselben Rechnern laufen oft mehr als Sprachmodelle. Das Tool findet und ro
 
 Die Ports sind Standardwerte und in der Konfiguration erweiterbar. Batch-Jobs nutzen die Strategie „Sparsam“ und laufen nur auf Geräten, die frei und am Strom sind. Fortschritt und Abbruch sind in der UI sichtbar. Ein Beispiel ist die Auswertung mehrerer Tausend Datensätze über Nacht.
 
+### F18 Verteilte Inferenz im Heimnetz (Kann, Entwurf – nicht umgesetzt)
+
+**Ziel:** Freie Rechen- und Speicherressourcen mehrerer eigener Geräte sollen gemeinsam ein Modell ausführen können, das auf dem stärksten Einzelrechner nicht praktikabel läuft. Ein langsamer Batch-Job darf genügen. Entscheidend ist, dass er fertig wird und die primäre Nutzung nicht verdrängt.
+
+- **F18.1 Separater Betrieb (Muss):** Ollama und LM Studio bleiben die primären Runtimes. Der Pilot nutzt einen manuell eingerichteten `llama-server`-Koordinator und mindestens einen separaten Rechenknoten. Der Koordinator verwendet ein eigenes GGUF-Modell; weder laufende Ollama-/LM-Studio-Prozesse noch deren geladene Modelle dienen als Modellteile. Für Melli erscheint nur der Koordinator als ein Backend. Das geteilte Modell ist explizit wählbar, nicht Teil von `auto`.
+- **F18.2 Vorrang der primären Nutzung (Muss):** Geräte und CPU-/GPU-Nutzung werden ausdrücklich freigegeben, mit Reserve für RAM bzw. VRAM und die normale Nutzung. Zuerst freie CPU-Kapazität oder eine separate GPU erproben: Eine Momentaufnahme des freien VRAM ist keine Reservierung. Fehlt Kapazität, wartet der Job. Braucht die primäre Nutzung währenddessen Ressourcen, muss der verteilte Versuch abbrechbar sein und diese freigeben. Melli darf dafür keine Modelle aus Ollama oder LM Studio entladen oder deren Dienste stoppen.
+- **F18.3 Batch und Ausfälle (Muss):** Ein Eintrag startet erst, wenn alle für seine Modellaufteilung erforderlichen Knoten bereit sind. Ein vorübergehender Ausfall betrifft nur den laufenden Eintrag: begrenzt und erst nach erneuter Bereitschaft wiederholen, fertige Ergebnisse behalten und Warte- oder Fehlergrund anzeigen. Langsame, aber funktionsfähige Läufe dürfen nicht an einem für interaktiven Chat gewählten Zeitlimit scheitern. Die vorhandene Batch-Warteschlange (F17) ist der Einstieg; Cluster-Bereitschaft und begrenzte Wiederholungen sind zusätzliche Anforderungen, kein Ist-Zustand.
+- **F18.4 Vertrauensgrenze (Muss):** Der RPC-Pilot bleibt in einem isolierten Heimnetz mit eigenen, freigegebenen Knoten und synthetischen Testdaten. Kein öffentlicher RPC-Zugang und kein externer Fallback für diese Jobs. TLS oder VPN schützt den Transport, nicht vor dem rechnenden Knoten. Stinson (F16) kann später einen fertigen Modell-Endpunkt eines Partners vermitteln, koordiniert aber keine Modellteile zwischen Standorten.
+- **F18.5 Ausbau (Kann):** Erst nach erfolgreichem Pilotversuch Start und Stopp der Worker, Ressourcenreservierung und Clusterstatus in Melli integrieren. Ein Android-Handy oder -TV ist ein optionaler weiterer CPU-Knoten, wenn Build, freier Speicher und Dauerbetrieb auf dem Gerät funktionieren. ESP32 als Rechenknoten, öffentliche Schwärme und Migration laufender Streams oder KV-Caches sind nicht Teil des Piloten.
+
+**Abnahme des Piloten:**
+
+1. Mit synthetischen Daten den stärksten Rechner allein und danach den Cluster mit demselben GGUF-Modell, derselben Quantisierung, Kontextlänge und Aufgabe vergleichen. Festhalten, woran der Einzellauf scheitert oder warum er nicht praktikabel ist. Der Cluster liefert ein vollständiges Ergebnis; Laufzeit und RAM-/VRAM-Bedarf werden gemessen, aber ein Geschwindigkeitsgewinn ist nicht erforderlich.
+2. Normale Anfragen an das jeweils vorhandene Ollama oder LM Studio vor und während des Laufs prüfen. Bei zu wenig Speicher darf der Batch nicht starten; bei Ressourcenkonkurrenz muss der verteilte Lauf Platz freigeben können, ohne die primäre Runtime zu stoppen oder deren Modelle zu entladen.
+3. Einen Worker mitten in einem Batch-Eintrag trennen. Der betroffene Eintrag wird erst nach Rückkehr ausreichender Kapazität neu gestartet oder endet nach ausgeschöpftem Versuchslimit mit nachvollziehbarem Fehler. Bereits abgeschlossene Einträge bleiben unverändert.
+
 ## Machbarkeitsbericht: Verteilte Inferenz ([#7](https://github.com/strhwste/melli/issues/7))
 
-**Empfehlung:** Erst zwei vorhandene Rechner im isolierten Heimnetz testen, danach genau ein Android-Gerät hinzunehmen. Ziel ist, ein größeres Modell nutzbar zu machen, das nicht auf einen Rechner passt. Mehr Geräte bedeuten nicht automatisch mehr Tempo: Bei der Token-Erzeugung muss die Berechnung über die beteiligten Modellteile laufen. Ein langsamer Rechner oder ein instabiler WLAN-Link kann jede Antwort bremsen.
+**Empfehlung:** Den Zwei-Rechner-Piloten aus [F18](#f18-verteilte-inferenz-im-heimnetz-kann-entwurf--nicht-umgesetzt) zuerst im isolierten Heimnetz prüfen. Ein langsamer Rechner oder ein instabiler WLAN-Link kann die Antwort bremsen; mehr nutzbarer Speicher kann trotzdem den Einsatz eines größeren Modells ermöglichen.
 
 Melli verteilt heute **ganze Anfragen** an Server mit einem vollständigen Modell. Auch Stinson (F16) vermittelt Anfragen, keine Modellteile. Für einen Versuch mit geteilter Berechnung bleibt das so:
 
@@ -382,14 +398,6 @@ Melli nimmt nur den Koordinator als vorhandenen llama.cpp-Server in den Pool auf
 - **Auf dem Transportweg:** HTTPS vom Client zu LiteLLM; auch der separate Hop von LiteLLM zum Koordinator muss über HTTPS oder einen vertrauenswürdigen verschlüsselten Netzpfad laufen. Für Koordinator und Worker ein isoliertes Testnetz mit Firewall-Regeln verwenden, die RPC-Zugriff auf den Koordinator beschränken. Muss der Testverkehr über ein gemeinsam genutztes Netz, kann ein restriktiv freigegebener WireGuard-/Tailscale-Tunnel diesen Abschnitt verschlüsseln. Der Tunnel macht den experimentellen RPC-Dienst nicht sicher für fremde Teilnehmer. Keine Portweiterleitung für RPC oder die Melli-Konsole.
 - **Während der Berechnung:** LiteLLM und der Koordinator können den Prompt im Klartext sehen. Worker erhalten je nach Engine promptabhängige Aktivierungen und ggf. Cache-Daten. Das sind keine anonymen Daten: Ein Peer kann unter Umständen Eingaben oder Ausgaben rekonstruieren oder Ergebnisse manipulieren ([Petals-Sicherheitshinweise](https://github.com/bigscience-workshop/petals/wiki/Security,-privacy,-and-AI-safety)). TLS oder VPN schützt vor Mitlesen auf der Leitung, nicht vor dem rechnenden Peer. Inferenz auf verschlüsselten Daten würde eine andere, eigens geprüfte Engine erfordern.
 - **Öffentlich beisteuern ist ein separates Projekt:** Wer Petals ausprobieren will, kann einen eigenen, isolierten Worker für ein unterstütztes Modell betreiben. Den Worker vom privaten Melli-Pool, privaten Daten und Zugangsdaten trennen, Bandbreite und Ressourcen begrenzen und Modelllizenz prüfen. Private Anfragen nicht an öffentliche Peers weiterleiten. Auch ein „nur lokal“-Schlüssel schützt nicht vor einem Gateway, das Melli als lokal sieht, das intern aber externe Worker nutzt; einen solchen Gateway nicht als lokales Backend registrieren.
-
-### Kleiner Versuch vor einer Integration
-
-1. Mit synthetischen Prompts und gleicher Quantisierung und Kontextlänge zuerst ein Modell messen, das auf den stärksten Rechner passt. Dann denselben Lauf mit einem zweiten PC wiederholen und prüfen, ob der Koordinator in Melli als **ein** Backend mit funktionierendem Chat-Streaming erscheint.
-2. Einen Android-Worker ergänzen und unter denselben Bedingungen vergleichen: Zeit bis zum ersten Token, Tokens/s, RAM/VRAM, Stabilität und Strombedarf. Separat ausprobieren, ob die zusätzlichen Speicherressourcen ein Modell ermöglichen, das der stärkste Rechner allein nicht laden kann.
-3. Einen Worker mitten im Stream trennen. Prüfen, ob der Stream sauber mit einem Fehler endet und ob eine **neue** Anfrage an ein unabhängiges, lokal verfügbares Backend geroutet werden kann. Nicht davon ausgehen, dass der laufende Stream oder sein KV-Cache übernommen wird.
-
-Erst wenn der Versuch ein größeres Modell bei brauchbarer Latenz ermöglicht oder bei gleicher Modellgröße einen messbaren Vorteil bringt, lohnt sich eine Melli-Integration für Clusterzustand und Knotenverwaltung. Android-Unterstützung und Hardware-Ergebnisse sind damit noch nicht zugesagt.
 
 ## Gestaltung der Oberfläche
 
