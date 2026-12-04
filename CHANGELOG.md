@@ -6,6 +6,25 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+Everything in this section is covered by automated tests only and was checked against the LiteLLM source (v1.83.14-stable and main); none of it has been tried on real machines yet.
+
+### Pool and routing
+- `auto` may now load a better-fitting model when every loaded one is too small for the task (setting, on by default). Only for a request it has sized up, only on a machine that is "frei" or in pool mode, runs nothing and has the memory. The reason says "wird geladen auf …", and the maximum wait per request grows by 180 s for that request.
+
+- `auto` may fall back to an external provider when no local model is available at all (setting, off by default). Never for "nur lokal" keys, child keys, Stinson partners or forwarded requests.
+
+### Tools
+- Web search with one button: Melli starts SearXNG on a machine with Docker (JSON API on, limiter off), checks a real search, then adds the MCP tool "Websuche" for all clients and LiteLLM's search endpoint `/v1/search/searxng`. Removing it deletes both containers and the search tool.
+
+### Access profiles
+- Keys for children (or anyone who should not have everything): only the MCP tools you tick (read-only ones are pre-ticked), LiteLLM's built-in word filter "melli-kinderschutz" on question and answer, a short child-friendly system note, always local only. Rights can be changed later. The console stays admin-only.
+- MCP servers registered by Melli now sit in the access group "melli-alle" instead of being open to every key; Melli moves existing servers and keys over once (keys first). Stinson partner keys no longer see MCP tools. Keys created directly in LiteLLM need the group to see tools.
+- Tool filter per key: when a client sends many tools (Home Assistant sends about 70), only the ones that fit the question go to the model (default at most 12, tools already used in the conversation always stay). Uses the embedding model set for `auto`; without it, all tools pass. LiteLLM's own semantic tool filter is not used because it is global and also removes the client's own tools (e.g. OpenCode's).
+- Guardrails per key normally need a LiteLLM Enterprise licence; Melli's hook adds a key's guardrails to each request instead, which LiteLLM runs for free.
+
+### Skills
+- New "Skills für alle" section under Werkzeuge: shows LiteLLM's skill catalog with the command to add it to Claude Code. With the newer LiteLLM Skills Hub you upload a ZIP with a SKILL.md; with v1.83 you register a Claude Code plugin from a git repository. Older LiteLLM: Melli says the catalog is missing.
+
 ## [0.1.0] – 2026-12-02
 
 First public version.

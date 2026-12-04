@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
 import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
 import { Addresses, PhoneSignIn, PasswordForm, SshGuide, ShareGuide } from './access.js';
+import { KidAccess } from './profiles.js';
+import { Skills } from './skills.js';
 
 /* Settings live inside the app now (no more hidden classic page). Every section saves on its own and says so. */
 
@@ -72,6 +74,8 @@ function Access() {
   useEffect(() => { if (s && pat === null) setPat((s.app_patterns || []).map((p) => p.join(' => ')).join('\n')); }, [s]);
   const rename = async (c, name) => { try { await api('/api/clients/' + encodeURIComponent(c.ip), { method: 'PUT', body: { name, note: c.note || '' } }); toast('Name gespeichert'); loadC(); } catch (e) { errMsg(e); } };
   const create = async () => { try { const r = await api('/api/keys', { method: 'POST', body: { alias: alias || 'client', local_only: local } }); setNewKey(r.key); setAlias(''); loadK(); } catch (e) { errMsg(e); } };
+  const setFilter = async (k, on) => { try { await api('/api/keys/' + encodeURIComponent(k.id) + '/toolfilter', { method: 'PUT', body: { on } }); toast(on ? 'Vorfiltern an' : 'Vorfiltern aus'); loadK(); } catch (e) { errMsg(e); } };
+  const saveTopK = async (v) => { try { await api('/api/settings', { method: 'PUT', body: { tool_filter: { top_k: Math.min(64, Math.max(3, +v || 12)) } } }); toast('Gespeichert'); loadS(); } catch (e) { errMsg(e); } };
   const del = async (k) => { if (!confirm(`Schlüssel „${k.alias || k.token}“ löschen? Tools, die ihn nutzen, verlieren den Zugang.`)) return; try { await api('/api/keys/' + encodeURIComponent(k.id), { method: 'DELETE' }); toast('Schlüssel gelöscht'); loadK(); } catch (e) { errMsg(e); } };
   const savePat = async () => {
     const list = pat.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => l.split('=>').map((x) => x.trim()));
@@ -88,13 +92,17 @@ function Access() {
       <textarea rows="8" class="mono" style="width:100%" value=${pat ?? ''} onInput=${(e) => setPat(e.target.value)} placeholder="opencode => OpenCode"></textarea>
       <div class="row" style="margin-top:10px"><button class="btn pri" onClick=${savePat}><${Icon} name="save"/> Speichern</button><button class="btn ghost" onClick=${() => { setPat(''); api('/api/settings', { method: 'PUT', body: { app_patterns: null } }).then(() => { loadS(); toast('Zurückgesetzt'); }); }}>Auf Standard zurücksetzen</button></div><//>
     <${Section} title="API-Schlüssel" sub="Jedes Tool oder jede Person kann einen eigenen Schlüssel haben. Ein Schlüssel „nur lokal“ verlässt nie das Heimnetz, auch wenn ein Modell einen externen Anbieter nutzt.">
-      <div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Name</th><th>Schlüssel</th><th>Art</th><th>angelegt</th><th></th></tr></thead><tbody>
-        ${(keys || []).map((k) => html`<tr key=${k.id}><td><b>${k.alias || '–'}</b></td><td class="mono dim">${k.token || '••••'}</td><td>${k.local_only ? html`<span class="pill ok"><${Icon} name="shield" size=${12}/> nur lokal</span>` : html`<span class="pill">normal</span>`}</td><td class="mono dim">${k.created ? new Date(k.created).toLocaleDateString('de-DE') : '–'}</td>
+      <div style="overflow-x:auto"><table class="tbl"><thead><tr><th>Name</th><th>Schlüssel</th><th>Art</th><th title="Nur die Werkzeuge, die zur Frage passen, gehen ans Modell">Werkzeuge vorfiltern</th><th>angelegt</th><th></th></tr></thead><tbody>
+        ${(keys || []).map((k) => html`<tr key=${k.id}><td><b>${k.alias || '–'}</b></td><td class="mono dim">${k.token || '••••'}</td><td>${k.profile === 'kind' ? html`<span class="pill acc">Kind</span> ` : ''}${k.local_only ? html`<span class="pill ok"><${Icon} name="shield" size=${12}/> nur lokal</span>` : html`<span class="pill">normal</span>`}</td><td>${k.partner ? '' : html`<input type="checkbox" checked=${k.toolfilter} onChange=${(e) => setFilter(k, e.target.checked)} aria-label=${'Werkzeuge vorfiltern für ' + (k.alias || 'Schlüssel')}/>`}</td><td class="mono dim">${k.created ? new Date(k.created).toLocaleDateString('de-DE') : '–'}</td>
           <td class="r"><button class="btn sm danger" onClick=${() => del(k)} aria-label="Schlüssel löschen"><${Icon} name="trash-2" size=${13}/></button></td></tr>`)}
-        ${keys && !keys.length ? html`<tr><td colspan="5" class="empty">Keine Schlüssel.</td></tr>` : ''}</tbody></table></div>
+        ${keys && !keys.length ? html`<tr><td colspan="6" class="empty">Keine Schlüssel.</td></tr>` : ''}</tbody></table></div>
       <div class="row" style="margin-top:12px"><input placeholder="Name, z. B. hermes-desktop" value=${alias} onInput=${(e) => setAlias(e.target.value)}/><label class="row" style="gap:6px"><input type="checkbox" checked=${local} onChange=${(e) => setLocal(e.target.checked)}/> nur lokal</label><button class="btn pri" onClick=${create}><${Icon} name="key-round"/> Schlüssel anlegen</button></div>
       ${newKey ? html`<div class="attn" style="margin:12px 0 0"><${Icon} name="key-round" size=${20}/><div class="sp"><b>Neuer Schlüssel, nur jetzt sichtbar</b><div class="mono" style="word-break:break-all">${newKey}</div></div><button class="btn" onClick=${() => copy(newKey, 'Schlüssel kopiert')}><${Icon} name="copy" size=${14}/> Kopieren</button></div>` : ''}
-      <p class="dim" style="margin:10px 0 0">Schlüssel tauschen: neuen anlegen, im Tool eintragen, den alten löschen.</p><//></div>`;
+      <p class="dim" style="margin:10px 0 0">Schlüssel tauschen: neuen anlegen, im Tool eintragen, den alten löschen. Normale Schlüssel sehen alle Werkzeuge (MCP), die Melli eingetragen hat.</p>
+      <h4 style="margin:16px 0 4px">Werkzeuge vorfiltern</h4>
+      <p class="dim" style="margin:0 0 8px;font-size:13px">Manche Programme schicken bei jeder Frage sehr viele Werkzeuge mit, Home Assistant zum Beispiel rund 70. Kleine Modelle verlieren dabei den Überblick. Ist „vorfiltern“ beim Schlüssel an, gehen nur die Werkzeuge ans Modell, die zur Frage passen. Werkzeuge, die im Gespräch schon benutzt wurden, bleiben immer dabei. Dafür braucht es das Embedding-Modell aus „Modelle &amp; Routing → auto“. Fehlt es oder ist der Rechner aus, gehen alle Werkzeuge durch. Für Coding-Agenten wie OpenCode besser aus lassen.</p>
+      <label class="field" style="max-width:320px"><span class="fl">Höchstens so viele Werkzeuge je Frage</span><input type="number" min="3" max="64" value=${(s?.tool_filter || {}).top_k || 12} onChange=${(e) => saveTopK(e.target.value)}/></label><//>
+    <${KidAccess} keys=${keys} reloadKeys=${loadK}/></div>`;
 }
 
 /* ---------------------------------------------------------------- Modelle & Routing */
@@ -173,13 +181,13 @@ function AutoMode({ s, reload, names }) {
 /* Fine-tuning of `auto` and protection against jams: everything here is optional and explained. */
 const FIT = { strikt: { undersize_weight: 5, oversize_weight: 1.5, label: 'Strikt: kleine Aufgaben nur an kleine, schwere nur an große Modelle' }, ausgewogen: { undersize_weight: 3, oversize_weight: 0.8, label: 'Ausgewogen (empfohlen)' }, tempo: { undersize_weight: 1.5, oversize_weight: 0.3, label: 'Tempo zuerst: nimm, was gerade frei ist' } };
 function AutoTuning({ s, reload }) {
-  const o = { max_queue: 2, overflow: true, undersize_weight: 3, oversize_weight: 0.8, perf_aware: true, slow_s: 120, max_fail_rate: 0.5, ...(s.auto_opts || {}) }, lim = s.request_limits || {};
+  const o = { max_queue: 2, overflow: true, load_missing: true, allow_external: false, undersize_weight: 3, oversize_weight: 0.8, perf_aware: true, slow_s: 120, max_fail_rate: 0.5, ...(s.auto_opts || {}) }, lim = s.request_limits || {};
   const fitKey = Object.entries(FIT).find(([, v]) => v.undersize_weight === o.undersize_weight)?.[0] || 'ausgewogen';
   const wr = { enabled: false, max_wait_s: 120, ...(s.waitroom || {}) };
-  const [f, setF] = useState({ max_queue: o.max_queue, overflow: o.overflow !== false, fit: fitKey, perf: o.perf_aware !== false, slow_s: o.slow_s, fail_pct: Math.round(o.max_fail_rate * 100), timeout_s: lim.timeout_s || '', cap: lim.max_tokens_cap || '', wr: wr.enabled, wr_s: wr.max_wait_s });
+  const [f, setF] = useState({ max_queue: o.max_queue, overflow: o.overflow !== false, load: o.load_missing !== false, ext: !!o.allow_external, fit: fitKey, perf: o.perf_aware !== false, slow_s: o.slow_s, fail_pct: Math.round(o.max_fail_rate * 100), timeout_s: lim.timeout_s || '', cap: lim.max_tokens_cap || '', wr: wr.enabled, wr_s: wr.max_wait_s });
   const save = async () => {
     try {
-      await api('/api/settings', { method: 'PUT', body: { auto_opts: { max_queue: Math.max(1, +f.max_queue || 2), overflow: f.overflow, perf_aware: f.perf, slow_s: Math.max(10, +f.slow_s || 120), max_fail_rate: Math.min(1, Math.max(0.1, (+f.fail_pct || 50) / 100)), undersize_weight: FIT[f.fit].undersize_weight, oversize_weight: FIT[f.fit].oversize_weight },
+      await api('/api/settings', { method: 'PUT', body: { auto_opts: { max_queue: Math.max(1, +f.max_queue || 2), overflow: f.overflow, load_missing: f.load, allow_external: f.ext, perf_aware: f.perf, slow_s: Math.max(10, +f.slow_s || 120), max_fail_rate: Math.min(1, Math.max(0.1, (+f.fail_pct || 50) / 100)), undersize_weight: FIT[f.fit].undersize_weight, oversize_weight: FIT[f.fit].oversize_weight },
         request_limits: { timeout_s: +f.timeout_s || null, max_tokens_cap: +f.cap || null }, waitroom: { enabled: f.wr, max_wait_s: Math.min(600, Math.max(10, +f.wr_s || 120)) } } });
       toast('Gespeichert'); reload();
     } catch (e) { errMsg(e); }
@@ -189,6 +197,8 @@ function AutoTuning({ s, reload }) {
       <label class="field"><span class="fl">Ab wie vielen laufenden Anfragen gilt eine Maschine als voll?</span><input type="number" min="1" max="20" value=${f.max_queue} onInput=${(e) => setF({ ...f, max_queue: e.target.value })}/><span class="dim fh">Dann bekommt sie von „auto“ keine weiteren Anfragen, solange ein anderes bereites Modell frei ist.</span></label>
       <label class="field"><span class="fl">Wie wichtig ist die passende Modellgröße?</span><select value=${f.fit} onChange=${(e) => setF({ ...f, fit: e.target.value })}>${Object.entries(FIT).map(([k, v]) => html`<option value=${k} key=${k}>${v.label}</option>`)}</select></label></div>
     <label class="row" style="gap:8px;margin:12px 0"><input type="checkbox" checked=${f.overflow} onChange=${(e) => setF({ ...f, overflow: e.target.checked })}/> <span>Bei Stau auf ein <b>anderes bereites Modell ausweichen</b> <span class="dim">(kann ein kleineres sein: schneller, aber weniger stark. In „Wer stand zur Wahl“ steht immer, warum.)</span></span></label>
+    <label class="row" style="gap:8px;margin:12px 0;align-items:flex-start"><input type="checkbox" checked=${f.load} onChange=${(e) => setF({ ...f, load: e.target.checked })}/> <span>„auto“ darf <b>ein passenderes Modell laden</b>, wenn alle geladenen für die Aufgabe zu klein sind <span class="dim">(nur wenn Melli die Aufgabe eingestuft hat, nur auf einem Rechner, der frei oder im Pool-Modus ist, gerade nichts zu tun hat und genug Speicher frei hat. Die erste Antwort dauert dann länger, im Live-Fluss steht „wird geladen“.)</span></span></label>
+    <label class="row" style="gap:8px;margin:12px 0;align-items:flex-start"><input type="checkbox" checked=${f.ext} onChange=${(e) => setF({ ...f, ext: e.target.checked })}/> <span>„auto“ darf auf einen <b>externen Anbieter ausweichen</b>, wenn im Pool gar kein Modell verfügbar ist <span class="dim">(nur Anbieter aus „Externe Anbieter“, der erste alphabetisch. Dann verlassen Daten das Haus. Schlüssel „nur lokal“ und Kinder-Zugänge bleiben immer im Heimnetz. Standard: aus.)</span></span></label>
     <label class="row" style="gap:8px;margin:12px 0;align-items:flex-start"><input type="checkbox" checked=${f.wr} onChange=${(e) => setF({ ...f, wr: e.target.checked })}/> <span><b>Wartezimmer</b>: eine Anfrage erst absenden, wenn auf der Maschine ein Platz frei ist <span class="dim">(statt sie bei LM Studio hinten anzustellen). Solange sie wartet, kann sie noch woanders hin, sobald dort etwas frei wird, bei „auto“ auch zu einem anderen geladenen Modell, aber nie zu einem kleineren, als die Aufgabe braucht. Im Live-Fluss steht, wer wartet und wohin es gehen würde. Melli lädt dafür kein Modell.</span></span></label>
     ${f.wr ? html`<div class="fgrid"><label class="field"><span class="fl">Höchstens so lange warten (Sekunden)</span><input type="number" min="10" max="600" value=${f.wr_s} onInput=${(e) => setF({ ...f, wr_s: e.target.value })}/><span class="dim fh">Danach wird die Anfrage trotzdem gesendet und reiht sich bei der Maschine ein. Manche Programme brechen ab, wenn lange nichts zurückkommt, darum nicht zu hoch.</span></label></div>` : ''}
     <label class="row" style="gap:8px;margin:12px 0"><input type="checkbox" checked=${f.perf} onChange=${(e) => setF({ ...f, perf: e.target.checked })}/> <span>Modelle <b>meiden, die oft ausfallen oder sehr lange brauchen</b> <span class="dim">(Melli misst das an den letzten 24 Stunden echter Anfragen, in „Wer stand zur Wahl“ steht, wer übergangen wurde.)</span></span></label>
@@ -298,7 +308,8 @@ function McpServers() {
         <${Field} label="Adresse"><input class="mono" value=${f.url} onInput=${(e) => setF({ ...f, url: e.target.value })} placeholder="http://…"/><//>
         <${Field} label="Art"><select value=${f.transport} onChange=${(e) => setF({ ...f, transport: e.target.value })}><option value="http">HTTP (empfohlen)</option><option value="sse">SSE (älter)</option></select><//>
         <${Field} label="Schlüssel (optional)" hint="Wird als Bearer-Token mitgeschickt."><input type="password" autocomplete="off" value=${f.token} onInput=${(e) => setF({ ...f, token: e.target.value })}/><//></div>
-      <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//></div>`;
+      <div class="row" style="margin-top:12px"><button class="btn pri" disabled=${busy || !f.name || !f.url} onClick=${add}><${Icon} name="save"/> Hinzufügen</button></div><//>
+    <${Skills}/></div>`;
 }
 
 /* ---------------------------------------------------------------- Sprachdienste nur bei Bedarf */

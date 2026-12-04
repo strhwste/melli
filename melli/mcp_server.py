@@ -10,6 +10,7 @@ Answers carry only chosen fields: small local models get lost in raw rows."""
 import json, secrets, time
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from .profiles import SERVER_OPEN
 
 NAME = "melli"                       # server alias in LiteLLM: tools show up as melli-<tool>
 TOKEN_SECRET = "melli_mcp_token"     # bearer token LiteLLM sends to /mcp (own token, never the internal one)
@@ -333,7 +334,7 @@ def mount(app, engine, authed, call, litellm):
             sv = await registered()
             if body["enabled"]:
                 spec = {"server_name": NAME, "alias": NAME, "transport": "http", "url": own_url(), "auth_type": "bearer_token",
-                        "credentials": {"auth_value": token(create=True)}, "allow_all_keys": True,
+                        "credentials": {"auth_value": token(create=True)}, **SERVER_OPEN,
                         "description": "Melli selbst: Zustand des Pools, Modelle, Statistik; auf Wunsch Rechner wecken und Modelle laden."}
                 if sv:
                     await litellm("PUT", "/v1/mcp/server", json={**spec, "server_id": sv["server_id"]})
