@@ -4,6 +4,7 @@ import { Flow } from './flow.js';
 import { DeviceHardware, DeviceInventory, DeviceSetup, DeviceModels } from './device.js';
 import { SshGuide } from './access.js';
 import { useChecks } from './set-start.js';
+import { Candidates, SetupWizard, useCandidates } from './onboard.js';
 
 const nfx = (n) => new Intl.NumberFormat('de-DE').format(n || 0);
 const pool = (devices) => devices.filter((d) => d.state === 'active' || d.state === 'paused');
@@ -106,30 +107,32 @@ export function Explain({ onClose }) {
 /* ---------------------------------------------------------------- Geräte */
 export function Devices({ devices, openDevice, reload }) {
   const p = pool(devices);
-  const [presets, setPresets] = useState({});
-  useEffect(() => { api('/api/hardware/presets').then(setPresets).catch(() => {}); }, []);
-  const setHw = async (d, hardware) => { try { await api('/api/devices/' + d.id, { method: 'PATCH', body: { hardware, watts_idle: null, watts_load: null } }); toast('Hardware gespeichert'); reload(); } catch (e) { toast(e.message); } };
+  const [cands, loadCands] = useCandidates();
+  const [setup, setSetup] = useState(null);      // null = closed, {} = choose a device, candidate = that one
   const wake = async (d) => { if (!confirm(`${d.display_name} aufwecken?`)) return; try { await api(`/api/devices/${d.id}/wake`, { method: 'POST' }); toast('Weckruf an ' + d.display_name + ' gesendet'); } catch (e) { toast(e.message); } };
   const scan = async (d) => { toast('Prüfe …'); try { const r = await api(`/api/devices/${d.id}/scan`, { method: 'POST' }); toast(r.found.length + ' Server gefunden'); await reload(); } catch (e) { toast(e.message); } };
-  return html`<div><div class="page-h"><h1>Geräte</h1><span class="sp"></span><button class="btn" onClick=${async () => { toast('Netz wird geprüft …'); await api('/api/scan', { method: 'POST' }); await reload(); }}><${Icon} name="radar"/> Netz jetzt prüfen</button></div>
+  const stop = (f) => (e) => { e.stopPropagation(); f(); };
+  return html`<div><div class="page-h"><h1>Geräte</h1><span class="sp"></span>
+      <button class="btn" onClick=${async () => { toast('Netz wird geprüft …'); await api('/api/scan', { method: 'POST' }); await reload(); loadCands(); }}><${Icon} name="radar"/> Netz prüfen</button>
+      <button class="btn pri" onClick=${() => setSetup({})}><${Icon} name="plus"/> Gerät einrichten</button></div>
     <div class="grid">${p.map((d) => {
-      const st = deviceState(d), lm = loadedModels(d), all = (d.endpoints || []).flatMap((e) => e.models || []), g = d.gpu_stats && d.gpu_stats.mem_total ? d.gpu_stats : null;
-      return html`<div class="card hov" key=${d.id}>
-        <div class="row"><${Icon} name=${deviceKind(d)} size=${20}/><b style="font-size:15px">${d.display_name}</b><span class="sp"></span><span class=${'pill ' + st.tone}><span class=${'dot ' + st.tone}></span>${st.label}</span></div>
-        <div class="dim mono" style="font-size:12px;margin:6px 0 10px">${d.last_ip}${d.tailscale_ip ? ' · Tailscale' : ''} · Priorität ${d.priority} · ${d.req_per_min} Anfr./min</div>
-        <div class="row" style="gap:8px;margin:0 0 10px" title="Daraus schätzt Melli den Stromverbrauch. Eigene Watt-Werte trägst du unter Details ein.">
-          <${Icon} name="zap" size=${14} cls="dim"/><select value=${d.hardware || ''} style="padding:4px 8px;font-size:12px;flex:1;min-width:0" onChange=${(e) => setHw(d, e.target.value)} aria-label=${'Hardware von ' + d.display_name}><option value="">Hardware wählen …</option>${d.hardware && !presets[d.hardware] ? html`<option value=${d.hardware}>${d.hardware}</option>` : ''}${Object.keys(presets).map((k) => html`<option value=${k} key=${k}>${k}</option>`)}</select>
-          <span class="mono dim" style="font-size:12px;white-space:nowrap">${d.watts_idle != null && d.watts_load != null ? `${d.watts_idle}/${d.watts_load} W (eigen)` : presets[d.hardware] ? `${presets[d.hardware].idle_w}/${presets[d.hardware].load_w} W` : 'keine Annahme'}</span></div>
-        ${g ? html`<div class="row dim" style="font-size:12px;margin-bottom:4px"><span>Grafikspeicher</span><span class="sp"></span><span class="mono">${Math.round(g.mem_used / 1024)} / ${Math.round(g.mem_total / 1024)} GB</span></div><div class="bar" style="margin-bottom:10px"><i style=${'width:' + Math.round(100 * g.mem_used / g.mem_total) + '%'}></i></div>` : ''}
-        <div>${lm.map((m) => html`<span class=${'chip ' + (m.broken ? 'broken' : 'loaded')} key=${m.model_id} title=${m.broken || `geladen mit ${nfx(m.loaded_context)} Token Kontext${m.context_length ? ' (Modell kann bis ' + nfx(m.context_length) + ')' : ''}`}>● ${shortModel(m.model_id)}${m.loaded_context ? ' · ' + Math.round(m.loaded_context / 1000) + 'k' : ''}</span>`)}
-          ${all.filter((m) => !m.loaded).slice(0, 4).map((m) => html`<span class="chip" key=${m.model_id} title="verfügbar, nicht geladen">${shortModel(m.model_id)}</span>`)}
-          ${all.filter((m) => !m.loaded).length > 4 ? html`<span class="dim">+${all.filter((m) => !m.loaded).length - 4}</span>` : ''}
-          ${!all.length ? html`<span class="dim">Keine Modelle gemeldet</span>` : ''}</div>
-        <div class="row" style="margin-top:14px"><button class="btn sm" onClick=${() => openDevice(d.id)}><${Icon} name="terminal" size=${14}/> Details</button>
-          <button class="btn sm" disabled=${d.device_class === 'mobil'} onClick=${() => wake(d)}><${Icon} name="zap" size=${14}/> Aufwecken</button>
-          <button class="btn sm" onClick=${() => scan(d)}><${Icon} name="refresh-cw" size=${14}/> Prüfen</button></div></div>`;
+      const st = deviceState(d), lm = loadedModels(d), all = (d.endpoints || []).flatMap((e) => e.models || []), idle = all.filter((m) => !m.loaded), g = d.gpu_stats && d.gpu_stats.mem_total ? d.gpu_stats : null;
+      return html`<div class="card hov dev" key=${d.id} role="button" tabindex="0" onClick=${() => openDevice(d.id)} onKeyDown=${(e) => e.key === 'Enter' && openDevice(d.id)} aria-label=${d.display_name + ' öffnen'}>
+        <div class="row" style="gap:10px"><span class="dev-ic"><${Icon} name=${deviceKind(d)} size=${18}/></span><div class="sp" style="min-width:0"><b class="dev-n">${d.display_name}</b>
+          <div class="dim" style="font-size:12px">${d.hardware || (d.device_class === 'mobil' ? `Handy${d.mem_gb ? ` · ${d.mem_gb} GB für Modelle` : ''}` : html`<span title="Für die Stromschätzung unter Details eintragen">Hardware noch nicht gewählt</span>`)}${d.req_per_min ? ` · ${d.req_per_min} Anfr./min` : ''}</div></div>
+          <span class=${'pill ' + st.tone}><span class=${'dot ' + st.tone}></span>${st.label}</span></div>
+        ${g ? html`<div class="row dim" style="font-size:12px;margin:14px 0 4px"><span>Grafikspeicher</span><span class="sp"></span><span class="mono">${Math.round(g.mem_used / 1024)} / ${Math.round(g.mem_total / 1024)} GB</span></div><div class="bar"><i style=${'width:' + Math.round(100 * g.mem_used / g.mem_total) + '%'}></i></div>` : ''}
+        <div style="margin-top:14px">${lm.map((m) => html`<span class=${'chip ' + (m.broken ? 'broken' : 'loaded')} key=${m.model_id} title=${m.broken || `geladen mit ${nfx(m.loaded_context)} Token Kontext${m.context_length ? ' (Modell kann bis ' + nfx(m.context_length) + ')' : ''}`}>● ${shortModel(m.model_id)}${m.loaded_context ? ' · ' + Math.round(m.loaded_context / 1000) + 'k' : ''}</span>`)}
+          ${!lm.length && idle.length ? html`<span class="dim" style="font-size:13px">${idle.length} Modell${idle.length === 1 ? '' : 'e'} bereit, keins geladen</span>` : lm.length && idle.length ? html`<span class="dim" style="font-size:12px">+${idle.length} bereit</span>` : ''}
+          ${!all.length ? html`<span class="dim" style="font-size:13px">Keine Modelle gemeldet</span>` : ''}</div>
+        <div class="row dev-act"><span class="dim mono" style="font-size:11.5px">Priorität ${d.priority}${d.tailscale_ip ? ' · Tailscale' : ''}</span><span class="sp"></span>
+          ${d.device_class === 'mobil' ? '' : html`<button class="btn sm ghost" onClick=${stop(() => wake(d))} title="Aufwecken" aria-label=${d.display_name + ' aufwecken'}><${Icon} name="zap" size=${15}/></button>`}
+          <button class="btn sm ghost" onClick=${stop(() => scan(d))} title="Neu prüfen" aria-label=${d.display_name + ' neu prüfen'}><${Icon} name="refresh-cw" size=${15}/></button>
+          <${Icon} name="chevron-right" size=${16} cls="dim"/></div></div>`;
     })}</div>
-    ${p.length ? '' : html`<div class="card empty">Noch keine Geräte im Pool. Neue Funde erscheinen auf der Übersicht.</div>`}
+    ${p.length ? '' : html`<div class="card empty">Noch keine Geräte im Pool. Unten siehst du, was Melli im Netz gefunden hat.</div>`}
+    <${Candidates} c=${cands} load=${loadCands} onSetup=${(i) => setSetup(i)}/>
+    ${setup ? html`<${SetupWizard} cand=${setup.id ? setup : null} candidates=${(cands && cands.items) || []} onClose=${() => { setSetup(null); loadCands(); }} reload=${reload}/>` : ''}
   </div>`;
 }
 

@@ -193,6 +193,71 @@ def create_app(engine, sync: Sync) -> FastAPI:
     def p_ignore_forever(did: int):
         engine.ignore(did, True); return {"ok": True}
 
+    # ---- Issue #14: devices that could compute but have no server yet, and a setup assistant ----
+    @app.get("/api/hardware/candidates", dependencies=[Depends(authed)])
+    def hw_candidates():
+        from . import hardware
+        items = hardware.candidates(db)
+        profiles = db.get("hw_profiles") or {}
+        for it in items:
+            it["profile"] = profiles.get(str(it["id"]))
+        return {"items": items, "worth": sum(1 for i in items if i["group"] == "show")}
+
+    @app.post("/api/hardware/assess", dependencies=[Depends(authed)])
+    def hw_assess(body: dict):
+        from . import hardware
+        ram = body.get("ram_gb")
+        return hardware.assess_phone(str(body.get("platform") or ""), float(ram) if ram else None)
+
+    @app.post("/api/hardware/ignore", dependencies=[Depends(authed)])
+    def hw_ignore(body: dict):
+        for did in [int(x) for x in (body.get("ids") or [])][:20]:
+            if db.one("SELECT id FROM devices WHERE id=? AND has_server=0", (did,)):
+                engine.ignore(did, True)
+        return {"ok": True}
+
+    @app.post("/api/hardware/{did}/check", dependencies=[Depends(authed)])
+    async def hw_check(did: int, body: dict | None = None):
+        """Look for the server the guide just set up: the ports of that guide (plus the usual ones), on LAN and Tailscale."""
+        from . import hardware
+        body = body or {}
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d:
+            raise HTTPException(404, "unknown device")
+        k = str(body.get("kind") or hardware.kind(d)[0])
+        if body.get("ram_gb") and k in ("android", "iphone", "ipad", "phone"):
+            ram = max(1.0, min(64.0, float(body["ram_gb"])))
+            profiles = db.get("hw_profiles") or {}
+            profiles[str(did)] = {"kind": k, "ram_gb": ram}
+            db.put("hw_profiles", profiles)
+            db.update("devices", "id", did, mem_gb=hardware.phone_budget_gb(ram))
+        if d["state"] == "ignored":
+            db.update("devices", "id", did, state="seen", ignore_once=0)
+            d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        ports = sorted(set(hardware.SETUP_PORTS.get(k, []) + [int(p) for p in (body.get("ports") or [])][:5]))
+        found = []
+        for ip in [x for x in (d["last_ip"], d.get("tailscale_ip")) if x]:
+            found = await engine.probe_device(d, ip, only_ports=ports or None)
+            if found:
+                break
+        engine.bus.publish("devices")
+        d = db.one("SELECT state, has_server FROM devices WHERE id=?", (did,))
+        return {"found": [{"port": p, "type": f.server_type, "models": [m.id for m in f.models][:20]} for p, f in found], "ports": ports, "state": d["state"]}
+
+    @app.post("/api/hardware/{did}/accept", dependencies=[Depends(authed)])
+    def hw_accept(did: int):
+        """Into the pool. Phones get a low priority: they answer slowly and run on battery."""
+        from . import hardware
+        d = db.one("SELECT * FROM devices WHERE id=?", (did,))
+        if not d or not d["has_server"]:
+            raise HTTPException(400, "kein Server gefunden")
+        profiles = db.get("hw_profiles") or {}
+        k = (profiles.get(str(did)) or {}).get("kind") or hardware.kind(d)[0]
+        if k in ("android", "iphone", "ipad", "phone"):
+            db.update("devices", "id", did, priority=2)
+        engine.accept(did)
+        return {"ok": True}
+
     from .power import Power, can_switch_off
     power = engine.power = getattr(engine, "power", None) or Power(engine)
 

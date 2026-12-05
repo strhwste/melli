@@ -106,8 +106,8 @@ export function SshGuide({ device }) {
 }
 
 const SERVERS = [['lmstudio', 'LM Studio'], ['ollama', 'Ollama']];
-export function ShareGuide() {
-  const [app, setApp] = useState('lmstudio'), [os, setOs] = useState(/Win/i.test(navigator.platform) ? 'win' : /Mac/i.test(navigator.platform) ? 'mac' : 'linux');
+export function ShareGuide({ os: preset } = {}) {
+  const [app, setApp] = useState('lmstudio'), [os, setOs] = useState(preset || (/Win/i.test(navigator.platform) ? 'win' : /Mac/i.test(navigator.platform) ? 'mac' : 'linux'));
   const Step = ({ n, children }) => html`<div class="row" style="align-items:flex-start;gap:12px;margin:14px 0"><span class="step">${n}</span><div class="sp">${children}</div></div>`;
   return html`<div>
     <p class="dim" style="margin-top:0">Standardmäßig hört ein Modell-Server nur auf seinem eigenen Rechner (<span class="mono">127.0.0.1</span>). Damit Melli ihn findet und nutzen kann, muss er im Heimnetz erreichbar sein. <b>Nur im Heimnetz oder über ein VPN, nie direkt ins Internet.</b></p>

@@ -6,6 +6,15 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+## [0.1.3] – 2026-12-05
+
+Covered by automated tests and a local click-through with a stand-in server; not yet tried with a real phone.
+
+### Phones and new hardware (issue #14)
+- The Geräte page lists devices on the network that could compute but have no model server yet ("Gefunden, noch nicht eingerichtet"), guessed from the device name; TVs, routers and unknown devices are folded away, smart-home devices hidden. "Zustand" shows how many could join.
+- A setup assistant walks through a new device: what it is, for phones how much memory and what to expect (model size, speed, iOS only in the foreground), a free open-source setup guide (OlliteRT or Termux + Ollama on Android; LM Studio/Ollama on computers), then checks the guide's ports and adds it to the pool. Phones join with a low priority and a memory budget of 40 % of their RAM.
+- Device cards are cleaner and clickable; checkboxes look like on/off switches everywhere.
+
 ## [0.1.2] – 2026-12-05
 
 Covered by automated tests and a local click-through; not yet looked at with real data.

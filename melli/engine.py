@@ -178,14 +178,15 @@ class Engine:
         self.db.update("devices", "id", d["id"], probe_misses=misses, next_probe_at=nxt)
 
     # ---------- probing (F1.3) ----------
-    async def probe_device(self, d, ip=None):
+    async def probe_device(self, d, ip=None, only_ports=None):
+        """only_ports: check exactly these (setup assistant: the port of the server the guide just installed)."""
         ip = ip or d["last_ip"]
         if not ip or d["id"] in self.probing:
             return []
         self.probing.add(d["id"])
         try:
             mobile = d["device_class"] == "mobil"
-            ports = self.ports(mobile)
+            ports = {int(p): "openai" for p in only_ports} if only_ports else self.ports(mobile)
             self.scan_stats["probes"] += len(ports)
             sem = asyncio.Semaphore(int(self.s("parallel", 64)))
             found = []

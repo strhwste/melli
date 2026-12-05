@@ -17,8 +17,8 @@ export function useChecks(devices, light = false) {
     const get = (p) => api(p).catch(() => null);
     const review = async () => { if (force || !reviewCache.v || Date.now() - reviewCache.t > 15 * 60000) reviewCache = { t: Date.now(), v: await get('/api/review?days=7') }; return reviewCache.v; };
     if (light) { const [health, rv] = await Promise.all([get('/api/health'), review()]); setD({ health, review: rv }); return; }
-    const [health, about, rv, settings, channels, externals] = await Promise.all([get('/api/health'), get('/api/about'), review(), get('/api/settings'), get('/api/channels'), get('/api/externals')]);
-    setD({ health, about, review: rv, settings, channels, externals });
+    const [health, about, rv, settings, channels, externals, cands] = await Promise.all([get('/api/health'), get('/api/about'), review(), get('/api/settings'), get('/api/channels'), get('/api/externals'), get('/api/hardware/candidates')]);
+    setD({ health, about, review: rv, settings, channels, externals, cands });
   };
   useEffect(() => { load(!light); const t = setInterval(() => load(false), 60000); return () => clearInterval(t); }, []);
   if (!d) return [null, load];
@@ -27,6 +27,7 @@ export function useChecks(devices, light = false) {
   const on = pool.filter((x) => x.status === 'online');
   out.push(!pool.length ? { tone: 'busy', icon: 'server', title: 'Noch keine Maschine im Pool', text: 'Sobald Melli einen Rechner mit LM Studio oder Ollama findet, erscheint er auf der Übersicht.', link: 'network', more: 'Netz & Suche' }
     : { tone: on.length ? (on.length < pool.length ? 'busy' : 'ok') : 'bad', icon: 'server', title: `${on.length} von ${pool.length} Maschinen erreichbar`, text: on.length < pool.length ? 'Die anderen sind aus oder antworten nicht.' : 'Alle Maschinen im Pool antworten.', href: '#devices', more: 'Geräte' });
+  if (d.cands && d.cands.worth) out.push({ tone: '', icon: 'smartphone', title: `${d.cands.worth} Gerät${d.cands.worth === 1 ? '' : 'e'} könnte${d.cands.worth === 1 ? '' : 'n'} mitrechnen`, text: d.cands.items.filter((i) => i.group === 'show').slice(0, 3).map((i) => i.name).join(', ') + '. Noch ohne Modell-Server.', href: '#devices', more: 'Einrichten' });
   const h = d.health;
   if (h) {
     const ll = h.litellm || {};
