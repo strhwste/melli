@@ -6,6 +6,17 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+## [0.1.2] – 2026-12-05
+
+Covered by automated tests and a local click-through; not yet looked at with real data.
+
+### Settings tidied up (issue #13)
+- Settings are grouped: Start (new "Zustand" page), Zugang, Modelle, Rechner, Dienste, Über Melli. On the phone the bar still scrolls sideways, with a divider and small group name between groups.
+- "Zustand" shows at a glance whether machines answer, LiteLLM has the model list, the network scan runs, what the weekly report found, whether notifications are set up, whether data can leave the house, and the version; each line jumps to the page that fixes it. "Tools verbinden" (addresses, default key) moved here from the overview.
+- Merged: everything about `auto` is one section with one save button; external providers, the cloud fallback switch and the privacy check are one page ("Cloud & Datenschutz"); the SSH and model-server guides are part of "Netz & Suche"; Home Assistant plugs moved to "Strom & Kosten"; tool pre-filtering moved to "Werkzeuge (MCP)". "Allgemein" is gone.
+- Overview: "Was gerade passiert ist" shortened to 6 lines with a link to the statistics; a hint appears only when LiteLLM lacks the model list or the weekly report has important findings.
+- Old addresses (`#settings/general`, `routing`, `access`, …) still work; links inside the app no longer reload the page.
+
 ## [0.1.1] – 2026-12-05
 
 Unless marked "measured", covered by automated tests only.

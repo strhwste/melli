@@ -970,7 +970,8 @@ class T19(unittest.TestCase):
         for p in ("/static/ui/app.js", "/static/ui/style.css", "/static/ui/flow.js", "/static/vendor/preact.mjs", "/static/vendor/hooks.mjs", "/static/vendor/htm.mjs"):
             r = c.get(p); self.assertEqual(r.status_code, 200, p); self.assertEqual(r.headers["cache-control"], "no-cache", p)   # a new deploy shows up at once
         self.assertIn("max-age", c.get("/static/fonts/inter-latin-wght-normal.woff2").headers["cache-control"])
-        for f in ("flow.js", "views.js", "app.js", "core.js", "stats.js", "settings.js", "device.js", "access.js"):                                                                      # every imported icon exists
+        import glob, os
+        for f in sorted(os.path.basename(p) for p in glob.glob("melli/static/ui/*.js") if not p.endswith("icons.js")):       # every imported icon exists
             src = open(f"melli/static/ui/{f}").read()
             import re, json
             icons = set(re.findall(r"""name=\$\{?'([a-z0-9-]+)'""", src)) | set(re.findall(r"""Icon\}? name="([a-z0-9-]+)\"""", src)) | set(re.findall(r"row\('([a-z0-9-]+)'", src)) | set(re.findall(r"icon: '([a-z0-9-]+)'", src))

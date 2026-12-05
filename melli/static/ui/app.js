@@ -73,7 +73,7 @@ function App() {
   useDemo(demo, S.devices, setFlow);
 
   useEffect(() => { const k = (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setPal((p) => !p); } else if (e.key === 'Escape') { setPal(false); setExplain(false); } }; addEventListener('keydown', k); return () => removeEventListener('keydown', k); }, []);
-  useEffect(() => { const h = () => { const v = location.hash.replace('#', '').split('/')[0]; if (v && v !== 'demo') setView(v); }; addEventListener('hashchange', h); return () => removeEventListener('hashchange', h); }, []);
+  useEffect(() => { const h = () => { const v = location.hash.replace('#', '').split('/')[0]; if (v && v !== 'demo') { setView(v); setDetail(null); } }; addEventListener('hashchange', h); return () => removeEventListener('hashchange', h); }, []);
 
   const go = (v) => { setView(v); setDetail(null); history.replaceState(null, '', '#' + v); window.scrollTo({ top: 0 }); };
   const openDevice = (id) => { setDetail(id); setView('devices'); window.scrollTo({ top: 0 }); };
@@ -87,8 +87,8 @@ function App() {
     : view === 'devices' ? html`<${Devices} devices=${S.devices} openDevice=${openDevice} reload=${reload}/>`
     : view === 'stats' ? html`<${Stats} devices=${S.devices} reload=${reload}/>`
     : view === 'models' ? html`<${Models} models=${S.models}/>`
-    : view === 'settings' || view === 'more' ? html`<${Settings} client=${S.client} models=${S.models} reload=${reload} demo=${demo} setDemo=${setDemo} logout=${logout} openExplain=${() => setExplain(true)}/>`
-    : html`<${Overview} devices=${S.devices} proposals=${S.proposals} flow=${flow} requests=${S.requests} client=${S.client} reload=${reload} openDevice=${openDevice} openExplain=${() => setExplain(true)}/>`;
+    : view === 'settings' || view === 'more' ? html`<${Settings} client=${S.client} models=${S.models} devices=${S.devices} reload=${reload} demo=${demo} setDemo=${setDemo} logout=${logout} openExplain=${() => setExplain(true)}/>`
+    : html`<${Overview} devices=${S.devices} proposals=${S.proposals} flow=${flow} requests=${S.requests} reload=${reload} openDevice=${openDevice} openExplain=${() => setExplain(true)}/>`;
   const cur = detail ? 'devices' : view;
   const navBtn = ([k, l, i]) => html`<button class="nav" key=${k} aria-current=${cur === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i}/>${l}${k === 'home' && S.proposals.length ? html`<span class="badge">${S.proposals.length}</span>` : ''}</button>`;
 
@@ -97,7 +97,7 @@ function App() {
     { t: 'Netz jetzt prüfen', f: async () => { await api('/api/scan', { method: 'POST' }); reload(); } }, { t: 'Wie entscheidet Melli?', f: () => setExplain(true) }, { t: demo ? 'Demo beenden' : 'Demo-Anfragen zeigen', f: () => setDemo(!demo) }];
 
   return html`<div class="shell">
-    <aside class="side" aria-label="Navigation"><div class="brand"><img src="/static/icons/icon-192.png" alt=""/>Melli${ver ? html`<a class="pill ver" href="#settings/about" onClick=${() => setTimeout(() => location.reload(), 0)} title="Über Melli: Stand und letzte Änderungen">${ver}</a>` : ''}</div>
+    <aside class="side" aria-label="Navigation"><div class="brand"><img src="/static/icons/icon-192.png" alt=""/>Melli${ver ? html`<a class="pill ver" href="#settings/about" title="Über Melli: Stand und letzte Änderungen">${ver}</a>` : ''}</div>
       ${NAV.filter(([k]) => k !== 'settings').map(navBtn)}
       <span class="sp"></span>${NAV.filter(([k]) => k === 'settings').map(navBtn)}</aside>
     <main>${page}</main>

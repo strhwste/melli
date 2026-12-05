@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { html, Icon, api, toast, copy, shortModel, clientLabel, deviceKind, deviceState, fmtTime } from './core.js';
+import { html, Icon, api, toast, shortModel, clientLabel, deviceKind, deviceState, fmtTime } from './core.js';
 import { Flow } from './flow.js';
 import { DeviceHardware, DeviceInventory, DeviceSetup, DeviceModels } from './device.js';
 import { SshGuide } from './access.js';
+import { useChecks } from './set-start.js';
 
 const nfx = (n) => new Intl.NumberFormat('de-DE').format(n || 0);
 const pool = (devices) => devices.filter((d) => d.state === 'active' || d.state === 'paused');
@@ -10,8 +11,11 @@ const loadedModels = (d) => (d.endpoints || []).flatMap((e) => (e.models || []).
 const brokenModels = (d) => (d.endpoints || []).flatMap((e) => (e.models || []).filter((m) => m.broken));
 
 /* ---------------------------------------------------------------- Übersicht */
-export function Overview({ devices, proposals, flow, requests, client, reload, openDevice, openExplain }) {
+export function Overview({ devices, proposals, flow, requests, reload, openDevice, openExplain }) {
   const p = pool(devices);
+  const [checks] = useChecks(devices, true);
+  // from the settings checks only what needs a look and is not already said above: the interface and the weekly report
+  const notes = (checks || []).filter((c) => (c.icon === 'route' && c.tone === 'bad') || (c.icon === 'activity' && c.high));
   const online = p.filter((d) => d.status === 'online' && !['belegt', 'akku', 'nicht stören'].includes(d.usage_state) && d.state === 'active');
   const broken = p.flatMap((d) => brokenModels(d).map((m) => ({ d, m })));
   const active = (flow.requests || []).filter((r) => r.state !== 'done' && r.state !== 'failed').length;
@@ -43,7 +47,7 @@ export function Overview({ devices, proposals, flow, requests, client, reload, o
       ${jams.map((j) => html`<div class="attn busy" key=${'jam' + j.device}><${Icon} name="timer" size=${22}/>
         <div class="sp"><b>${j.device} staut sich: ${j.n} Anfragen, die älteste läuft seit ${j.oldest >= 120 ? Math.round(j.oldest / 60) + ' Min.' : Math.round(j.oldest) + ' s'}</b>
           <div class="dim">${j.senders.map((s) => `${s.name} (${s.n})`).join(' · ')}. Große Anfragen werden nacheinander abgearbeitet. Wenn das öfter passiert, kann „auto“ bei Stau ausweichen.</div></div>
-        <a class="btn" href="#settings/routing" onClick=${() => setTimeout(() => location.reload(), 0)}>Stau-Schutz</a></div>`)}
+        <a class="btn" href="#settings/jam">Stau-Schutz</a></div>`)}
       ${proposals.map((x) => html`<div class="attn" key=${x.device_id}><${Icon} name="radar" size=${22}/>
         <div class="sp"><b>Neue Maschine gefunden: ${x.name}</b><div class="dim">${x.server_type} · ${x.models} Modell${x.models === 1 ? '' : 'e'} · ${x.ip}</div></div>
         <button class="btn pri" onClick=${() => act(x.device_id, 'accept')}><${Icon} name="plus"/> Aufnehmen</button>
@@ -54,37 +58,22 @@ export function Overview({ devices, proposals, flow, requests, client, reload, o
         <button class="btn" onClick=${() => openDevice(d.id)}>Ansehen</button></div>`)}
       ${p.filter((d) => ['belegt', 'akku', 'nicht stören'].includes(d.usage_state)).map((d) => html`<div class="attn busy" key=${d.id}><${Icon} name=${deviceState(d).icon || 'moon'} size=${22}/>
         <div class="sp"><b>${d.display_name} ist gerade ${d.usage_state === 'akku' ? 'im Akkubetrieb' : 'in Benutzung'}</b><div class="dim">Es bekommt keine neuen Anfragen, bis es wieder frei ist.</div></div></div>`)}
+      ${notes.map((c) => html`<div class=${'attn ' + (c.tone === 'bad' ? 'bad' : 'busy')} key=${'n' + c.title}><${Icon} name=${c.icon} size=${22}/>
+        <div class="sp"><b>${c.title}</b><div class="dim">${c.text}</div></div>${c.link ? html`<a class="btn" href=${'#settings/' + c.link}>${c.more}</a>` : ''}</div>`)}
     </div>
 
     <h2>Live</h2>
     <${Flow} flow=${flow} devices=${devices} onOpen=${openDevice}/>
 
-    <h2 class="only-desktop">Was gerade passiert ist</h2>
-    <details class="only-mobile card" style="margin-top:20px"><summary style="cursor:pointer;font-weight:600">Was gerade passiert ist <span class="dim">(${live.length + hist.length})</span></summary><div class="log" style="margin-top:10px">
-      ${live.concat(hist.slice(0, 5)).slice(0, 8).map((r) => html`<div class="li" key=${'m' + (r.id || r.ts)}><span class="tm">${r.ts ? fmtTime(r.ts) : r.state === 'running' ? 'jetzt' : 'fertig'}</span><div><span class="mono">${shortModel(r.model)}</span> <${Icon} name="arrow-right" size=${13} cls="dim"/> <b>${r.device}</b></div></div>`)}
-      ${live.length + hist.length === 0 ? html`<div class="empty">Noch keine Anfragen.</div>` : ''}</div></details>
-    <div class="card only-desktop"><div class="log">
-      ${live.length + hist.length === 0 ? html`<div class="empty">Noch keine Anfragen. Sobald ein Tool Melli anspricht, siehst du hier jede Entscheidung mit Begründung.</div>` : ''}
+    <div class="row" style="align-items:baseline"><h2 class="sp">Was gerade passiert ist</h2>${live.length + hist.length ? html`<a class="dim" href="#stats" style="font-size:13px">Alle Anfragen in der Statistik</a>` : ''}</div>
+    <div class="card"><div class="log">
+      ${live.length + hist.length === 0 ? html`<div class="empty">Noch keine Anfragen. Sobald ein Tool Melli anspricht, siehst du hier jede Entscheidung mit Begründung. Adresse und Schlüssel für deine Tools: <a href="#settings/start">Einstellungen → Zustand</a>.</div>` : ''}
       ${live.map((r) => html`<div class="li" key=${r.id}><span class="tm">${r.state === 'running' ? 'jetzt' : r.state === 'waiting' ? 'wartet' : r.state === 'failed' ? 'Fehler' : 'fertig'}</span>
         <div><b>${clientLabel(r.client)}</b> fragt <span class="mono">${shortModel(r.model)}</span> <${Icon} name="arrow-right" size=${13} cls="dim"/> <b>${r.device}</b> <span class="dim">· ${r.reason || ''}</span></div></div>`)}
-      ${hist.map((r) => html`<div class="li" key=${'h' + r.id}><span class="tm">${fmtTime(r.ts)}</span>
+      ${hist.slice(0, Math.max(0, 6 - live.length)).map((r) => html`<div class="li" key=${'h' + r.id}><span class="tm">${fmtTime(r.ts)}</span>
         <div><span class="mono">${shortModel(r.model)}</span> <${Icon} name="arrow-right" size=${13} cls="dim"/> <b class=${r.external ? 'ext' : ''}>${r.external ? 'extern' : r.device}</b> <span class="dim">· ${r.reason === 'loaded' ? 'Modell war geladen' : 'Modell verfügbar'}</span></div></div>`)}
     </div></div>
-
-    <div class="only-desktop"><h2>Tools verbinden</h2><${Connect} client=${client}/></div>
-    <div class="only-mobile" style="margin-top:20px"><a class="btn" style="width:100%;justify-content:center" href="#settings/general" onClick=${() => setTimeout(() => location.reload(), 0)}><${Icon} name="plug" size=${16}/> Tools und Handy verbinden</a></div>
   </div>`;
-}
-
-function Connect({ client }) {
-  const [show, setShow] = useState(false);
-  const key = client.api_key || '';
-  return html`<div class="card"><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(260px,1fr))">
-    <div><div class="dim" style="font-size:12px">OpenAI-kompatibel (OpenCode, Open WebUI, Skripte)</div><div class="row" style="margin-top:4px"><code class="mono" style="word-break:break-all">${client.openai_base_url}</code><button class="btn sm" onClick=${() => copy(client.openai_base_url, 'Adresse kopiert')}><${Icon} name="copy" size=${13}/></button></div></div>
-    <div><div class="dim" style="font-size:12px">Anthropic-kompatibel (Claude Code)</div><div class="row" style="margin-top:4px"><code class="mono" style="word-break:break-all">ANTHROPIC_BASE_URL=${client.anthropic_base_url}</code><button class="btn sm" onClick=${() => copy('ANTHROPIC_BASE_URL=' + client.anthropic_base_url, 'Kopiert')}><${Icon} name="copy" size=${13}/></button></div></div>
-    <div><div class="dim" style="font-size:12px">API-Schlüssel</div><div class="row" style="margin-top:4px"><code class="mono">${key ? (show ? key : key.slice(0, 7) + '••••••••••') : 'wird erzeugt …'}</code>
-      <button class="btn sm" onClick=${() => setShow(!show)}>${show ? 'verbergen' : 'zeigen'}</button><button class="btn sm" onClick=${() => copy(key, 'Schlüssel kopiert')}><${Icon} name="copy" size=${13}/></button></div></div>
-  </div></div>`;
 }
 
 /* ---------------------------------------------------------------- Erklärung */

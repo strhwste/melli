@@ -54,7 +54,7 @@ function DeviceAgent({ d }) {
 const KIND = { wake: 'Aufgeweckt', 'auto-wake': 'Aufgeweckt für Anfrage', 'wake-failed': 'Aufwecken fehlgeschlagen', 'wake-no-server': 'Aufgeweckt, aber kein Server', 'auto-off': 'Ausschalten', 'auto-off-failed': 'Nicht ausgeschaltet' };
 function DevicePower({ d, patch }) {
   const pn = d.power_now || {}, plug = !!d.ha_switch_entity, via = d.wake_via || 'wol';
-  if (!d.ha_power_entity && !plug) return html`<div class="dim" style="margin-top:12px;font-size:13px"><${Icon} name="plug" size=${14}/> Hängt dieser Rechner an einer Steckdose mit Strommessung? Zuordnen unter Einstellungen → Home Assistant. Dann kann Melli ihn auch über die Steckdose einschalten und sicher ausschalten.</div>`;
+  if (!d.ha_power_entity && !plug) return html`<div class="dim" style="margin-top:12px;font-size:13px"><${Icon} name="plug" size=${14}/> Hängt dieser Rechner an einer Steckdose mit Strommessung? Zuordnen unter Einstellungen → Strom & Kosten. Dann kann Melli ihn auch über die Steckdose einschalten und sicher ausschalten.</div>`;
   const off = async () => { if (!confirm(`${d.display_name} jetzt herunterfahren und danach die Steckdose ausschalten?\n\nLäuft er, fährt Melli ihn herunter (Windows zeigt 1 Minute vorher eine Meldung) und schaltet den Strom erst ab, wenn er aus ist. Ist er schon aus oder im Standby, geht die Steckdose sofort aus.`)) return; try { toast((await api(`/api/devices/${d.id}/switch-off`, { method: 'POST' })).note); } catch (e) { toast(e.message); } };
   const sudo = `${d.ssh_user || 'NUTZER'} ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /sbin/shutdown -h now`;
   const usesPlug = plug && via !== 'wol';
