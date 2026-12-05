@@ -1,5 +1,5 @@
 """F10 Tailscale discovery through the local LocalAPI socket (no scan)."""
-import logging, os
+import logging, os, re
 import httpx
 
 log = logging.getLogger("melli")
@@ -99,6 +99,31 @@ def dedupe(db) -> list[tuple[str, str]]:
     return merged
 
 
+def _norm(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())
+
+
+def match(db, p: dict) -> dict | None:
+    """The device row of a Tailscale peer. Phones name themselves differently in the WLAN and in Tailscale ("Xiaomi-14T-Pro" vs
+    "Xiaomi 14T Pro"), so a LAN row with the same name (ignoring case, spaces, dashes) wins. A Tailscale-only twin row of that LAN row
+    (created before, never served anything) is folded into it, so the phone is one device that is reached either way."""
+    d = db.one("SELECT * FROM devices WHERE (hostname=? AND hostname!='') OR tailscale_ip=? ORDER BY (last_ip LIKE '100.%'), id", (p["host"], p["ip"]))
+    key = _norm(p["host"])
+    if not key:
+        return d
+    lan = next((r for r in db.q("SELECT * FROM devices WHERE state!='ignored' AND last_ip NOT LIKE '100.%' AND last_ip!='' ORDER BY id")
+                if _norm(r["hostname"] or r["display_name"]) == key), None)
+    if not lan or (d and d["id"] == lan["id"]):
+        return d or lan
+    if d and (d["last_ip"] or "").startswith("100.") and not d["has_server"] and d["state"] in ("seen", "proposed"):
+        db.x("DELETE FROM offers WHERE endpoint_id IN (SELECT id FROM endpoints WHERE device_id=?)", (d["id"],))
+        db.x("DELETE FROM endpoints WHERE device_id=?", (d["id"],))
+        db.x("DELETE FROM devices WHERE id=?", (d["id"],))
+        db.log(lan["id"], "merged", f"Tailscale-Eintrag {d['display_name']} zusammengefuehrt")
+        return lan
+    return d or lan
+
+
 async def tailscale_round(engine, sock=SOCK, only_tag=None):
     """F10.2-F10.4: probe online peers on their 100.x address; merge with LAN entry by hostname (LAN stays primary)."""
     try:
@@ -110,7 +135,7 @@ async def tailscale_round(engine, sock=SOCK, only_tag=None):
     for p in ps:
         if not p["online"] or not p["ip"] or (only_tag and only_tag not in p["tags"]):
             continue
-        d = db.one("SELECT * FROM devices WHERE (hostname=? AND hostname!='') OR tailscale_ip=?", (p["host"], p["ip"]))
+        d = match(db, p)
         if not d:
             did = db.x("INSERT INTO devices(hostname,display_name,last_ip,state,device_class,tailscale_name,tailscale_ip,last_seen,present) VALUES(?,?,?,?,?,?,?,?,1)",
                        (p["host"], p["host"], p["ip"], "seen", "mobil" if p["mobile"] else "rechner", p["dns"], p["ip"], __import__("time").time()))

@@ -6,6 +6,13 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+## [0.1.4] – 2026-12-05
+
+### Phones in the pool (issue #14, after the first real phone test)
+- Measured: an Android phone with OlliteRT is found on port 8000 and joins the pool.
+- Fixed: models of the same size are in the same size class. Before, `auto` called the phone's 4B model "bigger than needed" next to a 4B model on a laptop, only because of the order.
+- A device that names itself differently in the WLAN and in Tailscale ("Phone-15" vs "Phone 15") is now one device, reachable either way; the duplicate entry disappears. Melli also checks the ports where a server ran before on every address, so a phone's app on port 8000 is found over Tailscale too. Not yet tried away from home.
+
 ## [0.1.3] – 2026-12-05
 
 Covered by automated tests and a local click-through with a stand-in server; not yet tried with a real phone.

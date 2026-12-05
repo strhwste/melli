@@ -66,5 +66,38 @@ class TPhone(unittest.TestCase):
         self.assertEqual(hardware.assess_phone("android", None)["verdict"], "unklar")
 
 
+class TPhoneInPool(unittest.TestCase):
+    def test_equal_size_models_share_a_size_class(self):
+        from melli import auto
+        rows = [{"m": "tiny-2b", "size": 2.0}, {"m": "nano-4b", "size": 4.0}, {"m": "Phone-E4B", "size": 4.0}]
+        t = auto.tier_index(rows)
+        self.assertEqual(t["nano-4b"], t["Phone-E4B"])              # live: a 4B on the laptop beat the 4B on the phone as „kleiner“
+        self.assertEqual(t["tiny-2b"], 0)
+
+    def test_tailscale_peer_finds_the_phone_by_name_and_folds_the_twin(self):
+        from melli import tailscale
+        c, e, db = make()
+        phone = db.x("INSERT INTO devices(hostname,display_name,last_ip,state,device_class,has_server) VALUES('Phone-Test-15','Phone-Test-15','192.168.1.20','active','mobil',1)")
+        twin = db.x("INSERT INTO devices(hostname,display_name,last_ip,state,device_class,tailscale_ip) VALUES('Phone Test 15','Phone Test 15','100.64.0.20','seen','mobil','100.64.0.20')")
+        d = tailscale.match(db, {"host": "Phone Test 15", "ip": "100.64.0.20"})
+        self.assertEqual(d["id"], phone)
+        self.assertIsNone(db.one("SELECT id FROM devices WHERE id=?", (twin,)))
+        other = db.x("INSERT INTO devices(hostname,display_name,last_ip,state,device_class) VALUES('Laptop-X','Laptop-X','100.64.0.30','seen','rechner')")
+        self.assertEqual(tailscale.match(db, {"host": "Laptop-X", "ip": "100.64.0.30"})["id"], other)     # no LAN twin: unchanged
+
+    def test_probe_includes_the_port_found_before(self):
+        import asyncio
+        from unittest import mock
+        c, e, db = make()
+        did = db.x("INSERT INTO devices(hostname,display_name,last_ip,state,device_class,has_server) VALUES('Phone-Test-15','Phone-Test-15','192.168.1.20','active','mobil',1)")
+        db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (did, "openai", 8000, "http://192.168.1.20:8000", "offline"))
+        tried = []
+        async def fake_conn(ip, port):
+            tried.append((ip, port)); raise OSError
+        with mock.patch("asyncio.open_connection", fake_conn):
+            asyncio.run(e.probe_device(db.one("SELECT * FROM devices WHERE id=?", (did,)), "100.64.0.20"))
+        self.assertIn(("100.64.0.20", 8000), tried)
+
+
 if __name__ == "__main__":
     unittest.main()

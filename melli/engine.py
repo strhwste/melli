@@ -187,6 +187,8 @@ class Engine:
         try:
             mobile = d["device_class"] == "mobil"
             ports = {int(p): "openai" for p in only_ports} if only_ports else self.ports(mobile)
+            for e in self.db.q("SELECT port FROM endpoints WHERE device_id=?", (d["id"],)):
+                ports.setdefault(int(e["port"]), "openai")        # where a server was found before (a phone's app on 8000), on any address
             self.scan_stats["probes"] += len(ports)
             sem = asyncio.Semaphore(int(self.s("parallel", 64)))
             found = []

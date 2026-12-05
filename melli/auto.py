@@ -175,7 +175,13 @@ def tier_index(rows: list[dict]) -> dict[str, int]:
     known = sorted([a for a in uniq if a.get("size")], key=lambda a: a["size"]); unknown = [a for a in uniq if not a.get("size")]
     order = known[:len(known) // 2] + unknown + known[len(known) // 2:]
     n = len(order); third = max(1, n // 3)
-    return {a["m"]: (0 if i < third else 2 if i >= n - third else 1) for i, a in enumerate(order)}
+    out, by_size = {}, {}
+    for i, a in enumerate(order):
+        c = 0 if i < third else 2 if i >= n - third else 1
+        if a.get("size"):
+            c = by_size.setdefault(a["size"], c)        # equal size, equal class: a 4B model is never „größer“ than another 4B model
+        out[a["m"]] = c
+    return out
 
 
 def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | None = None, trace: list | None = None):
