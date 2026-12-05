@@ -6,6 +6,9 @@ import re, time, urllib.parse
 from . import version
 
 REPO = version.REPO
+# Only these say Melli itself should work differently (an issue on GitHub). Everything else is a hint for the household:
+# delete a model, check a machine's power settings, name a sender. Those never go to GitHub.
+ISSUE_KINDS = {"kontext", "namen"}
 QUIET_S = 86400          # a finding counts as "maybe fixed" after a day without it ...
 QUIET_CALLS = 20         # ... in which at least this many requests ran
 
@@ -64,12 +67,13 @@ def findings(engine, days: int = 7, now: float | None = None) -> dict:
     out: list[dict] = []
 
     def add(key, kind, title, text, last_ts, issue_title, issue_body, severity="mittel"):
+        action = "issue" if kind in ISSUE_KINDS else "hinweis"
         later = _after(vs, last_ts) if last_ts else []
         # "maybe fixed" only when it went quiet: a newer version, a day without it, and enough requests since (with ~60 changes a week
         # there is almost always a newer version; that alone says nothing)
         quiet = bool(later) and last_ts and now - last_ts >= QUIET_S and \
             engine.db.one("SELECT COUNT(*) n FROM calls WHERE ts>?", (last_ts,))["n"] >= QUIET_CALLS
-        out.append({"key": key, "kind": kind, "title": title, "text": text, "severity": severity, "last": last_ts,
+        out.append({"key": key, "kind": kind, "action": action, "title": title, "text": text, "severity": severity, "last": last_ts,
                     "fixed_maybe": bool(quiet), "quiet_days": round((now - last_ts) / 86400, 1) if last_ts else None,
                     "since_versions": [v["commit"] for v in later],
                     "issue": {"title": issue_title, "body": issue_body + _footer(later if quiet else [])}})
@@ -151,7 +155,10 @@ def findings(engine, days: int = 7, now: float | None = None) -> dict:
     for f in out:
         f["ignored"] = f["key"] in ignored
         f["issue"]["url"] = f"{REPO}/issues/new?" + urllib.parse.urlencode({"title": f["issue"]["title"], "body": f["issue"]["body"]})
-    out.sort(key=lambda f: (f["ignored"], f["fixed_maybe"], order[f["severity"]], -(f["last"] or 0)))
+    for f in out:
+        if f["action"] != "issue":
+            f.pop("issue", None)                                        # a hint stays at home: no draft, no link
+    out.sort(key=lambda f: (f["ignored"], f["fixed_maybe"], f["action"] != "issue", order[f["severity"]], -(f["last"] or 0)))
     return {"days": days, "since": since, "calls": total["n"] or 0, "failed": total["bad"] or 0, "versions": versions(engine, since), "findings": out}
 
 

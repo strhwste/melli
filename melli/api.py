@@ -329,6 +329,11 @@ def create_app(engine, sync: Sync) -> FastAPI:
     def history():
         return db.q("SELECT h.ts, h.kind, h.detail, d.display_name device FROM history h LEFT JOIN devices d ON d.id=h.device_id WHERE h.ts>? ORDER BY h.ts DESC LIMIT 500", (time.time() - 7 * 86400,))
 
+    @app.get("/api/about", dependencies=[Depends(authed)])
+    def about():
+        from . import version
+        return {**version.info(), "recent": list(reversed(version.recent()))[:15]}
+
     @app.get("/api/review", dependencies=[Depends(authed)])
     def review_report(days: int = 7):
         from . import review

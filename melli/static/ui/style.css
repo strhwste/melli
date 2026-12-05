@@ -9,7 +9,7 @@ body{min-height:100dvh;overscroll-behavior-y:none}button,input,select,textarea{f
 /* shell */
 .shell{display:grid;grid-template-columns:var(--nav) minmax(0,1fr);min-height:100dvh}
 .side{position:sticky;top:0;height:100dvh;border-right:1px solid var(--line);padding:20px 12px;display:flex;flex-direction:column;gap:4px}
-.brand{display:flex;align-items:center;gap:10px;padding:4px 10px 20px;font:600 16px var(--sans);letter-spacing:.2px}.brand img{width:28px;height:28px;border-radius:7px}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 10px 20px;font:600 16px var(--sans);letter-spacing:.2px}.brand img{width:28px;height:28px;border-radius:7px}.brand .ver{font:500 11px var(--mono);padding:1px 7px;margin-left:-2px;text-decoration:none;color:var(--dim)}
 .nav{display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:var(--r);border:0;background:none;color:var(--dim);text-align:left;font-weight:500;width:100%;transition:background .15s,color .15s}
 .nav:hover{background:var(--surf);color:var(--text)}.nav[aria-current=page]{background:var(--surf2);color:var(--text)}.nav .badge{margin-left:auto}
 .badge{background:var(--accent);color:#0B0B0C;border-radius:99px;font:600 11px var(--mono);padding:1px 7px}

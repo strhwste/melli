@@ -11,6 +11,7 @@ import json, secrets, time
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from .profiles import SERVER_OPEN
+from . import __version__
 
 NAME = "melli"                       # server alias in LiteLLM: tools show up as melli-<tool>
 TOKEN_SECRET = "melli_mcp_token"     # bearer token LiteLLM sends to /mcp (own token, never the internal one)
@@ -244,7 +245,7 @@ async def handle(msg: dict, db, tools: Tools, log=None):
     if method == "initialize":
         want = p.get("protocolVersion")
         return ok({"protocolVersion": want if want in PROTOCOLS else PROTOCOLS[0], "capabilities": {"tools": {"listChanged": False}},
-                   "serverInfo": {"name": NAME, "title": "Melli", "version": "0.1.0"}, "instructions": INSTRUCTIONS})
+                   "serverInfo": {"name": NAME, "title": "Melli", "version": __version__}, "instructions": INSTRUCTIONS})
     if method == "ping":
         return ok({})
     actions = settings(db)["actions"]

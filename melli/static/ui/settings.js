@@ -3,6 +3,7 @@ import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
 import { Addresses, PhoneSignIn, PasswordForm, SshGuide, ShareGuide } from './access.js';
 import { KidAccess } from './profiles.js';
 import { Skills } from './skills.js';
+import { About, Review } from './about.js';
 
 /* Settings live inside the app now (no more hidden classic page). Every section saves on its own and says so. */
 
@@ -596,13 +597,13 @@ function HaPlugs() {
 
 /* ---------------------------------------------------------------- shell of the settings area */
 const TABS = [['general', 'Allgemein', 'sliders-horizontal'], ['network', 'Netz', 'radar'], ['access', 'Zugang', 'users'], ['routing', 'Modelle & Routing', 'route'], ['providers', 'Externe Anbieter', 'cloud'],
-  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house'], ['mcp', 'Werkzeuge (MCP)', 'wrench'], ['hermes', 'Hermes', 'bot'], ['ondemand', 'Sprache bei Bedarf', 'power']];
+  ['power', 'Strom & Kosten', 'zap'], ['ssh', 'SSH einrichten', 'terminal'], ['share', 'Modell-Server freigeben', 'network'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks'], ['ha', 'Home Assistant', 'house'], ['mcp', 'Werkzeuge (MCP)', 'wrench'], ['hermes', 'Hermes', 'bot'], ['ondemand', 'Sprache bei Bedarf', 'power'], ['review', 'Wochenbericht', 'activity'], ['about', 'Über Melli', 'info']];
 
 export function Settings(props) {
   const [tab, setTab] = useState(location.hash.split('/')[1] || 'general');
   const go = (t) => { setTab(t); history.replaceState(null, '', '#settings/' + t); };
   const body = { general: () => html`<${General} ...${props}/>`, network: () => html`<${Network} reload=${props.reload}/>`, access: () => html`<${Access}/>`, routing: () => html`<${Routing} models=${props.models}/>`,
-    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>`, mcp: () => html`<${McpServers}/>`, hermes: () => html`<${Hermes}/>`, ondemand: () => html`<${OnDemand}/>` }[tab] || (() => null);
+    providers: () => html`<${Providers}/>`, power: () => html`<${Power}/>`, share: () => html`<${Section} title="Modell-Server im Netzwerk freigeben" sub="Damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann."><${ShareGuide}/><//>`, ssh: () => html`<${Section} title="SSH einrichten" sub="Damit Melli Terminals öffnen und Maschinen einrichten kann."><${SshGuide}/><//>`, notify: () => html`<${Notify}/>`, federation: () => html`<${Federation}/>`, jobs: () => html`<${Jobs}/>`, ha: () => html`<${HomeAssistant}/>`, mcp: () => html`<${McpServers}/>`, hermes: () => html`<${Hermes}/>`, ondemand: () => html`<${OnDemand}/>`, review: () => html`<${Review}/>`, about: () => html`<${About}/>` }[tab] || (() => null);
   return html`<div><div class="page-h"><h1>Einstellungen</h1></div>
     <div class="settings-grid"><nav class="subnav" aria-label="Einstellungen">${TABS.map(([k, l, i]) => html`<button key=${k} aria-current=${tab === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i} size=${16}/><span>${l}</span></button>`)}</nav>
       <div class="settings-body">${body()}</div></div></div>`;

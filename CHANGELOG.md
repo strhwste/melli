@@ -6,10 +6,21 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
-Everything in this section is covered by automated tests only and was checked against the LiteLLM source (v1.83.14-stable and main); none of it has been tried on real machines yet.
+## [0.1.1] – 2026-12-05
 
-### Dashboard
-- The overview shows which Melli runs: version number, date and title of the last change, and a link to that change on GitHub. `deploy/update.sh` and the image workflow record it at build time (`melli/_build.json`); `/api/health` carries it as `build`.
+Unless marked "measured", covered by automated tests only.
+
+### Version and weekly report
+- The version sits as a small pill next to the logo; Settings → "Über Melli" shows date, last change and the last 15 changes. `deploy/update.sh` and the image workflow record them at build time (`melli/_build.json`); `/api/health` carries the version as `build`.
+- Settings → "Wochenbericht": what Melli noticed in the last 7 days, from fixed rules over the statistics. Split into improvements to Melli itself (with an issue draft: numbers only, machine names replaced, opened on GitHub only by the user's click) and hints for the household that never leave the house. Findings that went quiet after a newer version are kept apart as "vielleicht behoben". Measured against the real statistics.
+- Settings moved to the bottom of the sidebar; the "Befehle" button is gone (⌘K still works).
+
+### Decision models and privacy
+- Model recommendations per machine from Hugging Face, downloads, storage and delete hints; decision models (LM Studio `/v1/systemone`) recognised by their GGUF header. Measured with LiquidAI d1-2B.
+- `auto` asks a decision model how hard a request is and whether it is private. Private requests stay local; the cloud needs the decision model's explicit "unbedenklich" (fail-closed, check switched off = nothing goes out). The whole request is read: system prompt, tools, tool calls and results, in parts that are remembered for 24 h. Rules and own word list in the app. Measured on the Surface.
+- `auto` may unload idle models to load a better-fitting one (never one used in the last 15 minutes, never the embedding model, the decision model last); speech servers keep room and are never unloaded.
+- A model that failed to load is blocked for an hour and tried once more with a small context; fallbacks prefer loaded models on idle machines, also for continued conversations. LM Studio's real file sizes are used. Measured: the fallback after a load failure happens in LiteLLM 1.111.
+- Agent on Windows reads graphics memory like the Task Manager (nvidia-smi showed far too little on a laptop with two graphics chips) and starts right after a reinstall.
 
 ### Pool and routing
 - `auto` may now load a better-fitting model when every loaded one is too small for the task (setting, on by default). Only for a request it has sized up, only on a machine that is "frei" or in pool mode, runs nothing and has the memory. The reason says "wird geladen auf …", and the maximum wait per request grows by 180 s for that request.

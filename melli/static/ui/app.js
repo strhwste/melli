@@ -44,6 +44,8 @@ function App() {
   const [view, setView] = useState(location.hash.replace('#', '').split('/')[0] || 'home');
   const [detail, setDetail] = useState(null), [explain, setExplain] = useState(false), [pal, setPal] = useState(false), [msg, setMsg] = useState('');
   const [demo, setDemo] = useState(location.hash === '#demo');
+  const [ver, setVer] = useState('');
+  useEffect(() => { fetch('/api/health').then((r) => r.json()).then((h) => setVer(h.version || '')).catch(() => {}); }, []);
   const sse = useRef(null);
 
   const reload = useCallback(async () => {
@@ -88,15 +90,16 @@ function App() {
     : view === 'settings' || view === 'more' ? html`<${Settings} client=${S.client} models=${S.models} reload=${reload} demo=${demo} setDemo=${setDemo} logout=${logout} openExplain=${() => setExplain(true)}/>`
     : html`<${Overview} devices=${S.devices} proposals=${S.proposals} flow=${flow} requests=${S.requests} client=${S.client} reload=${reload} openDevice=${openDevice} openExplain=${() => setExplain(true)}/>`;
   const cur = detail ? 'devices' : view;
+  const navBtn = ([k, l, i]) => html`<button class="nav" key=${k} aria-current=${cur === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i}/>${l}${k === 'home' && S.proposals.length ? html`<span class="badge">${S.proposals.length}</span>` : ''}</button>`;
 
   const cmds = [...NAV.map(([k, l]) => ({ t: 'Gehe zu ' + l, f: () => go(k) })),
     ...S.devices.filter((d) => d.state === 'active').flatMap((d) => [{ t: `${d.display_name} aufwecken`, f: async () => { try { await api(`/api/devices/${d.id}/wake`, { method: 'POST' }); toast('Weckruf gesendet'); } catch (e) { toast(e.message); } } }, { t: `${d.display_name} öffnen`, f: () => openDevice(d.id) }]),
     { t: 'Netz jetzt prüfen', f: async () => { await api('/api/scan', { method: 'POST' }); reload(); } }, { t: 'Wie entscheidet Melli?', f: () => setExplain(true) }, { t: demo ? 'Demo beenden' : 'Demo-Anfragen zeigen', f: () => setDemo(!demo) }];
 
   return html`<div class="shell">
-    <aside class="side" aria-label="Navigation"><div class="brand"><img src="/static/icons/icon-192.png" alt=""/>Melli</div>
-      ${NAV.map(([k, l, i]) => html`<button class="nav" key=${k} aria-current=${cur === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i}/>${l}${k === 'home' && S.proposals.length ? html`<span class="badge">${S.proposals.length}</span>` : ''}</button>`)}
-      <span class="sp"></span><button class="nav" onClick=${() => setPal(true)}><${Icon} name="command"/>Befehle <span class="kbd" style="margin-left:auto">⌘K</span></button></aside>
+    <aside class="side" aria-label="Navigation"><div class="brand"><img src="/static/icons/icon-192.png" alt=""/>Melli${ver ? html`<a class="pill ver" href="#settings/about" onClick=${() => setTimeout(() => location.reload(), 0)} title="Über Melli: Stand und letzte Änderungen">${ver}</a>` : ''}</div>
+      ${NAV.filter(([k]) => k !== 'settings').map(navBtn)}
+      <span class="sp"></span>${NAV.filter(([k]) => k === 'settings').map(navBtn)}</aside>
     <main>${page}</main>
     <nav class="tabs" aria-label="Navigation">${NAV.map(([k, l, i]) => html`<button key=${k} aria-current=${cur === k ? 'page' : undefined} onClick=${() => go(k)}><${Icon} name=${i} size=${22}/>${l}${k === 'home' && S.proposals.length ? html`<span class="badge">${S.proposals.length}</span>` : ''}</button>`)}</nav>
     ${explain ? html`<${Explain} onClose=${() => setExplain(false)}/>` : ''}
