@@ -1,6 +1,8 @@
 """Which Melli is running: the release number plus the exact git commit it was built from.
-deploy/update.sh and the image workflow write melli/_build.json before building; without it (local run) git is asked directly."""
-import json, pathlib, subprocess
+deploy/update.sh and the image workflow write melli/_build.json before building; without it (local run) git is asked directly.
+The release number comes from the newest git tag (v0.1.1 -> 0.1.1): releasing a version means setting a tag, nothing to edit.
+Changes after the newest tag are counted ("ahead"). melli/__init__.py is only the fallback when no tag is known."""
+import json, pathlib, re, subprocess
 from . import __version__
 
 HERE = pathlib.Path(__file__).parent
@@ -14,7 +16,8 @@ def _git() -> dict:
     try:
         commit = g("rev-parse", "HEAD")
         recent = [l.split("\x1f", 2) for l in g("log", "-60", "--format=%H%x1f%cI%x1f%s").splitlines()]
-        return {"commit": commit, "date": g("log", "-1", "--format=%cI"), "subject": g("log", "-1", "--format=%s"), "recent": recent} if commit else {}
+        return {"commit": commit, "date": g("log", "-1", "--format=%cI"), "subject": g("log", "-1", "--format=%s"), "recent": recent,
+                "describe": g("describe", "--tags", "--match", "v[0-9]*")} if commit else {}
     except Exception:
         return {}
 
@@ -28,13 +31,20 @@ def info() -> dict:
         except Exception:
             b = _git()
         c = str(b.get("commit") or "")
-        _cache = {"version": __version__, "commit": c[:7], "date": b.get("date") or "", "subject": (b.get("subject") or "")[:120],
+        ver, ahead = from_describe(b.get("describe") or "")
+        _cache = {"version": ver or __version__, "ahead": ahead, "commit": c[:7], "date": b.get("date") or "", "subject": (b.get("subject") or "")[:120],
                   "url": f"{REPO}/commit/{c}" if c else REPO}
         _recent[:] = [r for r in (b.get("recent") or []) if isinstance(r, list) and len(r) == 3]
     return _cache
 
 
 _recent: list = []
+
+
+def from_describe(d: str) -> tuple[str, int]:
+    """git describe --tags: "v0.1.1" -> ("0.1.1", 0); "v0.1.1-3-gabc1234" -> ("0.1.1", 3); anything else -> ("", 0)."""
+    m = re.fullmatch(r"v?(\d+\.\d+\.\d+(?:[-.][0-9A-Za-z.]+?)?)(?:-(\d+)-g[0-9a-f]+)?", (d or "").strip())
+    return (m.group(1), int(m.group(2) or 0)) if m else ("", 0)
 
 
 def recent() -> list[dict]:

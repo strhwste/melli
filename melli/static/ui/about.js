@@ -13,7 +13,7 @@ export function About() {
     <div class="card">
       <div class="row" style="gap:10px;align-items:baseline"><b style="font-size:20px">Melli ${a.version}</b>
         ${a.commit ? html`<a class="mono dim" href=${a.url} target="_blank" rel="noopener" title="Diese Änderung auf GitHub ansehen">${a.commit}</a>` : ''}</div>
-      <div class="dim" style="margin-top:6px">${a.date ? `Stand ${when(a.date)}` : 'Stand unbekannt (ohne Build-Angabe gestartet)'}</div>
+      <div class="dim" style="margin-top:6px">${a.date ? `Stand ${when(a.date)}` : 'Stand unbekannt (ohne Build-Angabe gestartet)'}${a.ahead ? ` · dazu ${a.ahead} Änderung${a.ahead === 1 ? '' : 'en'} seit Version ${a.version}` : ''}</div>
       ${a.subject ? html`<div style="margin-top:6px">Letzte Änderung: „${a.subject}“</div>` : ''}
     </div>
     ${a.recent && a.recent.length ? html`<h2>Letzte Änderungen</h2><div class="card"><div class="log">

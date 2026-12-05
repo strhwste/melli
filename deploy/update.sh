@@ -4,11 +4,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 before=$(git rev-parse HEAD)
-git fetch -q origin main
+git fetch -q --tags origin main
 if [ "$before" = "$(git rev-parse origin/main)" ]; then
-  # up to date, unless the running build does not know its version yet (first run after this line was added)
-  grep -q "$before" melli/_build.json 2>/dev/null && { echo "schon aktuell ($before)"; exit 0; }
-  echo "Version fehlt, baue neu ($before)"
+  # up to date, unless the running build does not know its version yet, or a new version tag was set on the same commit
+  desc=$(git describe --tags --match 'v[0-9]*' 2>/dev/null || true)
+  grep -q "$before" melli/_build.json 2>/dev/null && grep -q "\"describe\": \"$desc\"" melli/_build.json 2>/dev/null && { echo "schon aktuell ($before${desc:+, $desc})"; exit 0; }
+  echo "Version neu eintragen, baue neu ($before${desc:+, $desc})"
 fi
 hook_before=$(git rev-parse HEAD:litellm/custom_callbacks.py 2>/dev/null || echo none)
 git merge --ff-only -q origin/main
@@ -19,7 +20,8 @@ python3 - > melli/_build.json <<'PY'
 import json, subprocess
 g = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True).stdout.strip()
 recent = [l.split("\x1f", 2) for l in g("log", "-60", "--format=%H%x1f%cI%x1f%s").splitlines()]
-print(json.dumps({"commit": g("rev-parse", "HEAD"), "date": g("log", "-1", "--format=%cI"), "subject": g("log", "-1", "--format=%s"), "recent": recent}))
+print(json.dumps({"commit": g("rev-parse", "HEAD"), "date": g("log", "-1", "--format=%cI"), "subject": g("log", "-1", "--format=%s"), "recent": recent,
+                  "describe": g("describe", "--tags", "--match", "v[0-9]*")}))
 PY
 docker compose -p melli --env-file .env up -d --build control
 if [ "$hook_before" != "$(git rev-parse HEAD:litellm/custom_callbacks.py)" ]; then

@@ -11,6 +11,7 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 Unless marked "measured", covered by automated tests only.
 
 ### Version and weekly report
+- The version number comes from the newest git tag (`v0.1.1` → 0.1.1): releasing a version means setting a tag, nothing is edited by hand; changes after it are counted ("dazu 3 Änderungen seit Version 0.1.1"). `deploy/update.sh` fetches tags and rebuilds when a new tag lands on the running commit.
 - The version sits as a small pill next to the logo; Settings → "Über Melli" shows date, last change and the last 15 changes. `deploy/update.sh` and the image workflow record them at build time (`melli/_build.json`); `/api/health` carries the version as `build`.
 - Settings → "Wochenbericht": what Melli noticed in the last 7 days, from fixed rules over the statistics. Split into improvements to Melli itself (with an issue draft: numbers only, machine names replaced, opened on GitHub only by the user's click) and hints for the household that never leave the house. Findings that went quiet after a newer version are kept apart as "vielleicht behoben". Measured against the real statistics.
 - Settings moved to the bottom of the sidebar; the "Befehle" button is gone (⌘K still works).
