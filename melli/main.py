@@ -63,7 +63,36 @@ def build():
         asyncio.create_task(ha.run(engine, engine.devices_view))
         asyncio.create_task(engine.hass.run())
         asyncio.create_task(engine.power.run())
+        start_watchdog(asyncio.get_running_loop())
     return app
+
+
+WATCHDOG_S = 120
+
+
+def start_watchdog(loop, limit_s=WATCHDOG_S, exit_fn=None):
+    """If the event loop stops answering (something blocks it), Melli is stuck: the page and the pool hang.
+    A thread pokes the loop every 10 s; after limit_s without an answer it ends the process and Docker starts it again."""
+    import threading, time
+    seen = [time.monotonic()]
+    exit_fn = exit_fn or (lambda: os._exit(1))
+
+    def poke():
+        seen[0] = time.monotonic()
+
+    def watch():
+        while True:
+            time.sleep(10)
+            if loop.is_closed():
+                return
+            loop.call_soon_threadsafe(poke)
+            if time.monotonic() - seen[0] > limit_s:
+                print(json.dumps({"level": "ERROR", "msg": f"watchdog: no answer for {limit_s} s, restarting"}), flush=True)
+                exit_fn()
+                return
+    t = threading.Thread(target=watch, name="melli-watchdog", daemon=True)
+    t.start()
+    return t
 
 
 async def tailscale_loop(engine):

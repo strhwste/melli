@@ -6,6 +6,13 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+## [0.1.5] – 2026-12-06
+
+### Restart
+- Settings → Über Melli → Version & Neustart has a button "Melli neu starten". Melli ends itself, Docker starts it again, the page waits and reloads. Settings stay.
+- Watchdog: if Melli stops answering for two minutes (something blocks it), it restarts on its own.
+- After a reboot of the host Melli comes back by itself (Docker `restart: unless-stopped`); measured after a reboot of the pool host.
+
 ## [0.1.4] – 2026-12-05
 
 ### Phones in the pool (issue #14, after the first real phone test)

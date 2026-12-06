@@ -16,10 +16,32 @@ export function About() {
       <div class="dim" style="margin-top:6px">${a.date ? `Stand ${when(a.date)}` : 'Stand unbekannt (ohne Build-Angabe gestartet)'}${a.ahead ? ` · dazu ${a.ahead} Änderung${a.ahead === 1 ? '' : 'en'} seit Version ${a.version}` : ''}</div>
       ${a.subject ? html`<div style="margin-top:6px">Letzte Änderung: „${a.subject}“</div>` : ''}
     </div>
+    <${Restart}/>
     ${a.recent && a.recent.length ? html`<h2>Letzte Änderungen</h2><div class="card"><div class="log">
       ${a.recent.map((r) => html`<div class="li" key=${r.commit}><span class="tm">${when(r.ts, { year: undefined })}</span>
         <div><a class="mono dim" href=${'https://github.com/strhwste/melli/commit/' + r.commit} target="_blank" rel="noopener">${r.commit}</a> ${r.subject}</div></div>`)}
     </div></div>` : ''}
+  </div>`;
+}
+
+/* Neustart: Melli ends itself, Docker starts it again. The page waits until Melli answers, then reloads. */
+function Restart() {
+  const [busy, setBusy] = useState(false);
+  const go = async () => {
+    if (!confirm('Melli jetzt neu starten? Die Seite ist dann etwa 10 Sekunden weg. Laufende Anfragen an die Modelle laufen weiter.')) return;
+    setBusy(true);
+    try { await api('/api/restart', { method: 'POST' }); } catch (e) { setBusy(false); toast(e.message); return; }
+    await new Promise((r) => setTimeout(r, 3000));
+    for (let i = 0; i < 60; i++) {
+      try { const r = await fetch('/api/health', { cache: 'no-store' }); if (r.ok) { location.reload(); return; } } catch (e) { /* still starting */ }
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    setBusy(false); toast('Melli antwortet noch nicht. Bitte in ein paar Minuten die Seite neu laden.');
+  };
+  return html`<h2>Neustart</h2><div class="card">
+    <div class="dim">Wenn Melli hängt oder etwas komisch wirkt: einmal neu starten. Deine Einstellungen bleiben erhalten.
+      Bleibt Melli länger als zwei Minuten stecken, startet es sich von allein neu, ebenso nach einem Neustart des Rechners.</div>
+    <button class="btn" style="margin-top:10px" disabled=${busy} onClick=${go}>${busy ? 'Startet neu …' : 'Melli neu starten'}</button>
   </div>`;
 }
 

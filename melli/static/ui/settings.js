@@ -16,7 +16,7 @@ const GROUPS = [
   ['Modelle', [['models', 'Modellwahl', 'route'], ['jam', 'Stau-Schutz', 'timer'], ['cloud', 'Cloud & Datenschutz', 'cloud']]],
   ['Rechner', [['network', 'Netz & Suche', 'radar'], ['power', 'Strom & Kosten', 'zap'], ['ondemand', 'Sprache (STT & TTS)', 'power']]],
   ['Dienste', [['mcp', 'Werkzeuge (MCP)', 'wrench'], ['hermes', 'Hermes', 'bot'], ['ha', 'Home Assistant', 'house'], ['notify', 'Benachrichtigungen', 'bell'], ['federation', 'Verbund', 'share-2'], ['jobs', 'Jobs', 'list-checks']]],
-  ['Über Melli', [['about', 'Version & Änderungen', 'info'], ['review', 'Wochenbericht', 'activity']]],
+  ['Über Melli', [['about', 'Version & Neustart', 'info'], ['review', 'Wochenbericht', 'activity']]],
 ];
 const PAGES = GROUPS.flatMap(([, ps]) => ps.map(([k]) => k));
 // old addresses keep working (bookmarks, links in messages)

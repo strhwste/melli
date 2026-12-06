@@ -399,6 +399,15 @@ def create_app(engine, sync: Sync) -> FastAPI:
         from . import version
         return {**version.info(), "recent": list(reversed(version.recent()))[:15]}
 
+    @app.post("/api/restart", dependencies=[Depends(authed)])
+    async def restart():
+        """Settings → Neustart: end the process; Docker (restart: unless-stopped) starts Melli again within seconds.
+        The answer goes out first, the exit follows a moment later."""
+        logging.getLogger("melli").warning("restart requested in the app")
+        asyncio.get_running_loop().call_later(0.5, app.state.exit_process)
+        return {"ok": True}
+    app.state.exit_process = lambda: os._exit(0)
+
     @app.get("/api/review", dependencies=[Depends(authed)])
     def review_report(days: int = 7):
         from . import review
