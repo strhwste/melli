@@ -1,7 +1,8 @@
 """Start on demand: a speech server in Docker (Whisper, TTS) that is normally stopped to save memory.
 
 A request for it arrives at the LiteLLM hook -> POST /internal/ondemand -> Melli starts the container over SSH, waits until
-/health answers, and the request goes on. After `idle_min` minutes without a request (and none running) Melli stops it again.
+/health (or /healthz) answers, and the request goes on. After `idle_min` minutes without a request (and none running) Melli
+stops it again — unless the automatic-stop switch (Settings) is off; it then starts on demand but never stops by itself.
 The LiteLLM deployment stays registered while the container is stopped (see litellm_sync.desired), otherwise LiteLLM would
 reject the request as "unknown model" before anything could start it.
 
@@ -13,6 +14,7 @@ from . import ssh
 
 log = logging.getLogger("melli")
 KEY = "ondemand"
+AUTOSTOP_KEY = "ondemand_autostop"   # global switch: stop idle containers automatically?
 TYPES = ("whisper", "tts")
 DEFAULT_NAMES = {"whisper": "whisper-1", "tts": "tts-1"}    # the OpenAI default names litellm_sync points at these servers
 DEFAULT_IDLE_MIN = 10
@@ -36,6 +38,13 @@ class OnDemand:
 
     def conf(self, eid):
         return self.all().get(int(eid))
+
+    # ---------- global switch: automatic stop when idle ----------
+    def autostop_enabled(self) -> bool:
+        return bool(self.e.db.get(AUTOSTOP_KEY, True))
+
+    def set_autostop(self, on: bool):
+        self.e.db.put(AUTOSTOP_KEY, bool(on))
 
     def ids(self) -> set[int]:
         return set(self.all())
@@ -84,10 +93,13 @@ class OnDemand:
 
     # ---------- start ----------
     async def healthy(self, base: str) -> bool:
-        try:
-            return (await self.http.get(base.rstrip("/") + "/health")).status_code == 200
-        except Exception:
-            return False
+        for path in ("/health", "/healthz"):       # Talkies serves its liveness under /healthz
+            try:
+                if (await self.http.get(base.rstrip("/") + path)).status_code == 200:
+                    return True
+            except Exception:
+                pass
+        return False
 
     async def ensure(self, model: str, rid: str = "") -> dict:
         """Called before a speech request goes out. -> {ok, started: [...], waited_s} or {ok: False, error}"""
@@ -157,6 +169,8 @@ class OnDemand:
 
     # ---------- stop when idle ----------
     def due_for_stop(self, eid: int, now: float) -> bool:
+        if not self.autostop_enabled():     # switch off: containers stay on
+            return False
         c = self.conf(eid)
         if not c:
             return False

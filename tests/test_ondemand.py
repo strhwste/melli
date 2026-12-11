@@ -159,5 +159,44 @@ class T(unittest.TestCase):
         self.assertEqual(od.state[eid], "aus")
 
 
+    def test_autostop_switch_keeps_containers_running(self):
+        db, e, eid = setup_pool("online")
+        od = e.ondemand
+        od.configure(eid, "melli-whisper", 1)
+        self.assertTrue(od.autostop_enabled())               # on by default
+        od.last_used[eid] = time.time() - 120
+        self.assertTrue(od.due_for_stop(eid, time.time()))
+
+        od.set_autostop(False)
+        self.assertFalse(od.autostop_enabled())
+        self.assertFalse(od.due_for_stop(eid, time.time()))  # switch off: stays on
+
+        calls = []
+
+        async def fake_run(cfg, dev, cmd, timeout=30, input=None):
+            calls.append(cmd)
+            return {"exit": 0, "stdout": "", "stderr": ""}
+
+        async def up(base):
+            return True
+
+        async def go():
+            with mock.patch.object(od_mod.ssh, "run", fake_run), mock.patch.object(od, "healthy", up):
+                await od.tick()
+
+        asyncio.run(go())
+        self.assertEqual(calls, [])                          # the idle tick does not stop it either
+        self.assertEqual(db.one("SELECT status FROM endpoints WHERE id=?", (eid,))["status"], "online")
+
+        od.set_autostop(True)
+        self.assertTrue(od.due_for_stop(eid, time.time()))   # back on: the due stop fires again
+
+    def test_autostop_switch_survives_a_restart(self):
+        db, e, eid = setup_pool()
+        e.ondemand.set_autostop(False)
+        e2 = Engine(db, {"data_dir": tempfile.mkdtemp()})    # a new engine sees the same db
+        self.assertFalse(e2.ondemand.autostop_enabled())
+
+
 if __name__ == "__main__":
     unittest.main()

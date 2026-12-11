@@ -1049,6 +1049,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.get("/api/ondemand", dependencies=[Depends(authed)])
     def ondemand_list():
         od = engine.ondemand
+        auto = od.autostop_enabled()
         rows = db.q("""SELECT e.id, e.server_type, e.port, e.status, d.display_name, d.ssh_user FROM endpoints e JOIN devices d ON d.id=e.device_id
                        WHERE d.state='active' AND e.server_type IN ('whisper','tts') ORDER BY d.display_name, e.port""")
         now = time.time()
@@ -1058,9 +1059,17 @@ def create_app(engine, sync: Sync) -> FastAPI:
             lu = od.last_used.get(r["id"])
             out.append({"endpoint_id": r["id"], "device": r["display_name"], "type": r["server_type"], "port": r["port"], "status": r["status"],
                         "ssh": bool(r["ssh_user"]), "enabled": bool(c), "container": (c or {}).get("container", ""),
-                        "idle_min": (c or {}).get("idle_min", 10), "state": od.state.get(r["id"], ""),
-                        "idle_left_s": max(0, int(c["idle_min"] * 60 - (now - lu))) if c and lu and r["status"] == "online" else None})
+                        "idle_min": (c or {}).get("idle_min", 10), "state": od.state.get(r["id"], ""), "autostop": auto,
+                        "idle_left_s": max(0, int(c["idle_min"] * 60 - (now - lu))) if c and lu and r["status"] == "online" and auto else None})
         return out
+
+    @app.put("/api/ondemand/autostop", dependencies=[Depends(authed)])
+    async def ondemand_autostop(body: dict):
+        """The global switch: Melli only stops idle speech containers automatically when it is on."""
+        on = bool(body.get("enabled", True))
+        engine.ondemand.set_autostop(on)
+        log.info(json.dumps({"event": "ondemand_autostop", "enabled": on}))
+        return {"ok": True, "autostop": on}
 
     @app.put("/api/ondemand/{eid}", dependencies=[Depends(authed)])
     async def ondemand_put(eid: int, body: dict):

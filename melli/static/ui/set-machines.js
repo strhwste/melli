@@ -39,6 +39,16 @@ export function OnDemand() {
   if (!list) return html`<div class="dim">Lade …</div>`;
   const val = (r, k) => (edit[r.endpoint_id] || {})[k] ?? r[k];
   const set = (r, k, v) => setEdit({ ...edit, [r.endpoint_id]: { ...(edit[r.endpoint_id] || {}), [k]: v } });
+  const auto = !list.length || list[0].autostop !== false;
+  const setAuto = async (on) => {
+    setBusy('auto');
+    try {
+      await api('/api/ondemand/autostop', { method: 'PUT', body: { enabled: on } });
+      toast(on ? 'Melli schaltet Sprachdienste nach der Ruhezeit ohne Anfrage wieder aus.' : 'Sprachdienste bleiben jetzt an, bis du sie selbst ausschaltest.');
+      load();
+    } catch (e) { errMsg(e); }
+    setBusy(null);
+  };
   const save = async (r, enabled) => {
     setBusy(r.endpoint_id);
     try {
@@ -49,8 +59,11 @@ export function OnDemand() {
     setBusy(null);
   };
   const kind = (t) => (t === 'whisper' ? 'Spracherkennung (Whisper)' : 'Sprachausgabe (TTS)');
-  return html`<div class="stack"><${Section} title="Spracherkennung (STT) und Sprachausgabe (TTS) nur bei Bedarf" sub="Spracherkennung (Speech-to-Text) und Sprachausgabe (Text-to-Speech) brauchen Arbeitsspeicher, auch wenn niemand spricht. Melli kann sie ausgeschaltet lassen und erst starten, wenn eine Anfrage kommt. Die erste Anfrage dauert dann etwas länger (der Dienst muss erst hochfahren). Nach der Ruhezeit ohne Anfrage schaltet Melli ihn wieder aus.">
+  return html`<div class="stack"><${Section} title="Spracherkennung (STT) und Sprachausgabe (TTS) nur bei Bedarf" sub=${'Spracherkennung (Speech-to-Text) und Sprachausgabe (Text-to-Speech) brauchen Arbeitsspeicher, auch wenn niemand spricht. Melli kann sie ausgeschaltet lassen und erst starten, wenn eine Anfrage kommt. Die erste Anfrage dauert dann etwas länger (der Dienst muss erst hochfahren). ' + (auto ? 'Nach der Ruhezeit ohne Anfrage schaltet Melli ihn wieder aus.' : 'Das automatische Ausschalten ist aus: Die Dienste bleiben an, bis du sie selbst ausschaltest.')}>
     ${!list.length ? html`<div class="dim">Kein Sprachdienst im Pool gefunden.</div>` : ''}
+    ${list.length ? html`<div class="crow" style="flex-wrap:wrap;gap:10px;margin-bottom:6px"><div class="sp" style="min-width:200px"><b>Automatisch ausschalten bei Inaktivität</b>
+        <div class="dim" style="font-size:12px">Melli stoppt einen Dienst erst nach der Ruhezeit ohne Anfrage.</div></div>
+      <label class="row" style="gap:6px"><input type="checkbox" checked=${auto} disabled=${busy === 'auto'} onChange=${(e) => setAuto(e.target.checked)}/> <span class="dim">nach Ruhezeit automatisch ausschalten</span></label></div>` : ''}
     ${list.map((r) => html`<div class="crow" key=${r.endpoint_id} style="flex-wrap:wrap;gap:10px"><${Icon} name="power"/>
       <div class="sp" style="min-width:200px"><b>${kind(r.type)}</b> auf ${r.device} <span class="dim">(Port ${r.port})</span>
         <div class="dim" style="font-size:12px">Jetzt: ${r.state && r.state.startsWith('Fehler') ? r.state : (r.state === 'startet' ? 'startet …' : ODSTATE[r.status] || r.status)}${r.enabled && r.idle_left_s != null && r.status === 'online' ? ` · geht in ${Math.ceil(r.idle_left_s / 60)} min aus, wenn keine Anfrage kommt` : ''}</div></div>

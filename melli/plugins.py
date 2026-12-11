@@ -145,12 +145,27 @@ async def _audio_models(c, base, fallback):
     return [Model(fallback, loaded=True)]
 
 
+async def _talkies_is_tts(c, base):
+    """Talkies registers both audio routes on every container; only its /v1/models modality tells them apart. None = not Talkies."""
+    try:
+        r = await c.get(f"{base}/v1/models")
+        if r.status_code != 200:
+            return None
+        data = r.json().get("data", [])
+        mods = [x.get("modality") for x in data if x.get("modality")]
+        return bool(mods) and all(m == "tts" for m in mods)
+    except Exception:
+        return None
+
+
 class Whisper(ServerPlugin):
     type, default_port = "whisper", 8000
 
     async def probe(self, c, base):
         r = await c.get(f"{base}/openapi.json")
-        return r.status_code == 200 and "/v1/audio/transcriptions" in r.json().get("paths", {})
+        if not (r.status_code == 200 and "/v1/audio/transcriptions" in r.json().get("paths", {})):
+            return False
+        return await _talkies_is_tts(c, base) is not True      # a Talkies container with TTS models only is not a whisper server
 
     async def list_models(self, c, base):
         return await _audio_models(c, base, "whisper")
@@ -161,7 +176,9 @@ class Kokoro(ServerPlugin):
 
     async def probe(self, c, base):
         r = await c.get(f"{base}/openapi.json")
-        return r.status_code == 200 and "/v1/audio/speech" in r.json().get("paths", {})
+        if not (r.status_code == 200 and "/v1/audio/speech" in r.json().get("paths", {})):
+            return False
+        return await _talkies_is_tts(c, base) is not False     # a Talkies container with ASR models only is not a tts server
 
     async def list_models(self, c, base):
         return await _audio_models(c, base, "tts")
