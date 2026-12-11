@@ -52,7 +52,7 @@ export function OnDemand() {
   const save = async (r, enabled) => {
     setBusy(r.endpoint_id);
     try {
-      const res = await api('/api/ondemand/' + r.endpoint_id, { method: 'PUT', body: { enabled, container: enabled ? val(r, 'container') : '', idle_min: +val(r, 'idle_min') || 10 } });
+      const res = await api('/api/ondemand/' + r.endpoint_id, { method: 'PUT', body: { enabled, container: enabled ? (val(r, 'container') || r.last_container || '') : '', idle_min: +val(r, 'idle_min') || 10 } });
       toast(enabled ? `Gespeichert: ${res.container} startet bei Bedarf` : res.note || 'Ausgeschaltet');
       setEdit({ ...edit, [r.endpoint_id]: undefined }); load();
     } catch (e) { errMsg(e); }
@@ -70,7 +70,8 @@ export function OnDemand() {
       ${!r.ssh ? html`<span class="dim">braucht SSH-Zugang zum Rechner</span>` : html`
         <label class="row" style="gap:6px"><input type="checkbox" checked=${r.enabled} disabled=${busy === r.endpoint_id} onChange=${(e) => save(r, e.target.checked)}/> nur bei Bedarf</label>
         <label class="row" style="gap:6px">ausschalten nach <input style="width:64px" inputmode="numeric" value=${val(r, 'idle_min')} onInput=${(e) => set(r, 'idle_min', e.target.value)}/> min</label>
-        ${r.enabled ? html`<span class="dim mono" style="font-size:12px">${r.container}</span><button class="btn sm" disabled=${busy === r.endpoint_id} onClick=${() => save(r, true)}><${Icon} name="save" size=${13}/> Speichern</button>` : ''}`}</div>`)}
+        <label class="row" style="gap:6px">Container <input class="mono" style="width:170px" value=${val(r, 'container') || r.last_container || ''} placeholder="über den Port suchen" onInput=${(e) => set(r, 'container', e.target.value)}/></label>
+        ${r.enabled ? html`<button class="btn sm" disabled=${busy === r.endpoint_id} onClick=${() => save(r, true)}><${Icon} name="save" size=${13}/> Speichern</button>` : ''}`}</div>`)}
     <p class="dim" style="margin:10px 0 0">Melli findet den Docker-Container über den Port selbst. Ausschalten der Funktion lässt den Dienst so, wie er gerade ist.</p><//></div>`;
 }
 

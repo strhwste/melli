@@ -191,6 +191,17 @@ class T(unittest.TestCase):
         od.set_autostop(True)
         self.assertTrue(od.due_for_stop(eid, time.time()))   # back on: the due stop fires again
 
+    def test_switching_off_remembers_the_container_name(self):
+        db, e, eid = setup_pool()
+        od = e.ondemand
+        od.configure(eid, "melli-whisper", 10)
+        self.assertEqual(od.last_container(eid), "melli-whisper")
+        od.configure(eid, None)                                      # switch off
+        self.assertEqual(od.ids(), set())                            # no longer managed
+        self.assertEqual(od.last_container(eid), "melli-whisper")    # but the name is remembered
+        od.configure(eid, od.last_container(eid), 10)                # back on with the remembered name
+        self.assertEqual(od.conf(eid)["container"], "melli-whisper")
+
     def test_autostop_switch_survives_a_restart(self):
         db, e, eid = setup_pool()
         e.ondemand.set_autostop(False)

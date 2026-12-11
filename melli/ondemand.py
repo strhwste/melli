@@ -50,19 +50,26 @@ class OnDemand:
         return set(self.all())
 
     def configure(self, eid: int, container: str | None, idle_min=DEFAULT_IDLE_MIN):
-        """container None/empty switches it off (the container is then left as it is)."""
+        """container None/empty switches it off (the container is then left as it is).
+        The name is kept in "last" so the settings can offer it again when it is switched back on."""
         raw = dict(self.e.db.get(KEY, {}) or {})
         if not container:
-            raw.pop(str(eid), None)
+            old = raw.get(str(eid)) or {}
+            raw[str(eid)] = {"container": "", "idle_min": int(old.get("idle_min", DEFAULT_IDLE_MIN)),
+                             "last": old.get("container") or old.get("last") or ""}
         else:
             if not CONTAINER_RE.match(container):
                 raise ValueError("Containername: nur Buchstaben, Ziffern, Punkt, Strich, Unterstrich")
             idle = int(idle_min)
             if not 1 <= idle <= 24 * 60:
                 raise ValueError("Ruhezeit: 1 bis 1440 Minuten")
-            raw[str(eid)] = {"container": container, "idle_min": idle}
+            raw[str(eid)] = {"container": container, "idle_min": idle, "last": container}
             self.last_used.setdefault(int(eid), time.time())
         self.e.db.put(KEY, raw)
+
+    def last_container(self, eid):
+        """Container name this endpoint had the last time it was configured (also when it is switched off)."""
+        return (self.e.db.get(KEY, {}).get(str(eid)) or {}).get("last") or ""
 
     @staticmethod
     def containers_on_port(inspect_out: str, port: int) -> list[str]:
