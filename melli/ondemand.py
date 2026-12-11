@@ -84,10 +84,13 @@ class OnDemand:
 
     # ---------- start ----------
     async def healthy(self, base: str) -> bool:
-        try:
-            return (await self.http.get(base.rstrip("/") + "/health")).status_code == 200
-        except Exception:
-            return False
+        for path in ("/health", "/healthz"):       # Talkies serves its liveness under /healthz
+            try:
+                if (await self.http.get(base.rstrip("/") + path)).status_code == 200:
+                    return True
+            except Exception:
+                pass
+        return False
 
     async def ensure(self, model: str, rid: str = "") -> dict:
         """Called before a speech request goes out. -> {ok, started: [...], waited_s} or {ok: False, error}"""
