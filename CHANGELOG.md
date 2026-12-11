@@ -6,6 +6,11 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+### Speech servers (STT and TTS)
+- Switch in Settings → Geräte → "Automatisch ausschalten bei Inaktivität": with it off, Melli still starts a speech server on demand but never stops it by itself; on (default) it stops it again after the idle time. Covered by tests; measured against the real pool.
+- Fixed: the liveness check only tried `/health`; servers that answer on `/healthz` (Talkies) counted as broken and were stopped right after they started. Both paths are tried now. Measured against a real Talkies container.
+- Fixed: a container that serves both audio routes (Talkies) was registered as STT and TTS server at the same time. The scan now tells them apart by the modality the models report on `/v1/models`. Measured: three containers of the same image are now one STT, one streaming STT and one TTS.
+
 ## [0.1.5] – 2026-12-06
 
 ### Restart
