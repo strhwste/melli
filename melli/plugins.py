@@ -117,6 +117,49 @@ class LlamaCpp(ServerPlugin):
         return r.status_code == 200
 
 
+class XyntetikRunner(ServerPlugin):
+    """Xyntetik Runner (GGUF, CPU/CUDA/Metal). Same default port as llama.cpp, so it is told apart by /health:
+    llama.cpp answers {"status": "ok"}, Runner adds active_requests / requests / rss_bytes (its MANUAL, not yet checked against a live Runner)."""
+    type, default_port = "xyntetik", 8080
+
+    async def probe(self, c, base):
+        r = await c.get(f"{base}/health")
+        if r.status_code != 200:
+            return False
+        j = r.json()
+        return isinstance(j, dict) and any(k in j for k in ("active_requests", "rss_bytes", "peak_rss_bytes"))
+
+    async def health(self, c, base):
+        return (await c.get(f"{base}/health")).status_code == 200
+
+
+class Strata(ServerPlugin):
+    """Strata (github.com/Niko1221/Strata). Default port 47832 in a live check: no /health, /props, /v1/status there (404), but
+    /v1/models says owned_by "strata", status.value "loaded"/"unloaded", context_length. The docs also name :8080 with /health {"loaded": ...} - both are accepted."""
+    type, default_port = "strata", 47832
+
+    async def _models(self, c, base):
+        r = await c.get(f"{base}/v1/models")
+        if r.status_code != 200:
+            return None
+        return r.json().get("data", [])
+
+    async def probe(self, c, base):
+        ms = await self._models(c, base)
+        if ms and any(m.get("owned_by") == "strata" for m in ms):
+            return True
+        r = await c.get(f"{base}/health")                    # docs variant (:8080): "loaded" in /health, which llama.cpp does not have
+        return r.status_code == 200 and isinstance(r.json(), dict) and isinstance(r.json().get("loaded"), bool)
+
+    async def list_models(self, c, base):
+        out = []
+        for m in await self._models(c, base) or []:
+            v = (m.get("status") or {}).get("value")
+            ctx = m.get("context_length") or (m.get("meta") or {}).get("n_ctx")
+            out.append(Model(m["id"], loaded=v != "unloaded", context_length=ctx, loaded_context=ctx if v != "unloaded" else None))
+        return out
+
+
 class VLLM(ServerPlugin):
     type, default_port = "vllm", 8000
 
@@ -208,8 +251,8 @@ class ComfyUI(ServerPlugin):
 
 
 # order matters: specific before generic
-PLUGINS: list[ServerPlugin] = [Ollama(), LMStudio(), VLLM(), LlamaCpp(), ComfyUI(), Whisper(), Kokoro(), OpenAICompat()]
-DEFAULT_PORTS = {1234: "lmstudio", 11434: "ollama", 8080: "llamacpp", 8000: "vllm", 8880: "tts", 8188: "comfyui", 7997: "openai", 8001: "whisper"}
+PLUGINS: list[ServerPlugin] = [Ollama(), LMStudio(), VLLM(), XyntetikRunner(), Strata(), LlamaCpp(), ComfyUI(), Whisper(), Kokoro(), OpenAICompat()]
+DEFAULT_PORTS = {1234: "lmstudio", 11434: "ollama", 8080: "llamacpp", 47832: "strata", 8000: "vllm", 8880: "tts", 8188: "comfyui", 7997: "openai", 8001: "whisper"}
 
 
 def by_type(t: str) -> ServerPlugin:

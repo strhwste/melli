@@ -6,6 +6,14 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+## [0.1.7] – 2026-12-15
+
+### More inference engines (issue 24)
+- New server type **Strata**: recognised by `owned_by: "strata"` on `/v1/models` (the network port of Strata, 47832 by default, serves only the model API and answers 404 on `/health`); the docs variant with `"loaded"` in `/health` on :8080 is accepted too. Model list, loaded state and context length come from `/v1/models`. Measured against a real Strata (Qwen4-35B-A3B).
+- New server type **Xyntetik Runner**: shares port 8080 with llama.cpp, told apart by the extra fields (`active_requests`, `rss_bytes`) in `/health`. Covered by tests from the manual only, not measured.
+- Load and unload for Strata (`POST /load`, `/unload`) and unload for Xyntetik Runner are wired into the model control; not yet tried against a real server.
+- Strata and Xyntetik Runner send their own speed (`timings`) with every answer; Melli still computes tokens per second itself.
+
 ### Hermes
 - The Hermes container runs on a derived image with a VNC + XFCE desktop baked in (TigerVNC, xfce4-panel, xfwm4, xfdesktop4, xfce4-terminal, D-Bus and X11 tools, fonts). Melli recreates the Hermes container on every start and update, so packages installed inside it were lost every time; the desktop stack is now built into the image and survives starts, updates, and reboots. The package list lives in `melli/hermes.py` (`DESKTOP_PKGS`). Measured: the packages are still present after a recreate via the update flow.
 

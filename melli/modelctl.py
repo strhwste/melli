@@ -35,6 +35,8 @@ async def load(c: httpx.AsyncClient, server_type: str, base: str, model: str, co
         r = await c.post(base + "/api/v1/models/load", json=body, timeout=SLOW)
     elif server_type == "ollama":
         r = await c.post(base + "/api/generate", json={"model": model, "prompt": "", "keep_alive": -1, **({"options": {"num_ctx": int(context)}} if context else {})}, timeout=SLOW)
+    elif server_type == "strata":                  # one model per server; POST /load loads ahead of a request (needs Content-Type: application/json)
+        r = await c.post(base + "/load", json={}, timeout=SLOW)
     else:
         raise ValueError(f"{server_type}: Laden wird für diesen Servertyp nicht unterstützt")
     if r.status_code >= 300:
@@ -54,6 +56,11 @@ async def unload(c: httpx.AsyncClient, server_type: str, base: str, model: str) 
         return len(ids)
     if server_type == "ollama":
         r = await c.post(base + "/api/generate", json={"model": model, "keep_alive": 0}, timeout=60.0)
+        if r.status_code >= 300:
+            raise RuntimeError(_msg(r))
+        return 1
+    if server_type in ("strata", "xyntetik"):      # POST /unload hands the VRAM back (409 while a request runs)
+        r = await c.post(base + "/unload", json={}, timeout=60.0)
         if r.status_code >= 300:
             raise RuntimeError(_msg(r))
         return 1
