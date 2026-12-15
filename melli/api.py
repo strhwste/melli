@@ -307,18 +307,26 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.get("/api/aliases", dependencies=[Depends(authed)])
     def get_aliases():
-        return [{**a, "models": json.loads(a["models"])} for a in db.q("SELECT * FROM aliases ORDER BY name")]
+        return [{**a, "models": json.loads(a["models"]), "always_local": bool(a.get("always_local"))} for a in db.q("SELECT * FROM aliases ORDER BY name")]
 
     @app.put("/api/aliases", dependencies=[Depends(authed)])
     def put_aliases(body: list[dict]):
         names = set()
-        for a in body:
+        locked = {a["name"] for a in db.q("SELECT name FROM aliases WHERE always_local=1")}
+        for a in body:                                  # check everything first: a refusal must not leave half a list behind
             n = str(a.get("name", "")).strip()
             if not n or "/" in n and False:
                 raise HTTPException(400, "alias needs a name")
             names.add(n)
             if a.get("strategy", "schnell") not in ("schnell", "sparsam", "qualitaet", "fest", "last", "auto"):
                 raise HTTPException(400, "unknown strategy")
+            if "always_local" in a and bool(a["always_local"]) != (n in locked):   # F22.2: only the preset sets or clears it
+                raise HTTPException(403, f"„{n}“: „immer lokal“ legt nur die Vorlage fest, in der Oberfläche lässt es sich nicht ändern.")
+        gone = sorted(locked - names)
+        if gone:
+            raise HTTPException(403, f"„{gone[0]}“ ist von der Vorlage als „immer lokal“ festgelegt und lässt sich nicht löschen oder umbenennen.")
+        for a in body:
+            n = str(a.get("name", "")).strip()
             db.x("INSERT INTO aliases(name,models,strategy,external_rule) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET models=excluded.models, strategy=excluded.strategy, external_rule=excluded.external_rule",
                  (n, json.dumps(a.get("models", [])), a.get("strategy", "schnell"), a.get("external_rule", "lokal")))
         for a in db.q("SELECT name FROM aliases"):
@@ -328,19 +336,27 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
+    from . import preset
     SETTABLE = {"auto_opts", "tool_filter", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "decision_keep", "privacy", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
         from . import calllog
         out = {k: engine.s(k) for k in sorted(SETTABLE)} | {"endpoint_url": cfg.get("endpoint_url") or ""}
+        out |= {"locked_settings": sorted(preset.locked(db)), "preset_warnings": db.get(preset.WARNINGS, []) or []}   # F22.1, F22.4
         if not out.get("app_patterns"):
             out["app_patterns"] = calllog.DEFAULT_APP_PATTERNS          # show the defaults so they can be read and edited
         return out
 
     @app.put("/api/settings", dependencies=[Depends(authed)])
     def put_settings(body: dict):
+        locked = preset.locked(db)
+        for k, v in body.items():                       # F22.1: the UI saves fields in bundles, so an unchanged locked value passes
+            if k in locked and v != engine.s(k):
+                raise HTTPException(403, f"Die Einstellung „{k}“ ist von der Vorlage festgelegt und lässt sich hier nicht ändern.")
         for k, v in body.items():
+            if k in locked:
+                continue
             if k not in SETTABLE:
                 raise HTTPException(400, f"unknown setting {k}")
             db.put(k, v)
