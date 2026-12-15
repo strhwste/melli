@@ -37,6 +37,30 @@ class T(unittest.TestCase):
         self.assertEqual(fp.server_type, "ollama")
         self.assertEqual({m.id: m.loaded for m in fp.models}, {"llama3:8b": True, "qwen:7b": False})
 
+    def test_fingerprint_xyntetik_vs_llamacpp(self):
+        models = {"/v1/models": {"data": [{"id": "qwen4-35b-a3b"}]}}
+        xy = fake_server({**models, "/health": {"status": "ok", "active_requests": 0, "requests": [], "rss_bytes": 123}, "/props": {}})
+        lc = fake_server({**models, "/health": {"status": "ok"}, "/props": {"x": 1}})
+        a = asyncio.run(plugins.fingerprint(self.e.http, "127.0.0.1", xy.server_address[1]))
+        b = asyncio.run(plugins.fingerprint(self.e.http, "127.0.0.1", lc.server_address[1]))
+        xy.shutdown(); lc.shutdown()
+        self.assertEqual(a.server_type, "xyntetik")
+        self.assertEqual(b.server_type, "llamacpp")
+
+    def test_fingerprint_strata(self):
+        def mk(state):   # recorded from a live Strata (shortened): /v1/models only, everything else 404
+            return fake_server({"/v1/models": {"object": "list", "data": [{"id": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "owned_by": "strata", "status": {"value": state},
+                                "context_length": 131072, "meta": {"n_ctx": 131072}}]}})
+        up, sleeping = mk("loaded"), mk("unloaded")
+        a = asyncio.run(plugins.fingerprint(self.e.http, "127.0.0.1", up.server_address[1]))
+        b = asyncio.run(plugins.fingerprint(self.e.http, "127.0.0.1", sleeping.server_address[1]))
+        docs = fake_server({"/v1/models": {"data": [{"id": "x"}]}, "/health": {"status": "ok", "loaded": True}, "/props": {"x": 1}})
+        c = asyncio.run(plugins.fingerprint(self.e.http, "127.0.0.1", docs.server_address[1]))
+        up.shutdown(); sleeping.shutdown(); docs.shutdown()
+        self.assertEqual((a.server_type, a.models[0].loaded, a.models[0].context_length), ("strata", True, 131072))
+        self.assertEqual((b.server_type, b.models[0].loaded), ("strata", False))
+        self.assertEqual(c.server_type, "strata")
+
     def test_fingerprint_lmstudio(self):
         srv = fake_server(LMS)
         fp = asyncio.run(plugins.fingerprint(self.e.http, "127.0.0.1", srv.server_address[1]))
