@@ -400,11 +400,12 @@ class Engine:
                                                     "loaded": bool(r["loaded"]), "paused": r["state"] == "paused", "server": r["server_type"]})
         return [{"model": k, "devices": v} for k, v in sorted(m.items())]
 
-    def route_check(self, model, need=None):
+    def route_check(self, model, need=None, legacy=False):
         """Used by the LiteLLM pre-call hook (F4.4/F5.2/F21/F22). `need` = estimated PROMPT tokens (without the answer length).
         -> dict(online, offline, wake, have, context_short, always_local, ...)
         have: the largest effective context among the online deployments (F21.4: unknown = 8000). The hook clamps the answer length
-        to it and then only sends to deployments that hold prompt + clamped answer, so the request lands where it fits best."""
+        to it and then only sends to deployments that hold prompt + clamped answer, so the request lands where it fits best.
+        legacy: an older hook (before F21, still running until LiteLLM restarts) sends need = prompt + max_tokens; judge that sum as before."""
         from . import tokens
         base = model[6:] if isinstance(model, str) and model.startswith("local/") else model     # twins: same devices as the plain name
         sel = """SELECT d.id did, d.display_name name, d.mac, d.auto_wake, d.wol_enabled, d.ha_switch_entity, d.wake_via, d.state, d.usage_state, e.status,
@@ -432,7 +433,7 @@ class Engine:
             have = max(effs)
             if need:
                 mx = max((r["context_length"] or 0) for r in online_rows) or None
-                if not tokens.fits(int(need), have):
+                if (int(need) > have) if legacy else not tokens.fits(int(need), have):
                     ctx = {"need": int(need), "have": int(have), "min_out": tokens.MIN_OUT, "model_max": mx,
                            "reload_possible": bool(mx and tokens.fits(int(need), mx))}
         remote = any(base in ((p.get("grant_in") or {}).get("models", [])) for p in (self.db.get("stinson_partners", {}) or {}).values() if p.get("state") == "active")

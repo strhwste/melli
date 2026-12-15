@@ -41,6 +41,7 @@ services:
       MELLI_PORT: "8770"
       MELLI_SUBNET: "${MELLI_SUBNET}"
       MELLI_ENDPOINT_URL: "${MELLI_ENDPOINT_URL}"
+      MELLI_SSH: "${MELLI_SSH:-on}"                # F22.7: off = no terminal, setup, agent install or Ansible
       MELLI_PRESET: "${MELLI_PRESET:-}"            # F22.1: organisation preset, default /data/preset.yaml
       MELLI_KEY_LOKAL: "${MELLI_KEY_LOKAL:-}"      # key values for the preset's keys (docs/preset.example.yaml)
       MELLI_KEY_STANDARD: "${MELLI_KEY_STANDARD:-}"

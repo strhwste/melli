@@ -657,8 +657,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     # ---- internal endpoints for the LiteLLM hook (F4.4, F5.2) ----
     @app.get("/internal/route-check", dependencies=[Depends(internal)])
-    def route_check(model: str, need: int | None = None):
-        r = engine.route_check(model, need)
+    def route_check(model: str, need: int | None = None, v: int | None = None):
+        r = engine.route_check(model, need, legacy=not v)          # v=2: hook from F21 on (need = prompt only)
         r["wake"] = [{"id": w["did"], "name": w["name"]} for w in r["wake"]]
         return r
 

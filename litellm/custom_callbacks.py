@@ -339,6 +339,7 @@ def pin_local(data):
     return data
 
 
+DECIDE_TIMEOUT_S = 60.0        # `auto` may load the decision model first; slow is fine, only "unreachable" ends the request early
 CP_RETRY_S = 3.0               # F22.6: how long the hook keeps trying to reach control before it refuses the request
 CP_DOWN = "Melli: Steuerung nicht erreichbar, die Anfrage ist zur Sicherheit gesperrt. Bitte gleich noch einmal versuchen."
 
@@ -354,8 +355,8 @@ async def cp_call(method, path, body=None, params=None, timeout=5.0):
             async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=1.0)) as c:
                 r = await c.request(method, CP + path, params=params, headers=hdr,
                                     content=json.dumps(body, default=str) if body is not None else None)
-            if r.status_code >= 500:
-                raise httpx.TransportError(f"HTTP {r.status_code}")
+            if r.status_code in (502, 503, 504):        # control restarting behind a proxy: same as unreachable
+                raise httpx.ConnectError(f"HTTP {r.status_code}")
             if r.status_code != 200:
                 why = f"HTTP {r.status_code}"
                 break
@@ -364,7 +365,10 @@ async def cp_call(method, path, body=None, params=None, timeout=5.0):
                 return d
             why = "keine gültige Antwort"
             break
-        except httpx.TransportError as ex:            # connect refused/timeout, read timeout, 5xx: control restarting or gone
+        except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as ex:   # control is up but slow (decision model loading): do not retry, refuse once the time is up
+            print(f"[melli-hook] control too slow ({path}): {type(ex).__name__} -> 503", flush=True)
+            raise HTTPException(status_code=503, detail=CP_DOWN)
+        except httpx.TransportError as ex:            # connect refused, connection reset: control restarting or gone
             why = f"{type(ex).__name__}: {ex}"
             if _time.monotonic() - t0 + 0.3 >= CP_RETRY_S:
                 print(f"[melli-hook] control unreachable ({path}): {why} -> 503", flush=True)
@@ -378,7 +382,7 @@ async def cp_call(method, path, body=None, params=None, timeout=5.0):
 
 
 async def route_check(model, need=None):
-    params = {"model": model}
+    params = {"model": model, "v": 2}                  # v=2: need is the prompt alone (F21); without it control assumes an older hook
     if need:
         params["need"] = int(need)
     return await cp_call("GET", "/internal/route-check", params=params)
@@ -765,7 +769,7 @@ class MelliHandler(CustomLogger):
         local = pinned or local_key(meta, hops)
         md = data["metadata"]
         if base == "auto" and call_type in CHAT_CALLS:
-            d = await cp_call("POST", "/internal/decide", body={**{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}, "local_only": local, "prompt_tokens": prompt})
+            d = await cp_call("POST", "/internal/decide", timeout=DECIDE_TIMEOUT_S, body={**{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}, "local_only": local, "prompt_tokens": prompt})
             if not d.get("model"):
                 raise HTTPException(status_code=503, detail="auto: kein Modell im Pool verfügbar.")
             data["model"] = base = d["model"]
@@ -779,7 +783,7 @@ class MelliHandler(CustomLogger):
         local = must_stay_local(meta, hops, r, local)
         apply_limits(data, r)
         if r.get("alias_strategy") == "auto" and call_type in CHAT_CALLS:
-            dd = await cp_call("POST", "/internal/decide", body={"alias": base, "local_only": local, "prompt_tokens": prompt, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}})
+            dd = await cp_call("POST", "/internal/decide", timeout=DECIDE_TIMEOUT_S, body={"alias": base, "local_only": local, "prompt_tokens": prompt, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}})
             if dd.get("model"):
                 md.update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=base, melli_loading=bool(dd.get("loading")))
                 data["model"] = dd["model"]

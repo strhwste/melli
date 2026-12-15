@@ -13,7 +13,7 @@ On first start Melli reads a preset (`MELLI_PRESET`, default `data/preset.yaml`;
 | `settings` | Initial values for settings (the same keys as in *Einstellungen*). |
 | `locked_settings` | Settings that are restored on **every** start and that the console refuses to change (HTTP 403). Use this for rules that must hold, e.g. SSH off. |
 | `aliases` | Named entry points (e.g. `chat`, `embed`, `stt`) with their member models and strategy. An alias may carry `always_local: true` (see below). Aliases work for chat, embeddings, speech-to-text and text-to-speech alike. |
-| `keys` | API keys to create, each with a name and properties such as `local_only`. The key **value** is never in the file: the preset names an environment variable (e.g. `env: MELLI_KEY_GATEWAY`) and Melli reads the value from there. If the variable is missing, the key is not created and the console shows a notice. |
+| `keys` | API keys to create, each with a name and properties such as `local_only`. The key **value** is never in the file: the preset names an environment variable (e.g. `env: MELLI_KEY_LOKAL`) and Melli reads the value from there. If the variable is missing, the key is not created and the console shows a notice. `docker-compose.yml` passes `MELLI_KEY_LOKAL` and `MELLI_KEY_STANDARD` into the container; a preset that uses other variable names needs its own lines there. |
 
 Keep the preset in your own deployment repository, next to the `.env` that holds the key values.
 
@@ -76,7 +76,7 @@ The answer contains no request contents, no addresses and no machine names.
 
 ## Network
 
-- **Do not forward ports to the internet.** Expose only the API port `:4000` (LiteLLM) to the network your gateway or programs run in. The console (`:8770`) can control your machines; keep it on the LAN or a VPN.
+- **Do not forward ports to the internet.** Expose only the API port `:4000` (LiteLLM) to the network your gateway or programs run in. The console (`:8770`) can control your machines; keep it on the LAN or a VPN. If the gateway needs `/api/status`, put a reverse proxy in front of `:8770` that lets only that path through.
 - **macOS with Colima:** the Colima VM needs its own address in the LAN (`colima start --network-address`). Without it, Melli inside the VM cannot see the local network and ARP discovery finds no machines.
 
 ## What is stored

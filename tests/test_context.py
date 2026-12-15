@@ -104,6 +104,13 @@ class RouteCheck(unittest.TestCase):
         cs = e.route_check("qwen", 99000)["context_short"]
         self.assertEqual((cs["need"], cs["have"], cs["reload_possible"]), (99000, 99584, True))
 
+    def test_old_hook_until_litellm_restart_keeps_old_meaning(self):
+        """deploy order: control is updated by cron, the hook only after a LiteLLM restart. An old hook sends need = prompt + max_tokens."""
+        e, db = engine()
+        offer(e, db, "pc", "qwen", lctx=99584, ctx=262144)
+        self.assertIsNone(e.route_check("qwen", 99000, legacy=True)["context_short"])          # sum fits: no new 1024 + reserve on top
+        self.assertIsNotNone(e.route_check("qwen", 99700, legacy=True)["context_short"])
+
     def test_alias_rows_carry_context_and_always_local(self):
         e, db = engine()
         offer(e, db, "pc", "qwen", lctx=16384)
@@ -279,6 +286,25 @@ class Hook22(unittest.TestCase):
         with self.assertRaises(HTTPException) as cm:                                     # auto decision unreachable: no free pass either
             asyncio.run(m.MelliHandler().async_pre_call_hook(Key(), None, {"model": "auto", "messages": []}, "acompletion"))
         self.assertEqual(cm.exception.status_code, 503)
+
+    def test_hook_marks_new_need_and_internal_route_honours_it(self):
+        m, fc, out = self.run_hook({"/internal/route-check": RC}, {"model": "qwen", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertTrue(any(p == "/internal/route-check" and "v=2" in full for p, full, _ in fc.seen), fc.seen)
+
+    def test_slow_control_is_not_retried_and_refused(self):
+        from fastapi import HTTPException
+        import time as _t
+        m = hook(); m.CP_RETRY_S = 5.0
+        fc = FakeControl({"/internal/route-check": lambda path, body: (_t.sleep(1.5), RC)[1]}); m.CP = fc.url
+        try:
+            t0 = _t.monotonic()
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(m.cp_call("GET", "/internal/route-check", params={"model": "x"}, timeout=0.5))
+            self.assertEqual(cm.exception.status_code, 503)
+            self.assertLess(_t.monotonic() - t0, 1.4)                                         # one try, no retry loop on a read timeout
+            self.assertEqual(len(fc.seen), 1)
+        finally:
+            fc.close()
 
     def test_bug_in_hook_fails_closed(self):
         from fastapi import HTTPException
