@@ -235,16 +235,19 @@ class Engine:
                 self.changed()
 
     def store_models(self, eid, models):
+        def _vis(m):
+            v = getattr(m, "vision", None)
+            return None if v is None else int(v)
         old = {o["model_id"]: o for o in self.db.q("SELECT * FROM offers WHERE endpoint_id=?", (eid,))}
         seen = set()
         for m in models:
             seen.add(m.id)
             if m.id in old:
-                self.db.x("UPDATE offers SET loaded=?, context_length=?, loaded_context=?, size_bytes=?, kind=? WHERE endpoint_id=? AND model_id=?",
-                          (int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, getattr(m, "kind", ""), eid, m.id))
+                self.db.x("UPDATE offers SET loaded=?, context_length=?, loaded_context=?, size_bytes=?, kind=?, vision=? WHERE endpoint_id=? AND model_id=?",
+                          (int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, getattr(m, "kind", ""), _vis(m), eid, m.id))
             else:
-                self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context,size_bytes,kind) VALUES(?,?,?,?,?,?,?)",
-                          (eid, m.id, int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, getattr(m, "kind", "")))
+                self.db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,loaded_context,size_bytes,kind,vision) VALUES(?,?,?,?,?,?,?,?)",
+                          (eid, m.id, int(m.loaded), m.context_length, m.loaded_context, m.size_bytes, getattr(m, "kind", ""), _vis(m)))
         for mid in set(old) - seen:
             self.db.x("DELETE FROM offers WHERE endpoint_id=? AND model_id=?", (eid, mid))
 

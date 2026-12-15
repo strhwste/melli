@@ -11,6 +11,7 @@ class Model:
     loaded_context: int | None = None
     size_bytes: int | None = None
     kind: str = ""                 # "decision" for LM Studio decision models (/v1/systemone): they cannot chat
+    vision: bool | None = None     # reads images? None = the server does not say (Ollama /api/tags), never guessed
 
 
 @dataclass
@@ -77,7 +78,8 @@ class LMStudio(ServerPlugin):
         for m in r.json().get("data", []):
             out.append(Model(m["id"], loaded=m.get("state") == "loaded", size_bytes=real.get(m["id"]) or estimate_size(m["id"], m.get("quantization")),
                              context_length=m.get("max_context_length"),
-                             loaded_context=m.get("loaded_context_length"), kind=lms_kind(m.get("type"))))
+                             loaded_context=m.get("loaded_context_length"), kind=lms_kind(m.get("type")),
+                             vision=True if str(m.get("type") or "").lower() == "vlm" else (False if m.get("type") else None)))
         return out
 
 
@@ -156,7 +158,9 @@ class Strata(ServerPlugin):
         for m in await self._models(c, base) or []:
             v = (m.get("status") or {}).get("value")
             ctx = m.get("context_length") or (m.get("meta") or {}).get("n_ctx")
-            out.append(Model(m["id"], loaded=v != "unloaded", context_length=ctx, loaded_context=ctx if v != "unloaded" else None))
+            mods = (m.get("architecture") or {}).get("input_modalities")          # live: ["text", "image"] on a vision model
+            out.append(Model(m["id"], loaded=v != "unloaded", context_length=ctx, loaded_context=ctx if v != "unloaded" else None,
+                             vision=("image" in mods) if isinstance(mods, list) else None))
         return out
 
 

@@ -6,6 +6,12 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+## [0.1.8] – 2026-12-15
+
+### `auto` and images
+- Melli now reads whether a model understands images: Strata reports it in `/v1/models` (`architecture.input_modalities` contains `image`, measured against two real Strata servers), LM Studio models of type `vlm` count too; Ollama does not say, so it stays "unknown". Stored per offer (`offers.vision`, NULL = unknown).
+- A request with an image part now goes only to models that read images in `auto`; if none is known, models with unknown ability come next, and if there are none either the choice stays as it was and the reason says a text model may drop the image. Covered by tests; a dry run against a copy of the live database picked a Strata model. A real image request through :4000 is not measured yet.
+
 ## [0.1.7] – 2026-12-15
 
 ### More inference engines (issue 24)
