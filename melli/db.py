@@ -53,10 +53,16 @@ class DB:
         ccols = {r[1] for r in self.c.execute("PRAGMA table_info(calls)")}
         if ccols and "why" not in ccols:
             self.c.execute("ALTER TABLE calls ADD COLUMN why TEXT DEFAULT ''")
+        acols = {r[1] for r in self.c.execute("PRAGMA table_info(aliases)")}
+        if "always_local" not in acols:             # F22.2: requests to this alias never leave the own network
+            self.c.execute("ALTER TABLE aliases ADD COLUMN always_local INTEGER DEFAULT 0")
         dcols = {r[1] for r in self.c.execute("PRAGMA table_info(devices)")}
         for col, typ in (("hardware", "TEXT DEFAULT ''"), ("watts_idle", "REAL"), ("watts_load", "REAL"), ("ha_switch_entity", "TEXT DEFAULT ''"), ("wake_via", "TEXT DEFAULT 'wol'"), ("mem_gb", "REAL")):
             if col not in dcols:
                 self.c.execute(f"ALTER TABLE devices ADD COLUMN {col} {typ}")
+        acols = {r[1] for r in self.c.execute("PRAGMA table_info(aliases)")}
+        if "always_local" not in acols:
+            self.c.execute("ALTER TABLE aliases ADD COLUMN always_local INTEGER DEFAULT 0")
         self.c.commit()
 
     def q(self, sql, args=()):

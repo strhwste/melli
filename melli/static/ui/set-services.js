@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
+import { html, Icon, api, toast, copy, shortModel, fmtTime, useSsh } from './core.js';
 import { nf, Field, Section, errMsg, useLoad } from './set-common.js';
 import { Skills } from './skills.js';
 
@@ -45,6 +45,7 @@ export function McpServers() {
   const [presets] = useLoad(() => api('/api/mcp/presets'));
   const [cat, loadCat] = useLoad(() => api('/api/mcp/catalog'));
   const [host, setHost] = useState(''), [starting, setStarting] = useState('');
+  const sshOn = useSsh();
   const [online, setOnline] = useState(false), [q, setQ] = useState(''), [res, setRes] = useState(null), [searching, setSearching] = useState(false), [vals, setVals] = useState({});
   const blank = { name: '', url: '', transport: 'http', token: '' };
   const [f, setF] = useState(blank), [open, setOpen] = useState(null), [busy, setBusy] = useState(false);
@@ -92,9 +93,9 @@ export function McpServers() {
         <button class="btn sm" onClick=${() => setOpen(open === sv.id ? null : sv.id)}>${sv.tools.length} Werkzeuge</button>${sv.name === 'melli' ? html`<span class="dim" style="font-size:12.5px">Schalter oben</span>` : html`<button class="btn sm danger" onClick=${() => del(sv)}>Entfernen</button>`}</div>
         ${open === sv.id ? html`<ul style="margin:8px 0 0;padding-left:18px">${sv.tools.map((t) => html`<li key=${t.name}><span class="mono">${t.name}</span> <span class="dim">${t.description}</span></li>`)}${!sv.tools.length ? html`<li class="dim">Keine Werkzeuge gelesen${sv.status === 'unhealthy' ? ': Server nicht erreichbar oder Schlüssel falsch' : ''}.</li>` : ''}</ul>` : ''}</div>`)}<//>
     <${Section} title="Fertige Werkzeuge zum Starten" sub="Melli startet sie für dich in einem kleinen Container auf einer Maschine mit Docker und trägt sie hier ein. Beim Entfernen wird der Container wieder gelöscht.">
-      ${cat && !cat.hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → Netz & Suche → SSH einrichten).</div>` : html`<div class="row" style="gap:8px;margin-bottom:8px"><span class="dim">Starten auf</span><select value=${host} onChange=${(e) => setHost(e.target.value)}>${(cat?.hosts || []).map((h) => html`<option value=${h.id} key=${h.id}>${h.name}${h.pool_host ? ' (Pool-Rechner, empfohlen)' : ''}</option>`)}</select><span class="dim" style="font-size:12.5px">braucht Docker und SSH</span></div>`}
+      ${!sshOn ? html`<div class="dim">SSH ist abgeschaltet (Einstellung bzw. MELLI_SSH=off). Melli kann dann keine Container auf Maschinen starten.</div>` : cat && !cat.hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → Netz & Suche → SSH einrichten).</div>` : html`<div class="row" style="gap:8px;margin-bottom:8px"><span class="dim">Starten auf</span><select value=${host} onChange=${(e) => setHost(e.target.value)}>${(cat?.hosts || []).map((h) => html`<option value=${h.id} key=${h.id}>${h.name}${h.pool_host ? ' (Pool-Rechner, empfohlen)' : ''}</option>`)}</select><span class="dim" style="font-size:12.5px">braucht Docker und SSH</span></div>`}
       ${(cat?.entries || []).map((c) => html`<div class="row" style="gap:10px;padding:8px 0;border-top:1px solid var(--line);flex-wrap:wrap" key=${c.key}><div class="sp" style="min-width:0"><b>${c.name}</b><div class="dim" style="font-size:13px">${c.text}</div></div>
-        ${c.running ? html`<span class="pill ok">läuft</span>` : html`<button class="btn sm" disabled=${!!starting || !cat.hosts.length} onClick=${() => launch(c.key)}>${starting === c.key ? 'Startet …' : 'Starten'}</button>`}</div>`)}
+        ${c.running ? html`<span class="pill ok">läuft</span>` : !sshOn ? '' : html`<button class="btn sm" disabled=${!!starting || !cat.hosts.length} onClick=${() => launch(c.key)}>${starting === c.key ? 'Startet …' : 'Starten'}</button>`}</div>`)}
       ${(cat?.ideas || []).length ? html`<details style="margin-top:10px"><summary class="dim" style="cursor:pointer">Weitere Ideen</summary>${cat.ideas.map((i) => html`<p style="margin:8px 0" key=${i.name}><b>${i.name}</b> <span class="dim">${i.text}</span></p>`)}</details>` : ''}<//>
     <${Section} title="Im MCP-Verzeichnis suchen" sub="Das offizielle Verzeichnis (registry.modelcontextprotocol.io) kennt tausende Server. Standardmäßig zeigt Melli nur Server, die bei dir laufen: npm- und Python-Pakete startet Melli in einem Container auf der oben gewählten Maschine. Nur die Suche selbst fragt das Verzeichnis im Internet ab.">
       <div class="row" style="gap:8px"><input class="sp" placeholder="z. B. memory, github, calendar" value=${q} onInput=${(e) => setQ(e.target.value)} onKeyDown=${(e) => e.key === 'Enter' && search()}/><button class="btn" disabled=${searching} onClick=${() => search()}>${searching ? 'Suche …' : 'Suchen'}</button></div>
@@ -106,7 +107,7 @@ export function McpServers() {
           <button class="btn sm" disabled=${starting === sv.id} onClick=${() => install(sv, 'remote', null, rm)}>${starting === sv.id ? '…' : 'Hinzufügen'}</button></div>`)}
         ${!sv.remotes.length ? sv.packages.slice(0, 1).map((pk) => html`<div key=${pk.identifier}><div class="dim" style="font-size:12.5px">${pk.kind === 'npm' ? 'npm-Paket' : 'Python-Paket'} <span class="mono">${pk.identifier}</span></div>
           ${pk.env.map((e) => html`<input type=${e.secret ? 'password' : 'text'} autocomplete="off" placeholder=${e.name + (e.required ? ' (nötig)' : '')} title=${e.description} value=${vals[sv.id + e.name] ?? e.default ?? ''} onInput=${(ev) => setVals({ ...vals, [sv.id + e.name]: ev.target.value })} style="margin:4px 6px 4px 0"/>`)}
-          <button class="btn sm" disabled=${starting === sv.id || !cat?.hosts?.length} onClick=${() => install(sv, 'package', pk)}>${starting === sv.id ? 'Startet …' : 'Starten'}</button></div>`) : ''}
+          <button class="btn sm" disabled=${starting === sv.id || !cat?.hosts?.length || !sshOn} onClick=${() => install(sv, 'package', pk)}>${starting === sv.id ? 'Startet …' : 'Starten'}</button></div>`) : ''}
         ${!sv.remotes.length && !sv.packages.length ? html`<div class="dim" style="font-size:12.5px">Lässt sich nicht automatisch installieren (zum Beispiel ein Docker-Image). Adresse oder Anleitung: ${sv.website || 'siehe Verzeichnis'}</div>` : ''}</div>`)}
       ${res?.next ? html`<div style="margin-top:10px"><button class="btn sm" disabled=${searching} onClick=${() => search(res.next)}>Mehr laden</button></div>` : ''}<//>
     <${Section} title="Server hinzufügen">
@@ -125,6 +126,7 @@ export function Hermes() {
   const [h, load] = useLoad(() => api('/api/hermes'));
   const [cat] = useLoad(() => api('/api/mcp/catalog'));
   const [host, setHost] = useState(''), [user, setUser] = useState('severin'), [pw, setPw] = useState(''), [busy, setBusy] = useState('');
+  const sshOn = useSsh();
   const hosts = cat?.hosts || [];
   const run = async (what, fn) => { setBusy(what); try { const r = await fn(); if (r?.note) toast(r.note); load(); setTimeout(load, 20000); } catch (e) { errMsg(e); } setBusy(''); };
   const start = () => run('start', () => api('/api/hermes/start', { method: 'POST', body: { device_id: +(host || hosts[0]?.id), username: user, password: pw } }).then((r) => { setPw(''); return r; }));
@@ -136,7 +138,7 @@ export function Hermes() {
   const state = { running: html`<span class="pill ok">läuft</span>`, exited: html`<span class="pill">gestoppt</span>`, restarting: html`<span class="pill bad">startet immer wieder neu</span>`, missing: html`<span class="pill bad">Container fehlt</span>` }[h?.state] || html`<span class="pill">unbekannt</span>`;
   if (!h) return html`<div class="dim">Lädt …</div>`;
   if (!h.set_up) return html`<div class="stack"><${Section} title="Hermes auf dem Pool-Rechner" sub="Hermes ist ein KI-Assistent mit Gedächtnis. Melli startet ihn einmal zentral. Er denkt mit deinen eigenen Modellen (Melli-Pool) und bekommt alle Werkzeuge aus „Werkzeuge (MCP)“. Von jedem Gerät öffnest du ihn danach einfach im Browser.">
-      ${!hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → Netz & Suche → SSH einrichten).</div>` : html`
+      ${!sshOn ? html`<div class="dim">SSH ist abgeschaltet (Einstellung bzw. MELLI_SSH=off). Melli kann Hermes dann nicht starten.</div>` : !hosts.length ? html`<div class="dim">Dafür braucht eine Maschine SSH-Zugang (Einstellungen → Netz & Suche → SSH einrichten).</div>` : html`
       <div class="fgrid"><${Field} label="Läuft auf" hint="braucht Docker"><select value=${host} onChange=${(e) => setHost(e.target.value)}>${hosts.map((x) => html`<option value=${x.id} key=${x.id}>${x.name}${x.pool_host ? ' (Pool-Rechner, empfohlen)' : ''}</option>`)}</select><//>
         <${Field} label="Benutzername für Hermes" hint="damit meldest du dich im Browser an"><input value=${user} autocomplete="off" onInput=${(e) => setUser(e.target.value)}/><//>
         <${Field} label="Passwort für Hermes" hint="mindestens 10 Zeichen. Melli speichert es nicht, es geht direkt an Hermes."><input type="password" autocomplete="new-password" value=${pw} onInput=${(e) => setPw(e.target.value)}/><//></div>
@@ -145,12 +147,12 @@ export function Hermes() {
   return html`<div class="stack"><${Section} title="Hermes" sub=${`Läuft auf ${h.device.name}. Denkt mit dem Melli-Pool, Werkzeuge kommen aus „Werkzeuge (MCP)“.`} actions=${state}>
       <div class="kv"><span class="dim">Arbeitsspeicher</span><span>${h.memory || '–'} <span class="dim">von höchstens ${h.memory_limit.replace('g', ' GB')}</span></span></div>
       <div class="kv"><span class="dim">Anmeldung</span><span>${h.username || '–'}</span></div>
-      ${h.error ? html`<div class="dim">${h.error}</div>` : ''}
+      ${!sshOn ? html`<div class="dim">SSH ist abgeschaltet (Einstellung bzw. MELLI_SSH=off). Stoppen, Aktualisieren und Entfernen gehen dann nicht.</div>` : h.error ? html`<div class="dim">${h.error}</div>` : ''}
       <div class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap">
         <a class="btn pri" href=${dash} target="_blank" rel="noopener"><${Icon} name="external-link"/> Hermes öffnen</a>
-        ${h.state === 'running' ? html`<button class="btn" disabled=${!!busy} onClick=${() => act('stop', 'Gestoppt')}>Stoppen</button>` : html`<button class="btn" disabled=${!!busy} onClick=${() => act('resume', 'Gestartet')}>Starten</button>`}
-        <button class="btn" disabled=${!!busy} onClick=${() => act('update', 'Neueste Version läuft')}>${busy === 'update' ? 'Aktualisiert …' : 'Aktualisieren'}</button>
-        <button class="btn danger" disabled=${!!busy} onClick=${remove}>Entfernen</button></div><//>
+        ${!sshOn ? '' : h.state === 'running' ? html`<button class="btn" disabled=${!!busy} onClick=${() => act('stop', 'Gestoppt')}>Stoppen</button>` : html`<button class="btn" disabled=${!!busy} onClick=${() => act('resume', 'Gestartet')}>Starten</button>`}
+        ${sshOn ? html`<button class="btn" disabled=${!!busy} onClick=${() => act('update', 'Neueste Version läuft')}>${busy === 'update' ? 'Aktualisiert …' : 'Aktualisieren'}</button>
+        <button class="btn danger" disabled=${!!busy} onClick=${remove}>Entfernen</button>` : ''}</div><//>
     <${Section} title="Von anderen Geräten" sub="Auf den Geräten muss nichts installiert werden.">
       <p style="margin:0 0 6px">Im Browser: <code class="mono">${dash}</code> <button class="btn sm" onClick=${() => { copy(dash); toast('Kopiert'); }}>Kopieren</button></p>
       <details><summary class="dim" style="cursor:pointer">In Open WebUI oder einer anderen Chat-App</summary>

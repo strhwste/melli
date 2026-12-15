@@ -375,6 +375,36 @@ Nicht jeder Schlüssel darf alles. Melli setzt dafür LiteLLM-Bordmittel zusamme
 
 Anleitungen und Arbeitsweisen (Ordner mit einer SKILL.md), die alle Agenten im Haushalt oder Team nutzen. LiteLLM führt den Katalog, Melli zeigt ihn unter „Werkzeuge“ und füllt ihn. Claude Code holt ihn über `claude plugin marketplace add <LiteLLM>/claude-code/marketplace.json`. Melli erkennt die LiteLLM-Version: Mit dem neueren Skills Hub (`/skill-hub/skills`) lädt man eine ZIP-Datei hoch (bis 10 MB). Mit v1.83 (`/claude-code/plugins`) trägt man ein Claude-Code-Plugin aus einem Git-Repository ein (org/repo, Git-URL, optional Unterordner). Kennt LiteLLM keins von beiden, sagt Melli das. Melli prüft den Inhalt eines Skills nicht.
 
+### F21 Kontextgröße ehrlich prüfen (Muss)
+
+Gemessen am 11.12.2026: OpenCode schickt `max_tokens` 30 000–32 000. Melli zählte das voll zur Anfrage und lehnte mit 413 ab, obwohl nur ~100 Token fehlten und der Prompt selbst gut passte. Außerdem gingen Hermes-Anfragen mit 12–18 k Token an ein Handy mit 8 000 Token Kontext, weil „Kontext unbekannt“ als „passt“ galt.
+
+- **F21.1** Prompt und Antwortlänge werden getrennt geschätzt. Die Schätzung zählt Nachrichten, System-Text, Werkzeug-Beschreibungen (`tools`) und Werkzeug-Aufrufe (`tool_calls`), plus wenige Token je Nachricht.
+- **F21.2** Passt der Prompt, aber nicht Prompt + Antwortlänge, kürzt Melli die Antwortlänge (`max_tokens`, `max_completion_tokens`, `max_output_tokens`) auf den Rest minus Reserve (max(256, 2 %)). Bleibt dabei weniger als eine Mindestlänge (Standard 1 024) übrig, gilt die Anfrage als zu groß.
+- **F21.3** Ist die Anfrage zu groß, antwortet Melli im OpenAI-Format mit HTTP 400 und einer Meldung, die „maximum context length“ enthält (`context_length_exceeded`), damit Programme wie OpenCode das Gespräch selbst zusammenfassen.
+- **F21.4** Ein Deployment ohne bekannten Kontext gilt nicht als „passt“. Handys (OlliteRT) und andere Server ohne Angabe bekommen einen vorsichtigen Standardwert (8 000), bis der echte Wert bekannt ist. `auto` nutzt dieselbe Rechnung wie der Hook.
+
+### F22 Betrieb in Organisationen (Soll)
+
+Aus Issue #19 (Digiwohl-Gateway). Alles ist allgemein gehalten: eine Organisation liefert nur eine Vorlage-Datei, kein eigener Code in Melli. Englische Schlüsselnamen in Vorlagen und API, damit es zu #4 (Englisch) passt.
+
+- **F22.1 Vorlage beim ersten Start:** Eine Datei (`MELLI_PRESET`, Standard `data/preset.yaml`) legt Aliase, Schlüssel und Einstellungen an. Sie wirkt nur, solange es den Eintrag noch nicht gibt; spätere Änderungen in der Oberfläche bleiben erhalten. Ausnahme: Felder, die die Vorlage als gesperrt markiert (`locked`), stellt Melli bei jedem Start wieder her.
+- **F22.2 Alias „immer lokal“:** Ein Alias kann `always_local` tragen. Anfragen an ihn verlassen nie das eigene Netz, egal welcher Schlüssel, Regel, `auto`-Wahl, Fallback oder Stinson-Partner. Die Oberfläche zeigt das Schloss und kann es nicht lösen; nur die Vorlage kann es.
+- **F22.3 Aliase für alle Arten:** Embeddings, Spracherkennung (STT) und Sprachausgabe (TTS) lassen sich wie Chat hinter einen Alias legen. Für sie gelten dieselben Regeln (nur lokal, immer lokal).
+- **F22.4 Schlüssel aus der Vorlage:** Die Vorlage legt Schlüssel mit Namen und Eigenschaften an (z. B. `lokal` mit `local_only`, `standard`). Der Schlüsselwert kommt aus einer Umgebungsvariable, die die Vorlage nennt, nie aus der Datei selbst. Fehlt die Variable, legt Melli den Schlüssel nicht an und zeigt einen Hinweis in der Oberfläche.
+- **F22.5 „Nur lokal“ ohne Lücken (verschärft F9.6):** Gilt für Schlüssel „nur lokal“, Kinder-Zugänge, Partner und Aliase „immer lokal“, nach jedem Zweig im Hook: das gewählte Modell und alle Fallbacks laufen nur über lokale Deployments (`local/…`). Auch STT, TTS und Embeddings. Ist kein lokales Gerät da, kommt ein Fehler, nie ein stiller Wechsel nach draußen.
+- **F22.6 Steuerung nicht erreichbar = gesperrt:** Erreicht der Hook die Steuerebene nicht (nach kurzem Wiederholen, ca. 3 s), lehnt er jede Anfrage mit 503 ab, statt LiteLLM frei entscheiden zu lassen. Folge: Während eines Updates von `control` gibt es kurze Ausfälle. Fehler im Hook selbst werden laut protokolliert.
+- **F22.7 SSH abschaltbar:** `MELLI_SSH=off` (oder Einstellung, in der Vorlage sperrbar) schaltet alles ab, was per SSH oder Ansible auf andere Rechner geht: Web-Terminal, Schnellaktionen, Einrichtung (F14), Agent-Installation, Modell-Inventar, Ausschalten per SSH, Dienste auf anderen Rechnern starten. Die Routen antworten 403, die Oberfläche blendet die Knöpfe aus (`/api/about` meldet `ssh: false`). Das gilt auch für künftige Einrichtungsknöpfe aus #9, #10 und #15.
+- **F22.8 Status für andere Programme:** `GET /api/status`, erreichbar mit einem normalen API-Schlüssel (oder der Anmeldung). Liefert je Alias: verfügbar ja/nein, bediente Modelle, Zahl der Geräte, p50-Latenz und Fehlerquote der letzten Stunde; dazu Geräte online und Melli-Version. Keine Inhalte, keine Adressen. Geräte zählen nach aktuellen Angeboten, nicht nach MAC-Adresse (#16: wechselnde MAC-Adressen bei Handys).
+- **F22.9 Was gespeichert wird:** Die Doku sagt klar, was Melli über Anfragen speichert (Metadaten in `calls`, keine Prompts; Prompts nur bei Batch-Jobs in `job_items`) und wo.
+
+**Bezug zu anderen offenen Issues** (gilt als Anforderung für deren spätere Umsetzung):
+- **#7/#8 verteilte Inferenz, Stinson:** Aliase „immer lokal“ und Schlüssel „nur lokal“ werden nie Partnern oder einem öffentlichen Schwarm angeboten.
+- **#9, #10, #15 Einrichtung per Knopf, Modellspeicher, Windows:** alles, was Befehle auf anderen Rechnern ausführt, prüft F22.7.
+- **#11 Gedächtnis-MCP:** nutzt den Embedding-Alias und bleibt lokal; die Schlüssel-Metadaten lassen Platz für Rollen.
+- **#14/#16 Handys:** Kontext nach F21.4; Aliase „immer lokal“ dürfen Handys nutzen, aber `auto` hält große Anfragen fern.
+- **#4 Englisch:** neue Fehlermeldungen, die Programme lesen, im OpenAI-Format; Text für Menschen bleibt deutsch, bis #4 kommt.
+
 ## Gestaltung der Oberfläche
 
 Die Oberfläche ist dunkel, ruhig und technisch, im Stil von OpenCode: fast schwarzer Grund, feine Linien, Monospace für alles Technische und eine einzige Akzentfarbe. Animationen zeigen, was gerade im Pool passiert, nicht nur Dekoration.

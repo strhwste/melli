@@ -69,6 +69,13 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(401, "login required")
         return True
 
+    ssh.bind(engine.s)
+
+    def ssh_on():
+        """F22.7: routes that reach other machines over SSH or Ansible answer 403 when SSH is switched off."""
+        if not ssh.ssh_enabled(cfg):
+            raise HTTPException(403, ssh.OFF_NOTE)
+
     def internal(request: Request):
         t = cfg.get("internal_token")
         if not t or request.headers.get("x-melli-internal") != t:
@@ -307,18 +314,26 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.get("/api/aliases", dependencies=[Depends(authed)])
     def get_aliases():
-        return [{**a, "models": json.loads(a["models"])} for a in db.q("SELECT * FROM aliases ORDER BY name")]
+        return [{**a, "models": json.loads(a["models"]), "always_local": bool(a.get("always_local"))} for a in db.q("SELECT * FROM aliases ORDER BY name")]
 
     @app.put("/api/aliases", dependencies=[Depends(authed)])
     def put_aliases(body: list[dict]):
         names = set()
-        for a in body:
+        locked = {a["name"] for a in db.q("SELECT name FROM aliases WHERE always_local=1")}
+        for a in body:                                  # check everything first: a refusal must not leave half a list behind
             n = str(a.get("name", "")).strip()
             if not n or "/" in n and False:
                 raise HTTPException(400, "alias needs a name")
             names.add(n)
             if a.get("strategy", "schnell") not in ("schnell", "sparsam", "qualitaet", "fest", "last", "auto"):
                 raise HTTPException(400, "unknown strategy")
+            if "always_local" in a and bool(a["always_local"]) != (n in locked):   # F22.2: only the preset sets or clears it
+                raise HTTPException(403, f"„{n}“: „immer lokal“ legt nur die Vorlage fest, in der Oberfläche lässt es sich nicht ändern.")
+        gone = sorted(locked - names)
+        if gone:
+            raise HTTPException(403, f"„{gone[0]}“ ist von der Vorlage als „immer lokal“ festgelegt und lässt sich nicht löschen oder umbenennen.")
+        for a in body:
+            n = str(a.get("name", "")).strip()
             db.x("INSERT INTO aliases(name,models,strategy,external_rule) VALUES(?,?,?,?) ON CONFLICT(name) DO UPDATE SET models=excluded.models, strategy=excluded.strategy, external_rule=excluded.external_rule",
                  (n, json.dumps(a.get("models", [])), a.get("strategy", "schnell"), a.get("external_rule", "lokal")))
         for a in db.q("SELECT name FROM aliases"):
@@ -328,19 +343,27 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return {"ok": True}
 
     # ---- settings ----
-    SETTABLE = {"auto_opts", "tool_filter", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "decision_keep", "privacy", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    from . import preset
+    SETTABLE = {"auto_opts", "tool_filter", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "decision_keep", "privacy", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s", "ssh"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
         from . import calllog
         out = {k: engine.s(k) for k in sorted(SETTABLE)} | {"endpoint_url": cfg.get("endpoint_url") or ""}
+        out |= {"locked_settings": sorted(preset.locked(db)), "preset_warnings": db.get(preset.WARNINGS, []) or []}   # F22.1, F22.4
         if not out.get("app_patterns"):
             out["app_patterns"] = calllog.DEFAULT_APP_PATTERNS          # show the defaults so they can be read and edited
         return out
 
     @app.put("/api/settings", dependencies=[Depends(authed)])
     def put_settings(body: dict):
+        locked = preset.locked(db)
+        for k, v in body.items():                       # F22.1: the UI saves fields in bundles, so an unchanged locked value passes
+            if k in locked and v != engine.s(k):
+                raise HTTPException(403, f"Die Einstellung „{k}“ ist von der Vorlage festgelegt und lässt sich hier nicht ändern.")
         for k, v in body.items():
+            if k in locked:
+                continue
             if k not in SETTABLE:
                 raise HTTPException(400, f"unknown setting {k}")
             db.put(k, v)
@@ -397,7 +420,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.get("/api/about", dependencies=[Depends(authed)])
     def about():
         from . import version
-        return {**version.info(), "recent": list(reversed(version.recent()))[:15]}
+        return {**version.info(), "recent": list(reversed(version.recent()))[:15], "ssh": ssh.ssh_enabled(cfg)}
 
     @app.post("/api/restart", dependencies=[Depends(authed)])
     async def restart():
@@ -521,7 +544,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
     # ---- SSH: trust, quick actions, terminal (F7) ----
-    @app.post("/api/devices/{did}/ssh/trust", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/ssh/trust", dependencies=[Depends(authed), Depends(ssh_on)])
     async def ssh_trust(did: int, body: dict):
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         _, fp = await ssh.host_fingerprint(d["last_ip"], int(d["ssh_port"] or 22))
@@ -530,7 +553,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         db.update("devices", "id", did, ssh_host_key=fp)
         return {"ok": True, "fingerprint": fp}
 
-    @app.get("/api/devices/{did}/ssh/fingerprint", dependencies=[Depends(authed)])
+    @app.get("/api/devices/{did}/ssh/fingerprint", dependencies=[Depends(authed), Depends(ssh_on)])
     async def ssh_fp(did: int):
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         try:
@@ -551,7 +574,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     def list_actions():
         return actions()
 
-    @app.post("/api/devices/{did}/actions/{action}", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/actions/{action}", dependencies=[Depends(authed), Depends(ssh_on)])
     async def run_action(did: int, action: str, body: dict | None = None):
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         a = next((x for x in actions() if x["name"] == action), None)
@@ -585,6 +608,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not tok or sessions.get(tok, 0) < time.time():
             await ws.close(code=4401); return
         await ws.accept()
+        if not ssh.ssh_enabled(cfg):                         # F22.7
+            await ws.send_text(f"\r\n[melli] {ssh.OFF_NOTE}\r\n"); await ws.close(code=4403); return
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         try:
             conn = await ssh.connect(cfg, d)
@@ -632,8 +657,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     # ---- internal endpoints for the LiteLLM hook (F4.4, F5.2) ----
     @app.get("/internal/route-check", dependencies=[Depends(internal)])
-    def route_check(model: str, need: int | None = None):
-        r = engine.route_check(model, need)
+    def route_check(model: str, need: int | None = None, v: int | None = None):
+        r = engine.route_check(model, need, legacy=not v)          # v=2: hook from F21 on (need = prompt only)
         r["wake"] = [{"id": w["did"], "name": w["name"]} for w in r["wake"]]
         return r
 
@@ -663,9 +688,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.get("/api/setup/bausteine", dependencies=[Depends(authed)])
     def bausteine():
         from . import setup as st
-        return st.BAUSTEINE
+        return st.BAUSTEINE if ssh.ssh_enabled(cfg) else {}      # F22.7: nothing to choose when SSH is off
 
-    @app.post("/api/devices/{did}/setup", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/setup", dependencies=[Depends(authed), Depends(ssh_on)])
     async def device_setup(did: int, body: dict):
         """Dry run (check=true) first; applying needs the device name typed as confirmation (N15). Streams live output (F14.4)."""
         from . import setup as st
@@ -892,7 +917,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         except Exception as ex:
             raise HTTPException(502, f"{d['display_name']}: {type(ex).__name__}: {ex}")
 
-    @app.post("/api/devices/{did}/inventory", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/inventory", dependencies=[Depends(authed), Depends(ssh_on)])
     async def inventory(did: int):
         from . import inventory as inv
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
@@ -1084,6 +1109,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             engine.ondemand.configure(eid, None)
             db.log(e["device_id"], "ondemand-off", "")
             return {"ok": True, "note": "Läuft wieder dauerhaft, wenn du ihn startest. Melli stoppt ihn nicht mehr."}
+        ssh_on()                                        # F22.7: switching on means Melli starts/stops it over SSH
         if not e["ssh_user"]:
             raise HTTPException(400, "Dafür braucht Melli SSH-Zugang zu diesem Rechner (Einstellungen → SSH einrichten).")
         name = str(body.get("container") or "").strip()
@@ -1214,7 +1240,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
                     {"name": "Home Assistant", "text": "Geräte und Szenen steuern: oben unter „Server hinzufügen“ (braucht einen Zugriffstoken)."},
                     {"name": "Context7 (Fremddienst)", "text": "Aktuelle Programmierdokumentation. Läuft bei einem Anbieter im Internet, deine Suchbegriffe verlassen also dein Netz."}]}
 
-    @app.post("/api/mcp/launch", dependencies=[Depends(authed)])
+    @app.post("/api/mcp/launch", dependencies=[Depends(authed), Depends(ssh_on)])
     async def mcp_launch(body: dict):
         c = next((x for x in MCP_CATALOG if x["key"] == body.get("key")), None)
         d = db.one("SELECT * FROM devices WHERE id=?", (body.get("device_id"),))
@@ -1331,7 +1357,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             inner = ("exec npx -y supergateway --stdio " + shlex.quote(" ".join(shlex.quote(t) for t in tokens)) + " --outputTransport streamableHttp --port 8080 --host 0.0.0.0 --stateful")
         return (f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped -p {port}:8080 --memory 400m {envf} {image} sh -c {shlex.quote(inner)}")
 
-    @app.post("/api/mcp/install", dependencies=[Depends(authed)])
+    @app.post("/api/mcp/install", dependencies=[Depends(authed), Depends(ssh_on)])
     async def mcp_install(body: dict):
         """Install something found in the registry. remote: register the URL. package: run it in a container on the chosen machine and register that."""
         name = _slug(str(body.get("name", "")))
@@ -1431,6 +1457,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.delete("/api/mcp/{sid}", dependencies=[Depends(authed)])
     async def mcp_delete(sid: str):
+        if sid in _launched():
+            ssh_on()                                          # F22.7: its container could not be removed, Melli would forget it
         await _mcp("DELETE", f"/v1/mcp/server/{sid}")
         run = _launched(); info = run.pop(sid, None)
         if info and info.get("search_tool_id"):
@@ -1493,7 +1521,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
                 out["api_ok"] = False
         return out
 
-    @app.post("/api/hermes/start", dependencies=[Depends(authed)])
+    @app.post("/api/hermes/start", dependencies=[Depends(authed), Depends(ssh_on)])
     async def hermes_start(body: dict):
         """First start: own LiteLLM key, config pointing at the pool, dashboard sign-in the user typed."""
         if (db.get("hermes", {}) or {}).get("device_id"):
@@ -1521,7 +1549,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         db.log(d["id"], "hermes-started", "")
         return {"ok": True, "note": "Hermes startet (beim ersten Mal 1–2 Minuten). Danach unter „Hermes öffnen“ mit deinem Benutzernamen anmelden."}
 
-    @app.post("/api/hermes/{action}", dependencies=[Depends(authed)])
+    @app.post("/api/hermes/{action}", dependencies=[Depends(authed), Depends(ssh_on)])
     async def hermes_action(action: str):
         cmds = {"stop": (hm.stop_cmd(), None, 60), "resume": (hm.resume_cmd(), None, 60), "update": ("sh -s", hm.update_script(), 600)}
         if action not in cmds:
@@ -1540,7 +1568,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(404, "Hermes ist nicht eingerichtet")
         return {"key": k}
 
-    @app.delete("/api/hermes", dependencies=[Depends(authed)])
+    @app.delete("/api/hermes", dependencies=[Depends(authed), Depends(ssh_on)])
     async def hermes_remove():
         d = _hermes_dev()
         await _hermes_ssh(d, hm.remove_cmd(), timeout=60)
@@ -1654,6 +1682,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not x or x["state"] != "active":
             raise HTTPException(400, "partner not active")
         models = [str(m) for m in body.get("models", [])]
+        locked = {a["name"] for a in db.q("SELECT name FROM aliases WHERE always_local=1")}
+        if set(models) & locked:                       # F22.2/F22.5: an always-local alias never leaves this network
+            raise HTTPException(403, "Aliase „immer lokal“ können nicht an Partner freigegeben werden: " + ", ".join(sorted(set(models) & locked)))
         x["trust"] = body.get("trust", x.get("trust", "fremd"))
         kb = {"key_alias": f"stinson-{pid}", "models": ["local/" + m for m in models] + models, "rpm_limit": int(body.get("rpm", 10)),
               "metadata": {"partner": pid, "window": body.get("window")}}
@@ -1827,7 +1858,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(404, "unknown device")
         return res
 
-    @app.post("/api/devices/{did}/agent", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/agent", dependencies=[Depends(authed), Depends(ssh_on)])
     async def agent_install(did: int):
         """Install or update the agent over SSH and check that its first report arrives."""
         from . import agentinstall
@@ -1845,7 +1876,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         engine.bus.publish("devices")
         return r
 
-    @app.delete("/api/devices/{did}/agent", dependencies=[Depends(authed)])
+    @app.delete("/api/devices/{did}/agent", dependencies=[Depends(authed), Depends(ssh_on)])
     async def agent_remove(did: int):
         from . import agentinstall
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
@@ -1917,7 +1948,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             out["hints"].append("Für eine https-Adresse (nötig, um Melli auf dem Handy als App zu installieren) auf dem Pool-Rechner: tailscale serve --bg 8770")
         return out
 
-    @app.get("/api/ssh/public-key", dependencies=[Depends(authed)])
+    @app.get("/api/ssh/public-key", dependencies=[Depends(authed), Depends(ssh_on)])
     def ssh_public_key():
         """Melli's SSH public key: add it to ~/.ssh/authorized_keys on a machine so Melli can open terminals and run setup there."""
         import asyncssh
@@ -1933,6 +1964,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
     from . import mcp_server
     profiles.mount(app, db, sync, cfg, authed)
     skills.mount(app, db, sync, cfg, authed)
+    from . import status as _status
+    _status.mount(app, engine, sync, cfg, authed)
 
     async def _self_call(method: str, path: str, body=None):
         """Run one web UI route in-process with a short-lived session: the MCP tools get exactly the UI's checks."""

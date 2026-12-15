@@ -68,6 +68,8 @@ Melli runs every day on one home pool and is still changing. Every feature is ch
 
 The console can open SSH sessions into your machines, so treat it like root access: LAN or VPN (e.g. Tailscale) only, never forward the port to the internet. SSH uses keys only, host keys are pinned on first use, secrets stay in `.env`.
 
+Melli stores metadata about each request (sender, program, models, token counts, timings, errors), not prompts or answers; only batch jobs keep their prompts. Running Melli as a gateway for a team or organisation (preset file, always-local aliases, SSH off, `/api/status`, what is stored where): [docs/organisation.md](docs/organisation.md).
+
 ## Screenshots
 
 <table>
@@ -94,6 +96,7 @@ After **Melli Beese** (1886–1925), the first woman in Germany with a pilot's l
 | `playbooks/` | Ansible setup for machines |
 | `deploy/` | `update.sh`: pull, rebuild, health check |
 | `docs/lastenheft.md` | specification (German) |
+| `docs/organisation.md` | running Melli for an organisation, what is stored |
 | `docs/readme/` | images for this page; `make_hero.py` and `make_auto.py` rebuild the animations |
 | `tests/` | `pytest tests` |
 

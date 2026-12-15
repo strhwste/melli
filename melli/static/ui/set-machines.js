@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
+import { html, Icon, api, toast, copy, shortModel, fmtTime, useSsh, loadSsh, SSH_OFF_NOTE } from './core.js';
 import { nf, Field, Section, errMsg, useLoad } from './set-common.js';
 import { ShareGuide, SshGuide } from './access.js';
 
@@ -7,6 +7,7 @@ import { ShareGuide, SshGuide } from './access.js';
 export function Network({ reload }) {
   const [s, load] = useLoad(() => api('/api/settings'));
   const [f, setF] = useState(null);
+  const sshOn = useSsh();
   useEffect(() => { if (s) setF({ subnet: s.subnet || '', extra_ports: (s.extra_ports || []).join(', '), auto_accept: !!s.auto_accept, arp_poke: s.arp_poke !== false, scan_interval: s.scan_interval || 60, health_s: s.health_s || 10 }); }, [s]);
   if (!f) return html`<div class="dim">Lade …</div>`;
   const save = async () => {
@@ -26,7 +27,23 @@ export function Network({ reload }) {
     <div class="row" style="margin-top:14px"><button class="btn pri" onClick=${save}><${Icon} name="save"/> Speichern</button><button class="btn" onClick=${async () => { toast('Netz wird geprüft …'); await api('/api/scan', { method: 'POST' }); reload(); }}><${Icon} name="radar"/> Jetzt suchen</button></div><//>
     <${Section} title="Anleitungen" sub="Was auf den Rechnern selbst einmal eingestellt werden muss.">
       <details id="share"><summary style="cursor:pointer"><b>Modell-Server im Netzwerk freigeben</b> <span class="dim">· damit Melli LM Studio und Ollama auf deinen Rechnern findet und nutzen kann</span></summary><div style="margin-top:12px"><${ShareGuide}/></div></details>
-      <details id="ssh" style="margin-top:12px"><summary style="cursor:pointer"><b>SSH einrichten</b> <span class="dim">· damit Melli Terminals öffnen und Maschinen einrichten kann</span></summary><div style="margin-top:12px"><${SshGuide}/></div></details><//></div>`;
+      ${sshOn ? html`<details id="ssh" style="margin-top:12px"><summary style="cursor:pointer"><b>SSH einrichten</b> <span class="dim">· damit Melli Terminals öffnen und Maschinen einrichten kann</span></summary><div style="margin-top:12px"><${SshGuide}/></div></details>` : ''}<//>
+    <${SshSwitch} s=${s} load=${load}/></div>`;
+}
+
+/* F22.7: one switch for everything that runs commands on other machines over SSH or Ansible. */
+function SshSwitch({ s, load }) {
+  const sshOn = useSsh(), [busy, setBusy] = useState(false);
+  const locked = Array.isArray(s?.locked_settings) && s.locked_settings.includes('ssh');
+  const set = async (on) => {
+    if (!on && !confirm('SSH abschalten? Melli öffnet dann keine Terminals mehr, führt keine Schnellaktionen und keine Einrichtung aus, installiert keinen Agent, fährt keine Rechner per SSH herunter und startet keine Dienste auf anderen Rechnern. Aufwecken bleibt.')) return;
+    setBusy(true);
+    try { await api('/api/settings', { method: 'PUT', body: { ssh: on ? 'on' : 'off' } }); await loadSsh(true); toast(on ? 'SSH ist eingeschaltet' : 'SSH ist abgeschaltet'); load(); } catch (e) { errMsg(e); }
+    setBusy(false);
+  };
+  return html`<${Section} title="SSH" sub="Mit SSH öffnet Melli Terminals, führt Schnellaktionen und die Einrichtung aus, installiert den Agent, fährt Rechner herunter und startet Dienste auf anderen Rechnern.">
+    <label class="row" style="gap:8px"><input type="checkbox" checked=${sshOn} disabled=${busy || locked} onChange=${(e) => set(e.target.checked)}/> <span>Melli darf per SSH auf andere Rechner zugreifen${locked ? html` <span class="dim">(von der Vorlage festgelegt)</span>` : ''}</span></label>
+    ${!sshOn ? html`<p class="dim" style="margin:10px 0 0">${SSH_OFF_NOTE}</p>` : ''}<//>`;
 }
 
 /* ---------------------------------------------------------------- Sprachdienste nur bei Bedarf */
@@ -35,6 +52,7 @@ export function OnDemand() {
   const [list, load] = useLoad(() => api('/api/ondemand'));
   const [edit, setEdit] = useState({});
   const [busy, setBusy] = useState(null);
+  const sshOn = useSsh();
   useEffect(() => { const t = setInterval(load, 15000); return () => clearInterval(t); }, []);
   if (!list) return html`<div class="dim">Lade …</div>`;
   const val = (r, k) => (edit[r.endpoint_id] || {})[k] ?? r[k];

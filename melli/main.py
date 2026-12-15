@@ -23,6 +23,13 @@ def build():
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     db = DB(os.path.join(cfg["data_dir"], "melli.db"))
+    from . import preset as _preset
+    pre = None
+    try:                                           # F22.1: organisation preset, before anything reads aliases or settings
+        pre = _preset.load(cfg)
+        _preset.apply_static(db, pre)
+    except Exception:
+        logging.exception("preset could not be applied")
     engine = Engine(db, cfg)
     sync = Sync(engine)
     app = create_app(engine, sync)
@@ -38,6 +45,7 @@ def build():
         asyncio.create_task(sync.run())
         asyncio.create_task(engine.ondemand.run())
         asyncio.create_task(ensure_client_key(db, cfg, sync))
+        asyncio.create_task(_preset_keys(db, cfg, sync, pre))
         async def access_loop():                   # #5: move MCP servers into the group "melli-alle" once LiteLLM answers
             from .profiles import MIGRATED
             while not db.get(MIGRATED):
@@ -118,6 +126,14 @@ async def ensure_client_key(db, cfg, sync):
         except Exception:
             pass
         await asyncio.sleep(5)
+
+
+async def _preset_keys(db, cfg, sync, pre):
+    from . import preset
+    try:
+        await preset.ensure_keys(db, cfg, sync, pre)
+    except Exception:
+        logging.exception("preset keys failed")
 
 
 def main():

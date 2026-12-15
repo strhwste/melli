@@ -1,4 +1,5 @@
 import { h } from 'preact';
+import { useEffect, useState } from 'preact/hooks';
 import htm from 'htm';
 import { ICONS } from './icons.js';
 
@@ -17,6 +18,20 @@ export async function api(path, opt = {}) {
   let j; try { j = JSON.parse(t); } catch { j = t; }
   if (!r.ok) throw new Error((j && j.detail) || (typeof j === 'string' ? j : r.statusText));
   return j;
+}
+
+/* F22.7: is SSH switched on? Asked once from /api/about; everything that reaches other machines over SSH hides when off. */
+export const SSH_OFF_NOTE = 'SSH ist abgeschaltet (Einstellung bzw. MELLI_SSH=off). Terminal, Schnellaktionen, Einrichtung und Agent-Installation sind deshalb ausgeblendet.';
+let sshState = null, sshReq = null;
+const sshSubs = new Set();
+export function loadSsh(force = false) {
+  if (!sshReq || force) sshReq = api('/api/about').then((a) => { sshState = a.ssh !== false; sshSubs.forEach((f) => f(sshState)); return sshState; }).catch(() => { sshReq = null; return sshState !== false; });
+  return sshReq;
+}
+export function useSsh() {
+  const [on, setOn] = useState(sshState !== false);
+  useEffect(() => { sshSubs.add(setOn); loadSsh(); return () => { sshSubs.delete(setOn); }; }, []);
+  return on;
 }
 
 export const toast = (msg) => window.dispatchEvent(new CustomEvent('melli:toast', { detail: msg }));

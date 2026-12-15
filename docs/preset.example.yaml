@@ -1,0 +1,51 @@
+# Melli preset for an organisation (Lastenheft F22.1, F22.2, F22.4).
+#
+# Copy to data/preset.yaml (or point the environment variable MELLI_PRESET at it) and restart Melli.
+# Melli reads it on every start:
+#   - settings:        written only if the setting does not exist yet; later changes in the console stay.
+#   - locked_settings: names from `settings` that are written again on every start and cannot be changed in the console.
+#   - aliases:         created if missing. An existing alias keeps its models and strategy; only `always_local` is
+#                      enforced from here (true sets it, false clears it, leaving it out changes nothing).
+#                      The console shows the lock and cannot remove it, nor delete or rename such an alias.
+#   - keys:            LiteLLM virtual keys. The key VALUE never goes into this file: it comes from the environment
+#                      variable named in `env` (must start with "sk-"; docker-compose.yml passes MELLI_KEY_LOKAL and
+#                      MELLI_KEY_STANDARD from .env, add a line there for other names). A key whose alias already exists is left alone
+#                      (only local_only is tightened). A missing variable shows a hint under Settings → Zugang.
+# A broken file is logged and ignored; Melli still starts.
+
+settings:
+  strategy_default: schnell      # how Melli picks among machines (schnell, sparsam, qualitaet, fest, last, auto)
+  # ssh: off                     # turn off everything that runs commands on other machines (F22.7)
+
+locked_settings: []              # e.g. [ssh] to keep SSH off no matter what the console says
+
+aliases:
+  - name: digiwohl-chat          # general chat for the app
+    models: []                   # empty is fine: the admin maps real models later in the console
+    strategy: qualitaet
+  - name: digiwohl-fast          # short, quick answers
+    models: []
+    strategy: schnell
+  - name: digiwohl-guard         # checks personal data; must never leave the local network
+    models: []
+    strategy: fest
+    always_local: true
+  - name: digiwohl-embed         # embeddings for search
+    models: []
+    strategy: fest
+    always_local: true
+  - name: digiwohl-stt           # speech to text (Whisper)
+    models: []
+    strategy: fest
+    always_local: true
+  - name: digiwohl-tts           # text to speech
+    models: []
+    strategy: fest
+    always_local: true
+
+keys:
+  - alias: lokal                 # requests with this key never leave the local network
+    env: MELLI_KEY_LOKAL
+    local_only: true
+  - alias: standard              # normal key; may use external providers if the admin allows them
+    env: MELLI_KEY_STANDARD

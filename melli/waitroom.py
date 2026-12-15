@@ -8,7 +8,7 @@ Melli never loads a model here; a request whose model is not loaded anywhere goe
 import json
 import time
 
-from . import auto
+from . import tokens, auto
 
 DEFAULTS = {"enabled": False, "max_wait_s": 120}
 STALE_S = 6.0          # a waiter that has not asked again for this long is gone (client hung up, hook restarted)
@@ -60,7 +60,7 @@ class WaitRoom:
         def options(x) -> list[dict]:
             """Where x may go, best first: its own model on any machine, then (auto only) other loaded models of at least the needed size."""
             tg = self._targets(x["model"])
-            fits = lambda r: not r.get("lctx") or r["lctx"] >= x["need"]
+            fits = lambda r: not x["need"] or tokens.effective_ctx(r.get("loaded"), r.get("lctx"), r.get("ctx")) >= x["need"]   # F21.4: unknown context is not "fits"
             own = sorted([r for r in loaded if r["m"] in tg and fits(r)], key=lambda r: (busy.get(r["dn"], 0), -r["priority"]))
             if not x["auto"]:
                 return own
