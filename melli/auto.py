@@ -1,6 +1,7 @@
 """T23: alias `auto`. Rules first, then an optional small decision model with enforced JSON choice, sticky per conversation."""
 import hashlib, json, math, os, time
 import httpx
+from . import tokens
 
 STICKY: dict[str, tuple[str, float]] = {}
 _CENT: dict[tuple, dict] = {}          # (base_url, model) -> category centroids
@@ -218,9 +219,14 @@ def load_aware(engine, rows: list[dict], category: str, f: dict, tiers: dict | N
             if trace is not None:
                 trace.extend(bad.values())
     table = []
+    # F21: a machine counts only if it holds the prompt plus a minimum answer (unknown context = 8000, F21.4). A model with no such
+    # machine is out of the race, unless no model has one (then the hook's context check explains the refusal).
+    holds = {m: [r for r in rows if r["m"] == m and row_fits(r, f)] for m in pool}
+    if any(holds.values()):
+        pool = [m for m in pool if holds[m]]
     for m in pool:
         devs = [r for r in rows if r["m"] == m]
-        fits = [r for r in devs if not r.get("lctx") or r["lctx"] >= f.get("tokens", 0)] or devs        # a machine whose loaded context is too small does not count
+        fits = holds[m] or devs
         q = min(inflight.get(r["dn"], 0) for r in fits)
         gap = tier_idx[m] - cat_idx
         base = o["undersize_weight"] * (-gap) if gap < 0 else o["oversize_weight"] * gap
@@ -418,15 +424,24 @@ def external_targets(engine, req: dict) -> list[str]:
 
 
 def convo_key(messages) -> str:
-    first = next((m for m in messages or [] if m.get("role") == "user"), {})
+    first = next((m for m in (messages if isinstance(messages, list) else []) if isinstance(m, dict) and m.get("role") == "user"), {})
     return hashlib.sha1(str(first.get("content"))[:500].encode()).hexdigest()
+
+
+def row_fits(r: dict, f: dict) -> bool:
+    """F21: does this offer (available_rows shape) hold the request's prompt plus a minimum answer?"""
+    return tokens.fits(int(f.get("prompt", f.get("tokens", 0)) or 0), tokens.effective_ctx(r.get("loaded"), r.get("lctx"), r.get("ctx")))
 
 
 def features(req: dict) -> dict:
     msgs = req.get("messages") or []
+    if not isinstance(msgs, list):
+        msgs = []
     txt = ""
     img = False
     for m in msgs:
+        if not isinstance(m, dict):
+            continue
         c = m.get("content")
         if isinstance(c, list):
             for p in c:
@@ -435,10 +450,15 @@ def features(req: dict) -> dict:
                     txt += p.get("text", "")
         else:
             txt += str(c or "")
-    last = next((m for m in reversed(msgs) if m.get("role") == "user"), {})
+    last = next((m for m in reversed(msgs) if isinstance(m, dict) and m.get("role") == "user"), {})
     lc = last.get("content")
     head = (lc if isinstance(lc, str) else " ".join(p.get("text", "") for p in lc or [] if isinstance(p, dict)))[:2000]  # ~500 tokens
-    return {"tokens": int(len(txt) / 3.5) + int(req.get("max_tokens") or 0), "image": img, "tools": bool(req.get("tools")),
+    # F21.1: the prompt alone (the hook sends its own estimate, same formula); the answer length does not count, the hook clamps it.
+    try:
+        prompt = int(req.get("prompt_tokens") or 0) or tokens.estimate_prompt(req)
+    except (TypeError, ValueError):
+        prompt = tokens.estimate_prompt(req)
+    return {"tokens": prompt + tokens.MIN_OUT, "prompt": prompt, "image": img, "tools": bool(req.get("tools")),
             "code": "```" in txt or "def " in txt, "head": head}
 
 
@@ -447,9 +467,9 @@ def rule_choice(f: dict, avail: list[dict]) -> tuple[str | None, str]:
     if not avail:
         return None, "kein Modell verfügbar"
     if f["tokens"] > 30000:
-        fits = [a for a in avail if (a["lctx"] or a["ctx"] or 0) >= f["tokens"]]
+        fits = [a for a in avail if row_fits(a, f)]
         if fits:
-            return max(fits, key=lambda a: (a["lctx"] or a["ctx"] or 0))["m"], "Regel: über 30000 Token → größter Kontext"
+            return max(fits, key=lambda a: tokens.effective_ctx(a.get("loaded"), a.get("lctx"), a.get("ctx")))["m"], "Regel: über 30000 Token → größter Kontext"
     return None, ""
 
 
@@ -648,12 +668,13 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         if not dt or len(dt) < 3 or dt[2] != "decision":
             _keep_in_background(engine)                                 # none loaded: load one for the NEXT request (this one does without)
     sticky_busy = bool(s) and o["overflow"] and all(infl.get(r["dn"], 0) >= o["max_queue"] for r in rows_all if r["m"] == s[0]) if s else False
-    if s and not dry and s[0] in names and time.time() - s[1] < STICKY_TTL and not sticky_busy:          # same conversation, same model (unless its machine is jammed)
+    f = features(req)
+    sticky_fits = bool(s) and any(row_fits(r, f) for r in rows_all if r["m"] == s[0])     # F21: a conversation that outgrew its model moves on
+    if s and not dry and s[0] in names and time.time() - s[1] < STICKY_TTL and not sticky_busy and sticky_fits:          # same conversation, same model (unless its machine is jammed)
         if private is not False:
             req["local_only"] = True
         return {"model": s[0], "reason": "gleiche Unterhaltung" + (f" · {pwhy}" if pwhy else ""), "private": private is not False, "ms": 0,
-                "fallbacks": second_choices(engine, rows_all, s[0], infl)}      # live: a sticky request whose model failed to load had nothing to fall back on
-    f = features(req)
+                "fallbacks": second_choices(engine, [r for r in rows_all if row_fits(r, f)] or rows_all, s[0], infl)}      # live: a sticky request whose model failed to load had nothing to fall back on
     ready = [a for a in avail if a["loaded"]] or avail      # `auto` = the best of what is ready NOW, plus (load_missing) models it may load once the task is sized up
     ready_rows = [r for r in rows_all if r["loaded"]] or rows_all
     sized_rows = ready_rows + (loadable_rows(engine, rows_all) if ready_rows is not rows_all else [])      # once the task is sized up, loading is an option too
@@ -774,7 +795,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
         STICKY[key] = (choice, time.time())
     # second choices: other ready models, so a failure of the first does not end the request
     # loaded first, among them the bigger ones: a model too big for the task beats a failed request
-    others = second_choices(engine, rows_all, choice, infl)
+    others = second_choices(engine, [r for r in rows_all if row_fits(r, f)] or rows_all, choice, infl)
     others += [x for x in ext[:1] if x != choice]                       # external as the very last resort, if allowed
     return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others, "cat": cat_used, "loading": loading, "private": private is not False,
             "ms": int((time.time() - t0) * 1000)}

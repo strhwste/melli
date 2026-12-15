@@ -19,7 +19,7 @@ def setup_pool(status="offline"):
 
 
 def names(sync):
-    return sorted(v["model_name"] for v in sync.desired().values() if not v["model_info"].get("placeholder"))
+    return sorted(v["model_name"] for v in sync.desired().values() if not v["model_info"].get("placeholder") and not v["model_name"].startswith("local/"))
 
 
 class T(unittest.TestCase):

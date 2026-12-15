@@ -1,10 +1,13 @@
-"""LiteLLM hook (API-Schicht): clear 503 when no device is online (F4.4), Wake-on-LAN wait (F5.2), request log for the UI.
-If the Melli control plane is unreachable, requests pass through to LiteLLM's own balancing."""
+"""LiteLLM hook (API-Schicht): clear 503 when no device is online (F4.4), Wake-on-LAN wait (F5.2), request log for the UI,
+context check with answer-length clamping (F21), local-only pinning (F22.5).
+Fail-closed (F22.6): if the Melli control plane cannot be reached (after ~3 s of retries), or this hook itself fails, the request
+is refused with 503 instead of letting LiteLLM decide freely."""
 import json
 import os
 import random
 import re
 import time as _time
+import traceback
 import uuid
 import asyncio
 from collections import defaultdict
@@ -16,16 +19,145 @@ CP = os.environ.get("MELLI_CONTROL_URL", "http://127.0.0.1:8770")
 TOKEN = os.environ.get("MELLI_INTERNAL_TOKEN", "")
 H = {"x-melli-internal": TOKEN}
 CALLS = {"completion", "acompletion", "text_completion", "atext_completion", "anthropic_messages", "embeddings", "aembedding", "responses", "aresponses"}
+CHAT_CALLS = {"completion", "acompletion", "anthropic_messages"}       # calls `auto` decides for
+
+
+# ---- context arithmetic (F21): a COPY of melli/tokens.py. This file runs inside the LiteLLM container and cannot import melli.
+# tests/test_context.py checks that both give the same numbers. Change both together.
+CHARS_PER_TOKEN = 3.5
+MSG_OVERHEAD = 4            # role, separators: a few tokens per message
+IMAGE_TOKENS = 800          # an image part counts flat (its base64 data says nothing about tokens)
+MIN_OUT = 1024              # F21.2: less room than this for the answer -> the request is too big
+DEFAULT_CTX = 8000          # F21.4: context of a deployment whose server tells us nothing (phones/OlliteRT, Ollama, plain OpenAI servers)
+OUT_KEYS = ("max_tokens", "max_completion_tokens", "max_output_tokens")
+
+
+def _part_chars(p) -> tuple[int, int]:
+    """-> (characters, flat tokens) of one content part in the OpenAI, Anthropic or Responses shape"""
+    if isinstance(p, str):
+        return len(p), 0
+    if not isinstance(p, dict):
+        return 0, 0
+    t = p.get("type")
+    if t in ("image_url", "image", "input_image", "input_audio", "file", "input_file", "document"):
+        return 0, IMAGE_TOKENS
+    n = 0
+    for k in ("text", "thinking", "output", "refusal"):
+        v = p.get(k)
+        if isinstance(v, str):
+            n += len(v)
+    if t in ("tool_use", "function_call"):
+        n += len(str(p.get("name") or "")) + len(_dump(p.get("input") if "input" in p else p.get("arguments")))
+    if t == "tool_result" or "content" in p:
+        c, f = _content_chars(p.get("content"))
+        return n + c, f
+    return n, 0
+
+
+def _content_chars(c) -> tuple[int, int]:
+    if c is None:
+        return 0, 0
+    if isinstance(c, str):
+        return len(c), 0
+    if isinstance(c, list):
+        n = f = 0
+        for p in c:
+            a, b = _part_chars(p)
+            n += a; f += b
+        return n, f
+    if isinstance(c, dict):
+        return _part_chars(c)
+    return len(str(c)), 0
+
+
+def _dump(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v
+    try:
+        return json.dumps(v, default=str, ensure_ascii=False)
+    except Exception:
+        return str(v)
+
+
+def estimate_prompt(data) -> int:
+    """Prompt tokens without the answer (F21.1): messages (str or parts), system, instructions, Responses `input`, tool definitions
+    and tool calls, plus a few tokens per message. ~3.5 characters per token; never throws on odd input."""
+    if not isinstance(data, dict):
+        return 0
+    chars = flat = msgs = 0
+    items = []
+    for key in ("messages", "input"):
+        v = data.get(key)
+        if isinstance(v, list):
+            items += v
+        elif isinstance(v, str):
+            chars += len(v); msgs += 1
+    for m in items:
+        msgs += 1
+        if isinstance(m, str):
+            chars += len(m)
+            continue
+        if not isinstance(m, dict):
+            continue
+        if "content" in m:
+            a, b = _content_chars(m.get("content"))
+        else:
+            a, b = _part_chars(m)                   # Responses items without content: function_call, function_call_output
+        chars += a; flat += b
+        for tc in m.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                chars += len(str(fn.get("name") or "")) + len(_dump(fn.get("arguments")))
+    for key in ("system", "instructions", "prompt"):          # prompt: legacy /v1/completions (str or list of str)
+        a, b = _content_chars(data.get(key))
+        chars += a; flat += b
+    tools = data.get("tools")
+    if isinstance(tools, list) and tools:
+        chars += len(_dump(tools))
+    return int(chars / CHARS_PER_TOKEN) + flat + MSG_OVERHEAD * msgs
+
+
+def out_tokens(data) -> int:
+    """the answer length the client asked for (0 = not set)"""
+    if not isinstance(data, dict):
+        return 0
+    for k in OUT_KEYS:
+        try:
+            v = int(data.get(k) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        if v > 0:
+            return v
+    return 0
+
+
+def margin(have: int) -> int:
+    """reserve between prompt + answer and the context end, for estimate errors (F21.2)"""
+    return max(256, int(have * 0.02))
+
+
+def fits(prompt: int, have, out: int = MIN_OUT) -> bool:
+    """does a deployment with context `have` hold this prompt plus `out` answer tokens (with reserve)?"""
+    if not have:
+        return True
+    return prompt + max(int(out or 0), 0) + margin(int(have)) <= int(have)
+
+
+def effective_ctx(loaded, loaded_context, context_length) -> int:
+    """Context a deployment really has (F21.4): the loaded context, else the model's maximum as the backend reports it,
+    else the cautious default."""
+    if loaded and loaded_context:
+        return int(loaded_context)
+    if context_length:
+        return int(context_length)
+    return DEFAULT_CTX
 
 
 def estimate_tokens(data) -> int:
-    """~3.5 chars per token over all message text plus max_tokens (F4a step 1; exact tokenizer later)."""
-    n = 0
-    for m in data.get("messages") or []:
-        c = m.get("content")
-        n += len(c) if isinstance(c, str) else sum(len(p.get("text", "")) for p in (c or []) if isinstance(p, dict))
-    n += len(str(data.get("system") or ""))
-    return int(n / 3.5) + int(data.get("max_tokens") or 0)
+    """prompt plus the answer length the client asked for (what a deployment holds if nothing is clamped)"""
+    return estimate_prompt(data) + out_tokens(data)
 
 
 def in_window(window, hour):
@@ -172,7 +304,139 @@ async def filter_tools(data):
 
 def local_key(meta, hops=0):
     """may `auto` pick an external provider for this key? Not for "nur lokal" keys (children's keys included), partners or forwarded requests."""
+    meta = meta if isinstance(meta, dict) else {}
     return bool(meta.get("local_only") or meta.get("partner") or meta.get("profile") == "kind" or hops)
+
+
+def must_stay_local(meta, hops=0, r=None, private=False) -> bool:
+    """F22.5: the request may only run on own devices: "nur lokal" keys, children, partners, forwarded requests (local_key),
+    an alias marked "immer lokal" (route-check says so), or an `auto` choice the privacy check kept local."""
+    return bool(local_key(meta, hops) or (r or {}).get("always_local") or private)
+
+
+def local_name(n):
+    return n if not isinstance(n, str) or n.startswith("local/") else "local/" + n
+
+
+def pin_local(data):
+    """F22.5: model and every fallback go to `local/<name>`. Melli registers such a twin for every local deployment and nothing else
+    under that name, so a pinned request can fail, but it can never reach an external provider or a partner."""
+    data["model"] = local_name(data.get("model"))
+    for key in ("fallbacks", "context_window_fallbacks"):
+        fb = data.get(key)
+        if fb is None:
+            continue
+        out = []
+        for x in fb if isinstance(fb, list) else []:
+            if isinstance(x, str):
+                out.append(local_name(x))
+            elif isinstance(x, dict):
+                out.append({local_name(k): [local_name(v) for v in (vs if isinstance(vs, list) else [vs]) if isinstance(v, str)]
+                            for k, vs in x.items() if isinstance(k, str)})
+        data[key] = out
+    md = data.get("metadata") if isinstance(data.get("metadata"), dict) else data.setdefault("metadata", {})
+    md["melli_local"] = True
+    return data
+
+
+CP_RETRY_S = 3.0               # F22.6: how long the hook keeps trying to reach control before it refuses the request
+CP_DOWN = "Melli: Steuerung nicht erreichbar, die Anfrage ist zur Sicherheit gesperrt. Bitte gleich noch einmal versuchen."
+
+
+async def cp_call(method, path, body=None, params=None, timeout=5.0):
+    """Ask the control plane -> its JSON object. Network trouble (and 5xx) is retried for ~3 s; after that, or on any other bad answer
+    (4xx, no JSON object), the request is refused with 503 (F22.6, fail-closed). Nothing here lets a request through unchecked."""
+    t0 = _time.monotonic()
+    why = ""
+    while True:
+        try:
+            hdr = {**H, "content-type": "application/json"} if body is not None else H
+            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=1.0)) as c:
+                r = await c.request(method, CP + path, params=params, headers=hdr,
+                                    content=json.dumps(body, default=str) if body is not None else None)
+            if r.status_code >= 500:
+                raise httpx.TransportError(f"HTTP {r.status_code}")
+            if r.status_code != 200:
+                why = f"HTTP {r.status_code}"
+                break
+            d = r.json()
+            if isinstance(d, dict):
+                return d
+            why = "keine gültige Antwort"
+            break
+        except httpx.TransportError as ex:            # connect refused/timeout, read timeout, 5xx: control restarting or gone
+            why = f"{type(ex).__name__}: {ex}"
+            if _time.monotonic() - t0 + 0.3 >= CP_RETRY_S:
+                print(f"[melli-hook] control unreachable ({path}): {why} -> 503", flush=True)
+                raise HTTPException(status_code=503, detail=CP_DOWN)
+            await asyncio.sleep(0.3)
+        except ValueError as ex:                      # not JSON
+            why = f"{type(ex).__name__}"
+            break
+    print(f"[melli-hook] control answered badly ({path}): {why} -> 503", flush=True)
+    raise HTTPException(status_code=503, detail=f"Melli: Steuerung antwortet nicht richtig ({why}), die Anfrage ist zur Sicherheit gesperrt.")
+
+
+async def route_check(model, need=None):
+    params = {"model": model}
+    if need:
+        params["need"] = int(need)
+    return await cp_call("GET", "/internal/route-check", params=params)
+
+
+CTX_CALLS = {"completion", "acompletion", "text_completion", "atext_completion", "anthropic_messages", "responses", "aresponses"}
+
+
+def too_big(prompt, have, cs=None):
+    """F21.3: OpenAI-style overflow error. The English part matches what OpenCode & co. read as "context full, please compact"
+    (`maximum context length is N tokens`, `context_length_exceeded`); the German part is for people."""
+    extra = " Das Modell könnte mit größerem Kontext neu geladen werden, das passiert noch nicht automatisch." if (cs or {}).get("reload_possible") else ""
+    need = prompt + MIN_OUT + margin(have)
+    msg = (f"This model's maximum context length is {int(have)} tokens. However, your request needs about {int(need)} tokens "
+           f"({int(prompt)} in the messages, at least {MIN_OUT} for the completion). Please reduce the length of the messages. "
+           f"(context_length_exceeded) Melli: Die Anfrage braucht ca. {int(prompt)} Token Kontext plus mindestens {MIN_OUT} für die Antwort, "
+           f"das größte passende Gerät hat {int(have)}.{extra}")
+    return HTTPException(status_code=400, detail=msg)
+
+
+def fit_context(data, r, prompt, call_type):
+    """F21.2/F21.3: prompt does not fit at all -> 400 (context_length_exceeded). Prompt fits but prompt + answer length does not ->
+    the answer length (max_tokens / max_completion_tokens / max_output_tokens) is clamped to what is left minus a reserve.
+    `have` from route-check is the LARGEST context among the online deployments; melli_need (prompt + answer + reserve) then makes
+    pick() send the request only to deployments that hold it, so a long answer is not cut short just because a small device exists."""
+    if call_type not in CTX_CALLS:
+        return data
+    md = data.get("metadata") if isinstance(data.get("metadata"), dict) else data.setdefault("metadata", {})
+    try:
+        have = int((r or {}).get("have") or 0)
+    except (TypeError, ValueError):
+        have = 0
+    cs = (r or {}).get("context_short")
+    if cs and not have:
+        try:
+            have = int(cs.get("have") or 0)
+        except (TypeError, ValueError, AttributeError):
+            have = 0
+    if not have:
+        return data                                    # nothing online: the offline/wake branch below explains it
+    if cs or not fits(prompt, have):
+        raise too_big(prompt, have, cs if isinstance(cs, dict) else None)
+    room = have - prompt - margin(have)
+    out = 0
+    for k in OUT_KEYS:
+        if data.get(k) is None:
+            continue
+        try:
+            v = int(data[k])
+        except (TypeError, ValueError):
+            continue
+        if v > room:
+            data[k] = room
+            md["melli_reason"] = " · ".join(x for x in (md.get("melli_reason", ""), f"Antwortlänge {v} auf {room} gekürzt (Kontext {have})") if x)
+            v = room
+        out = max(out, v)
+    md["melli_need"] = prompt + (out or MIN_OUT) + margin(have)
+    return data
 
 
 MEDIA_CALLS = {"transcription", "atranscription", "speech", "aspeech", "image_generation", "aimage_generation"}
@@ -185,14 +449,16 @@ async def ensure_started(model, rid):
     """Speech servers Melli keeps stopped until needed: control starts the container and answers once it is ready.
     Control unreachable or too old for this -> the request goes on as before."""
     try:
-        async with httpx.AsyncClient(timeout=ONDEMAND_WAIT_S) as c:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(ONDEMAND_WAIT_S, connect=2.0)) as c:
             r = await c.post(f"{CP}/internal/ondemand", json={"model": model, "id": rid}, headers=H)
         if r.status_code != 200:
-            return
+            return                                     # older control without on-demand servers
         d = r.json()
-    except Exception as ex:
-        print(f"[melli-hook] ondemand check failed: {type(ex).__name__}: {ex}", flush=True)
-        return
+        if not isinstance(d, dict):
+            raise ValueError("keine gültige Antwort")
+    except httpx.TransportError as ex:                 # F22.6: control gone -> refuse, never let LiteLLM decide alone
+        print(f"[melli-hook] ondemand check failed: {type(ex).__name__}: {ex} -> 503", flush=True)
+        raise HTTPException(status_code=503, detail=CP_DOWN)
     if not d.get("ok"):
         msg = "Melli: " + (d.get("error") or "Sprachdienst konnte nicht gestartet werden.")
         asyncio.create_task(post_flow({"kind": "end", "id": rid, "ok": False, "error": msg}))
@@ -205,6 +471,18 @@ def device_busy(device):
     return sum(n for did, n in INFLIGHT.items() if n and DEVOF.get(did) == device)
 
 
+def dep_ctx(d):
+    """context of a deployment for pick(). F21.4: a local device without a known context counts with the cautious default, never
+    as "fits"; external providers and partners are not ours to measure (None = no limit known)."""
+    mi = (d.get("model_info") or {}) if isinstance(d, dict) else {}
+    if mi.get("external") or mi.get("partner") or mi.get("placeholder") or mi.get("melli") is False:
+        return None
+    try:
+        return int(mi.get("ctx") or 0) or DEFAULT_CTX
+    except (TypeError, ValueError):
+        return DEFAULT_CTX
+
+
 def pick(deployments, need=0, device=None):
     """Melli's own choice (the LiteLLM router in this version ignores `order`): best rank wins, ties go to the device with the
     fewest running requests, then random. Rank comes from Melli (priority, loaded, strategy) via litellm_params.order.
@@ -215,10 +493,10 @@ def pick(deployments, need=0, device=None):
             deployments = mine
     skipped = []
     if need:
-        fits = [d for d in deployments if not (d.get("model_info") or {}).get("ctx") or (d.get("model_info") or {})["ctx"] >= need]
-        skipped = [d for d in deployments if d not in fits]
-        if fits:                                   # if NOTHING fits, keep everyone: the control plane's 413 message explains it better than a silent failure
-            deployments = fits
+        ok = [d for d in deployments if dep_ctx(d) is None or dep_ctx(d) >= need]
+        skipped = [d for d in deployments if d not in ok]
+        if ok:                                     # if NOTHING fits, keep everyone: the hook's context check already explained what it could
+            deployments = ok
     for d in deployments:
         mi = d.get("model_info") or {}
         if mi.get("id") and mi.get("device"):
@@ -237,7 +515,7 @@ def pick(deployments, need=0, device=None):
         if deployments and skipped_load:
             WHY[(deployments[0].get("model_info") or {}).get("id", "")] = "Laden vermieden: " + ", ".join(skipped_load) + " ist beschäftigt und müsste das Modell erst laden"
         if deployments and skipped:
-            WHY[(deployments[0].get("model_info") or {}).get("id", "")] = "übersprungen wegen Kontext: " + ", ".join(f"{(d.get('model_info') or {}).get('device', '?')} (Kontext {(d.get('model_info') or {}).get('ctx')} < {need} nötig)" for d in skipped)
+            WHY[(deployments[0].get("model_info") or {}).get("id", "")] = "übersprungen wegen Kontext: " + ", ".join(f"{(d.get('model_info') or {}).get('device', '?')} (Kontext {dep_ctx(d)} < {need} nötig)" for d in skipped)
         return list(deployments)
     def key(d):
         return ((d.get("litellm_params") or {}).get("order", 999), INFLIGHT[(d.get("model_info") or {}).get("id", "")])
@@ -248,7 +526,7 @@ def pick(deployments, need=0, device=None):
     label = lambda d: f"{(d.get('model_info') or {}).get('device', '?')} (Rang {(d.get('litellm_params') or {}).get('order', '?')}, {INFLIGHT[(d.get('model_info') or {}).get('id', '')]} laufen)"
     others = [label(d) for d in deployments if d is not chosen]
     WHY[(chosen.get("model_info") or {}).get("id", "")] = f"gewählt: {label(chosen)}" + (f" · Alternativen: {', '.join(others[:4])}" if others else " · einzige Möglichkeit") + (" · Gleichstand, zufällig/abwechselnd" if len(top) > 1 else "") \
-        + (" · übersprungen wegen Kontext: " + ", ".join(f"{(d.get('model_info') or {}).get('device', '?')} (Kontext {(d.get('model_info') or {}).get('ctx')} < {need} nötig)" for d in skipped) if skipped else "") \
+        + (" · übersprungen wegen Kontext: " + ", ".join(f"{(d.get('model_info') or {}).get('device', '?')} (Kontext {dep_ctx(d)} < {need} nötig)" for d in skipped) if skipped else "") \
         + (" · Laden vermieden: " + ", ".join(skipped_load) + " ist beschäftigt" if skipped_load else "")
     return [chosen]
 
@@ -266,7 +544,7 @@ async def wait_room(data):
     if not rid:
         return
     body = {"id": rid, "model": data["model"], "auto": bool(md.get("melli_auto")), "cat": md.get("melli_cat"), "alias": md.get("melli_alias"),
-            "need": estimate_tokens(data)}
+            "need": int(md.get("melli_need") or 0) or estimate_prompt(data) + max(out_tokens(data), MIN_OUT)}
     admitted = False
     t0 = _time.time()
     try:
@@ -313,8 +591,14 @@ async def post_leave(rid):
 class MelliHandler(CustomLogger):
     async def async_filter_deployments(self, model, healthy_deployments, messages, request_kwargs=None, parent_otel_span=None):
         try:
-            need = estimate_tokens({"messages": messages or [], "max_tokens": (request_kwargs or {}).get("max_tokens") or (request_kwargs or {}).get("max_completion_tokens") or 0})
             rk = request_kwargs or {}
+            md = rk.get("metadata") if isinstance(rk.get("metadata"), dict) else {}
+            try:
+                need = int(md.get("melli_need") or 0)          # set by the pre-call hook after clamping (F21): prompt + answer + reserve
+            except (TypeError, ValueError):
+                need = 0
+            if not need and messages:
+                need = estimate_prompt({"messages": messages, "tools": rk.get("tools")}) + max(out_tokens(rk), MIN_OUT) + 256
             chosen = pick(healthy_deployments, need, (rk.get("metadata") or {}).get("melli_device"))
             cid = rk.get("litellm_call_id") or (rk.get("metadata") or {}).get("melli_req")
             mi = (chosen[0].get("model_info") or {}) if len(chosen) == 1 else {}
@@ -393,122 +677,141 @@ class MelliHandler(CustomLogger):
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         self._done(kwargs, False, (str(kwargs.get("exception") or "") + " " + str(response_obj or ""))[:300], None, start_time, end_time)
 
+    async def async_filter_listed_models(self, user_api_key_dict, model_names):
+        """`local/` twins (F22.5) exist for routing only: normal keys do not see them in /v1/models. Admins (the master key, which
+        Melli's own sync uses on /model/info) see everything, so the sync keeps finding the twins it registered."""
+        try:
+            role = str(getattr(user_api_key_dict, "user_role", "") or "").lower()
+            if "admin" in role:
+                return list(model_names)
+            return [n for n in model_names if not (isinstance(n, str) and n.startswith("local/"))]
+        except Exception:
+            return list(model_names)
+
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
-        out = await self._pre_call(user_api_key_dict, cache, data, call_type)
-        if call_type in WAIT_CALLS and isinstance(out, dict) and out.get("model"):
-            await wait_room(out)
-        return out
+        try:
+            out = await self._pre_call(user_api_key_dict, cache, data, call_type)
+            if call_type in WAIT_CALLS and isinstance(out, dict) and out.get("model"):
+                await wait_room(out)
+            return out
+        except HTTPException:
+            raise                  # decisions of this hook (400/403/503/508) go to the client as they are
+        except Exception as ex:    # F22.6: a bug here must not let a request through unchecked (it could leave the network)
+            print(f"[melli-hook] ERROR in pre-call hook, request refused: {type(ex).__name__}: {ex}\n{traceback.format_exc()}", flush=True)
+            raise HTTPException(status_code=503, detail=f"Melli: interner Fehler bei der Prüfung der Anfrage ({type(ex).__name__}), die Anfrage ist zur Sicherheit gesperrt.")
 
     async def _pre_call(self, user_api_key_dict, cache, data, call_type):
+        if not isinstance(data, dict):
+            return data
         model = data.get("model")
-        if model and call_type in MEDIA_CALLS:       # speech-to-text, speech, images: no routing decisions here, but they belong in the live flow and the statistics
-            rid = str(data.get("litellm_call_id") or uuid.uuid4().hex[:10])
-            data.setdefault("metadata", {})["melli_req"] = rid
+        if not isinstance(model, str) or not model:
+            return data
+        meta = getattr(user_api_key_dict, "metadata", None)
+        meta = meta if isinstance(meta, dict) else {}
+        psr = data.get("proxy_server_request") if isinstance(data.get("proxy_server_request"), dict) else {}
+        hdrs = {str(k).lower(): v for k, v in (psr.get("headers") if isinstance(psr.get("headers"), dict) else {}).items()}
+        try:
+            hops = int(hdrs.get("x-melli-hops", 0) or 0)
+        except (TypeError, ValueError):
+            hops = 0
+        if call_type not in MEDIA_CALLS and call_type not in CALLS:
+            return data
+        if not isinstance(data.get("metadata"), dict):
+            data["metadata"] = {}
+        rid = str(data.get("litellm_call_id") or uuid.uuid4().hex[:10])    # same id LiteLLM hands to the later hooks
+        data["metadata"]["melli_req"] = rid
+        # F16: requests that arrive from a partner (key metadata) or carry hops stay on local devices, never forwarded again
+        if meta.get("partner") or hops >= 1:
+            if hops > 1:
+                raise HTTPException(status_code=508, detail="Melli: zu viele Spruenge (Schleife verhindert)")
+            if meta.get("partner") and not in_window(meta.get("window"), _time.localtime().tm_hour):
+                raise HTTPException(status_code=403, detail="Melli: ausserhalb des freigegebenen Zeitfensters")
+        pinned = model.startswith("local/")             # asked for a twin directly: stays local as well
+        base = model[6:] if pinned else model
+        if call_type in MEDIA_CALLS:                     # speech-to-text, speech, images: no routing decisions, but the same local rules (F22.3/F22.5)
             who = client_identity(data, user_api_key_dict)
             asyncio.create_task(post_flow({"kind": "start", "id": rid, "model": model, "stream": False, "client": who["key_alias"] or "client", **who}))
+            r = await route_check(base)
+            if r.get("always_local") and meta.get("partner"):
+                raise HTTPException(status_code=403, detail=f"Melli: {base} ist nicht für Partner freigegeben (immer lokal).")
+            if pinned or must_stay_local(meta, hops, r):
+                if r.get("rule") == "extern":
+                    raise HTTPException(status_code=503, detail=f"Modell {base} ist nur extern verfügbar; diese Anfrage muss lokal bleiben.")
+                pin_local(data)
             if call_type in AUDIO_CALLS:
-                await ensure_started(model, rid)
+                await ensure_started(base, rid)
             try:                                              # LiteLLM calls no per-deployment hook for these calls: look the server up ourselves so the flow shows where it runs
                 from litellm.proxy.proxy_server import llm_router
-                deps = [d for d in (llm_router.get_model_list(model_name=model) or []) if (d.get("model_info") or {}).get("mode")]
+                deps = [d for d in (llm_router.get_model_list(model_name=data["model"]) or []) if (d.get("model_info") or {}).get("mode")]
                 one = pick(deps)
                 if len(one) == 1:
-                    self._dispatch({"litellm_call_id": rid, "model_info": one[0]["model_info"], "model": model, "litellm_params": {"metadata": data["metadata"]}}, "media")
+                    self._dispatch({"litellm_call_id": rid, "model_info": one[0]["model_info"], "model": data["model"], "litellm_params": {"metadata": data["metadata"]}}, "media")
             except Exception as ex:
                 print(f"[melli-hook] media dispatch failed: {type(ex).__name__}: {ex}", flush=True)
             return data
-        if not model or call_type not in {"completion", "acompletion", "text_completion", "atext_completion", "anthropic_messages", "embeddings", "aembedding", "responses", "aresponses"}:
-            return data
-        rid = str(data.get("litellm_call_id") or uuid.uuid4().hex[:10])    # same id LiteLLM hands to the later hooks
-        data.setdefault("metadata", {})["melli_req"] = rid
         if not DEBUG_ONCE.get("req"):
             DEBUG_ONCE["req"] = True
-            psr = data.get("proxy_server_request") or {}
-            hd = {k.lower(): v for k, v in (psr.get("headers") or {}).items()}
-            print(f"[melli-hook] request shape: data_keys={sorted(data)[:25]} psr_keys={sorted(psr)} header_keys={sorted(hd)} ua={hd.get('user-agent')!r} xff={hd.get('x-forwarded-for')!r} host={hd.get('host')!r} client={psr.get('client')!r} ip_fields={[ (k, str(v)[:40]) for k, v in data.items() if 'ip' in k.lower() or 'client' in k.lower() ]}", flush=True)
-        if not DEBUG_ONCE.get("start"):
-            DEBUG_ONCE["start"] = True
-            print(f"[melli-hook] ids at start: litellm_call_id={data.get('litellm_call_id')} rid={rid} keys={sorted(k for k in data if 'id' in k.lower())}", flush=True)
+            print(f"[melli-hook] request shape: data_keys={sorted(data)[:25]} psr_keys={sorted(psr)} header_keys={sorted(hdrs)} ua={hdrs.get('user-agent')!r} xff={hdrs.get('x-forwarded-for')!r} host={hdrs.get('host')!r}", flush=True)
         who = client_identity(data, user_api_key_dict)
         if not DEBUG_ONCE.get("md"):
             DEBUG_ONCE["md"] = True
             print(f"[melli-hook] metadata keys={sorted((data.get('metadata') or {}))[:30]} ip={who['ip']!r} ua={who['ua']!r} tag={who['tag']!r}", flush=True)
         asyncio.create_task(post_flow({"kind": "start", "id": rid, "model": model, "stream": bool(data.get("stream")), "client": who["key_alias"] or "client", **who}))
-        # F16: requests that arrive from a partner (key metadata) or carry hops are pinned to local devices, never forwarded again
-        import time as _t
-        meta = (getattr(user_api_key_dict, "metadata", None) or {})
         if call_type not in ("embeddings", "aembedding"):
             apply_profile(data, meta, call_type)
             if meta.get("melli_toolfilter"):
                 await filter_tools(data)
-        hdrs = {k.lower(): v for k, v in ((data.get("proxy_server_request") or {}).get("headers") or {}).items()}
-        try:
-            hops = int(hdrs.get("x-melli-hops", 0))
-        except ValueError:
-            hops = 0
-        if meta.get("partner") or hops >= 1:
-            if hops > 1:
-                raise HTTPException(status_code=508, detail="Melli: zu viele Spruenge (Schleife verhindert)")
-            if meta.get("partner") and not in_window(meta.get("window"), _t.localtime().tm_hour):
-                raise HTTPException(status_code=403, detail="Melli: ausserhalb des freigegebenen Zeitfensters")
-            if not model.startswith("local/"):
-                data["model"] = model = "local/" + model
-        if model == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
-            try:
-                payload = {**{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}, "local_only": local_key(meta, hops)}
-                async with httpx.AsyncClient(timeout=5) as c:
-                    d = (await c.post(f"{CP}/internal/decide", content=json.dumps(payload, default=str), headers={**H, "content-type": "application/json"})).json()
-                if d.get("model"):
-                    data["model"] = model = d["model"]
-                    data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=d.get("cat"), melli_loading=bool(d.get("loading")))       # the waiting room may switch it, never to a smaller class
-                    if d.get("fallbacks"):
-                        data["fallbacks"] = list(d["fallbacks"])          # LiteLLM tries these next if the chosen model fails
-                    data.setdefault("metadata", {})["melli_reason"] = d.get("reason", ""); data["metadata"]["melli_detail"] = d.get("detail", "")
-                else:
-                    raise HTTPException(status_code=503, detail="auto: kein Modell im Pool verfügbar.")
-            except HTTPException:
-                raise
-            except Exception as ex:
-                print(f"[melli-hook] auto decision failed: {type(ex).__name__}: {ex}", flush=True)
-        try:
-            async with httpx.AsyncClient(timeout=5) as c:
-                r = (await c.get(f"{CP}/internal/route-check", params={"model": model, "need": estimate_tokens(data)}, headers=H)).json()
-                cs = r.get("context_short")
-                if cs and call_type in ("completion", "acompletion", "anthropic_messages"):
-                    extra = " (das Modell könnte mit größerem Kontext neu geladen werden, das passiert noch nicht automatisch)" if cs.get("reload_possible") else ""
-                    raise HTTPException(status_code=413, detail=f"Anfrage braucht ca. {cs['need']} Token Kontext, verfügbar sind {cs['have']}{extra}.")
-                apply_limits(data, r)
-                if r.get("alias_strategy") == "auto" and call_type in ("completion", "acompletion", "anthropic_messages"):
-                    dd = (await c.post(f"{CP}/internal/decide", content=json.dumps({"alias": model, "local_only": local_key(meta, hops), **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}}, default=str), headers={**H, "content-type": "application/json"})).json()
-                    if dd.get("model"):
-                        data.setdefault("metadata", {}).update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=model, melli_loading=bool(dd.get("loading")))
-                        data["model"] = dd["model"]
-                        data.setdefault("metadata", {})["melli_reason"] = dd.get("reason", ""); data["metadata"]["melli_detail"] = dd.get("detail", "")
-                        apply_limits(data, r)                  # again: a model that is loaded first gets more time
-                        if dd.get("fallbacks"):
-                            data["fallbacks"] = list(dd["fallbacks"])
-                        return data
-                local_only = bool((getattr(user_api_key_dict, "metadata", None) or {}).get("local_only"))
-                rule = r.get("rule", "lokal")
-                if local_only and rule == "extern":
-                    raise HTTPException(status_code=503, detail=f"Modell {model} ist nur extern verfügbar; dieser Schlüssel ist auf lokal beschränkt.")
-                if local_only and (rule == "lokal-sonst-extern" or r.get("has_remote")) and not model.startswith("local/"):
-                    data["model"] = "local/" + model          # F9.6: only local deployments are candidates
-                if r.get("online") or not r.get("known"):
-                    return data
-                if rule != "lokal" and not local_only:
-                    return data                                # F9.3: local first (LiteLLM order), then external
-                if r.get("wake"):
-                    w = (await httpx.AsyncClient(timeout=130).post(f"{CP}/internal/wake", json={"model": model, "wait": 120}, headers=H)).json()
-                    if w.get("woke"):
-                        return data
-        except HTTPException:
-            raise                  # decisions of this hook (503) must never be swallowed
-        except Exception:
-            return data  # scheduler unreachable -> LiteLLM decides
+        prompt = estimate_prompt(data)                   # after profile hint and tool filter: what really goes to the model (F21.1)
+        local = pinned or local_key(meta, hops)
+        md = data["metadata"]
+        if base == "auto" and call_type in CHAT_CALLS:
+            d = await cp_call("POST", "/internal/decide", body={**{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}, "local_only": local, "prompt_tokens": prompt})
+            if not d.get("model"):
+                raise HTTPException(status_code=503, detail="auto: kein Modell im Pool verfügbar.")
+            data["model"] = base = d["model"]
+            md.update(melli_auto=True, melli_cat=d.get("cat"), melli_loading=bool(d.get("loading")))       # the waiting room may switch it, never to a smaller class
+            data["fallbacks"] = list(d.get("fallbacks") or [])                                             # LiteLLM tries these next if the chosen model fails
+            md["melli_reason"] = d.get("reason", ""); md["melli_detail"] = d.get("detail", "")
+            local = local or bool(d.get("private"))     # the privacy check kept it local: no fallback may go out either
+        r = await route_check(base, prompt)
+        if r.get("always_local") and meta.get("partner"):
+            raise HTTPException(status_code=403, detail=f"Melli: {base} ist nicht für Partner freigegeben (immer lokal).")
+        local = must_stay_local(meta, hops, r, local)
+        apply_limits(data, r)
+        if r.get("alias_strategy") == "auto" and call_type in CHAT_CALLS:
+            dd = await cp_call("POST", "/internal/decide", body={"alias": base, "local_only": local, "prompt_tokens": prompt, **{k: data.get(k) for k in ("messages", "max_tokens", "tools", "system")}})
+            if dd.get("model"):
+                md.update(melli_auto=True, melli_cat=dd.get("cat"), melli_alias=base, melli_loading=bool(dd.get("loading")))
+                data["model"] = dd["model"]
+                md["melli_reason"] = dd.get("reason", ""); md["melli_detail"] = dd.get("detail", "")
+                apply_limits(data, r)                  # again: a model that is loaded first gets more time
+                data["fallbacks"] = list(dd.get("fallbacks") or [])
+                local = local or bool(dd.get("private"))
+                r2 = await route_check(dd["model"], prompt)       # context of the model that will really answer
+                fit_context(data, r2, prompt, call_type)
+                if local:
+                    if r2.get("rule") == "extern":
+                        raise HTTPException(status_code=503, detail=f"Modell {dd['model']} ist nur extern verfügbar; diese Anfrage muss lokal bleiben.")
+                    pin_local(data)
+                return data
+        fit_context(data, r, prompt, call_type)
+        rule = r.get("rule", "lokal")
+        if local:
+            if rule == "extern":
+                raise HTTPException(status_code=503, detail=f"Modell {base} ist nur extern verfügbar; diese Anfrage muss lokal bleiben.")
+            pin_local(data)                              # F22.5/F9.6: only local deployments are candidates, fallbacks included
+        if r.get("online") or not r.get("known"):
+            return data
+        if rule != "lokal" and not local:
+            return data                                # F9.3: local first (LiteLLM order), then external
+        if r.get("wake"):
+            async with httpx.AsyncClient(timeout=httpx.Timeout(130, connect=2.0)) as c:
+                w = (await c.post(f"{CP}/internal/wake", json={"model": base, "wait": 120}, headers=H)).json()
+            if isinstance(w, dict) and w.get("woke"):
+                return data
         names = ", ".join(r.get("offline") or ["unbekannt"])
         verb = "ist" if len(r.get("offline") or []) <= 1 else "sind"
-        raise HTTPException(status_code=503, detail=f"Modell {model} liegt nur auf {names}, und der {verb} aus." if r.get("offline") else f"Modell {model} ist gerade nicht verfügbar.")
+        raise HTTPException(status_code=503, detail=f"Modell {base} liegt nur auf {names}, und der {verb} aus." if r.get("offline") else f"Modell {base} ist gerade nicht verfügbar.")
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         self._done(kwargs, True, "", response_obj, start_time, end_time)
