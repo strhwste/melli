@@ -71,6 +71,8 @@ def can_switch_off(d: dict) -> tuple[bool, str]:
         return False, "Die Steckdose misst keinen Strom, Melli könnte nicht prüfen, ob der Rechner wirklich aus ist"
     if not d.get("ssh_user"):
         return False, "Kein SSH-Nutzer eingetragen, Melli kann den Rechner nicht herunterfahren"
+    if not ssh.ssh_enabled():
+        return False, "SSH ist abgeschaltet, Melli kann den Rechner nicht herunterfahren"
     if d.get("device_class") == "mobil":
         return False, "Handys werden nie geschaltet"
     if is_pool_host(d):

@@ -9,6 +9,7 @@ def load() -> dict:
         "internal_token": os.environ.get("MELLI_INTERNAL_TOKEN", ""),
         "admin_password": os.environ.get("MELLI_ADMIN_PASSWORD", ""),
         "ssh_passphrase": os.environ.get("MELLI_SSH_PASSPHRASE", ""),
+        "ssh": os.environ.get("MELLI_SSH", "on"),        # F22.7: "off" switches off everything that reaches other machines over SSH/Ansible
         "bind": os.environ.get("MELLI_BIND", "0.0.0.0"),
         "port": int(os.environ.get("MELLI_PORT", "8770")),
         "scan_interval": 60, "health_s": 10, "health_mobile_s": 60, "connect_timeout": 0.3, "parallel": 64,

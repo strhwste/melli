@@ -69,6 +69,13 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(401, "login required")
         return True
 
+    ssh.bind(engine.s)
+
+    def ssh_on():
+        """F22.7: routes that reach other machines over SSH or Ansible answer 403 when SSH is switched off."""
+        if not ssh.ssh_enabled(cfg):
+            raise HTTPException(403, ssh.OFF_NOTE)
+
     def internal(request: Request):
         t = cfg.get("internal_token")
         if not t or request.headers.get("x-melli-internal") != t:
@@ -337,7 +344,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     # ---- settings ----
     from . import preset
-    SETTABLE = {"auto_opts", "tool_filter", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "decision_keep", "privacy", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s"}
+    SETTABLE = {"auto_opts", "tool_filter", "request_limits", "kwh_price", "currency", "ref_price", "openrouter_map", "usd_rate", "app_patterns", "auto_tiers", "auto_mode", "waitroom", "decision_embedding", "strategy_default", "decision_model", "decision_keep", "privacy", "model_descriptions", "mqtt_host", "mqtt_port", "mqtt_user", "ha_url", "plug_off_watts", "agent_url", "subnet", "extra_ports", "scan_interval", "health_s", "auto_accept", "arp_poke", "health_mobile_s", "ssh"}
 
     @app.get("/api/settings", dependencies=[Depends(authed)])
     def get_settings():
@@ -413,7 +420,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.get("/api/about", dependencies=[Depends(authed)])
     def about():
         from . import version
-        return {**version.info(), "recent": list(reversed(version.recent()))[:15]}
+        return {**version.info(), "recent": list(reversed(version.recent()))[:15], "ssh": ssh.ssh_enabled(cfg)}
 
     @app.post("/api/restart", dependencies=[Depends(authed)])
     async def restart():
@@ -537,7 +544,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
     # ---- SSH: trust, quick actions, terminal (F7) ----
-    @app.post("/api/devices/{did}/ssh/trust", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/ssh/trust", dependencies=[Depends(authed), Depends(ssh_on)])
     async def ssh_trust(did: int, body: dict):
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         _, fp = await ssh.host_fingerprint(d["last_ip"], int(d["ssh_port"] or 22))
@@ -546,7 +553,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         db.update("devices", "id", did, ssh_host_key=fp)
         return {"ok": True, "fingerprint": fp}
 
-    @app.get("/api/devices/{did}/ssh/fingerprint", dependencies=[Depends(authed)])
+    @app.get("/api/devices/{did}/ssh/fingerprint", dependencies=[Depends(authed), Depends(ssh_on)])
     async def ssh_fp(did: int):
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         try:
@@ -567,7 +574,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
     def list_actions():
         return actions()
 
-    @app.post("/api/devices/{did}/actions/{action}", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/actions/{action}", dependencies=[Depends(authed), Depends(ssh_on)])
     async def run_action(did: int, action: str, body: dict | None = None):
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         a = next((x for x in actions() if x["name"] == action), None)
@@ -601,6 +608,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not tok or sessions.get(tok, 0) < time.time():
             await ws.close(code=4401); return
         await ws.accept()
+        if not ssh.ssh_enabled(cfg):                         # F22.7
+            await ws.send_text(f"\r\n[melli] {ssh.OFF_NOTE}\r\n"); await ws.close(code=4403); return
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
         try:
             conn = await ssh.connect(cfg, d)
@@ -679,9 +688,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.get("/api/setup/bausteine", dependencies=[Depends(authed)])
     def bausteine():
         from . import setup as st
-        return st.BAUSTEINE
+        return st.BAUSTEINE if ssh.ssh_enabled(cfg) else {}      # F22.7: nothing to choose when SSH is off
 
-    @app.post("/api/devices/{did}/setup", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/setup", dependencies=[Depends(authed), Depends(ssh_on)])
     async def device_setup(did: int, body: dict):
         """Dry run (check=true) first; applying needs the device name typed as confirmation (N15). Streams live output (F14.4)."""
         from . import setup as st
@@ -908,7 +917,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         except Exception as ex:
             raise HTTPException(502, f"{d['display_name']}: {type(ex).__name__}: {ex}")
 
-    @app.post("/api/devices/{did}/inventory", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/inventory", dependencies=[Depends(authed), Depends(ssh_on)])
     async def inventory(did: int):
         from . import inventory as inv
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
@@ -1097,6 +1106,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             engine.ondemand.configure(eid, None)
             db.log(e["device_id"], "ondemand-off", "")
             return {"ok": True, "note": "Läuft wieder dauerhaft, wenn du ihn startest. Melli stoppt ihn nicht mehr."}
+        ssh_on()                                        # F22.7: switching on means Melli starts/stops it over SSH
         if not e["ssh_user"]:
             raise HTTPException(400, "Dafür braucht Melli SSH-Zugang zu diesem Rechner (Einstellungen → SSH einrichten).")
         name = str(body.get("container") or "").strip()
@@ -1227,7 +1237,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
                     {"name": "Home Assistant", "text": "Geräte und Szenen steuern: oben unter „Server hinzufügen“ (braucht einen Zugriffstoken)."},
                     {"name": "Context7 (Fremddienst)", "text": "Aktuelle Programmierdokumentation. Läuft bei einem Anbieter im Internet, deine Suchbegriffe verlassen also dein Netz."}]}
 
-    @app.post("/api/mcp/launch", dependencies=[Depends(authed)])
+    @app.post("/api/mcp/launch", dependencies=[Depends(authed), Depends(ssh_on)])
     async def mcp_launch(body: dict):
         c = next((x for x in MCP_CATALOG if x["key"] == body.get("key")), None)
         d = db.one("SELECT * FROM devices WHERE id=?", (body.get("device_id"),))
@@ -1344,7 +1354,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             inner = ("exec npx -y supergateway --stdio " + shlex.quote(" ".join(shlex.quote(t) for t in tokens)) + " --outputTransport streamableHttp --port 8080 --host 0.0.0.0 --stateful")
         return (f"docker rm -f {name} >/dev/null 2>&1; docker run -d --name {name} --restart unless-stopped -p {port}:8080 --memory 400m {envf} {image} sh -c {shlex.quote(inner)}")
 
-    @app.post("/api/mcp/install", dependencies=[Depends(authed)])
+    @app.post("/api/mcp/install", dependencies=[Depends(authed), Depends(ssh_on)])
     async def mcp_install(body: dict):
         """Install something found in the registry. remote: register the URL. package: run it in a container on the chosen machine and register that."""
         name = _slug(str(body.get("name", "")))
@@ -1444,6 +1454,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
 
     @app.delete("/api/mcp/{sid}", dependencies=[Depends(authed)])
     async def mcp_delete(sid: str):
+        if sid in _launched():
+            ssh_on()                                          # F22.7: its container could not be removed, Melli would forget it
         await _mcp("DELETE", f"/v1/mcp/server/{sid}")
         run = _launched(); info = run.pop(sid, None)
         if info and info.get("search_tool_id"):
@@ -1506,7 +1518,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
                 out["api_ok"] = False
         return out
 
-    @app.post("/api/hermes/start", dependencies=[Depends(authed)])
+    @app.post("/api/hermes/start", dependencies=[Depends(authed), Depends(ssh_on)])
     async def hermes_start(body: dict):
         """First start: own LiteLLM key, config pointing at the pool, dashboard sign-in the user typed."""
         if (db.get("hermes", {}) or {}).get("device_id"):
@@ -1534,7 +1546,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         db.log(d["id"], "hermes-started", "")
         return {"ok": True, "note": "Hermes startet (beim ersten Mal 1–2 Minuten). Danach unter „Hermes öffnen“ mit deinem Benutzernamen anmelden."}
 
-    @app.post("/api/hermes/{action}", dependencies=[Depends(authed)])
+    @app.post("/api/hermes/{action}", dependencies=[Depends(authed), Depends(ssh_on)])
     async def hermes_action(action: str):
         cmds = {"stop": (hm.stop_cmd(), None, 60), "resume": (hm.resume_cmd(), None, 60), "update": ("sh -s", hm.update_script(), 600)}
         if action not in cmds:
@@ -1553,7 +1565,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(404, "Hermes ist nicht eingerichtet")
         return {"key": k}
 
-    @app.delete("/api/hermes", dependencies=[Depends(authed)])
+    @app.delete("/api/hermes", dependencies=[Depends(authed), Depends(ssh_on)])
     async def hermes_remove():
         d = _hermes_dev()
         await _hermes_ssh(d, hm.remove_cmd(), timeout=60)
@@ -1840,7 +1852,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             raise HTTPException(404, "unknown device")
         return res
 
-    @app.post("/api/devices/{did}/agent", dependencies=[Depends(authed)])
+    @app.post("/api/devices/{did}/agent", dependencies=[Depends(authed), Depends(ssh_on)])
     async def agent_install(did: int):
         """Install or update the agent over SSH and check that its first report arrives."""
         from . import agentinstall
@@ -1858,7 +1870,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         engine.bus.publish("devices")
         return r
 
-    @app.delete("/api/devices/{did}/agent", dependencies=[Depends(authed)])
+    @app.delete("/api/devices/{did}/agent", dependencies=[Depends(authed), Depends(ssh_on)])
     async def agent_remove(did: int):
         from . import agentinstall
         d = db.one("SELECT * FROM devices WHERE id=?", (did,))
@@ -1930,7 +1942,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
             out["hints"].append("Für eine https-Adresse (nötig, um Melli auf dem Handy als App zu installieren) auf dem Pool-Rechner: tailscale serve --bg 8770")
         return out
 
-    @app.get("/api/ssh/public-key", dependencies=[Depends(authed)])
+    @app.get("/api/ssh/public-key", dependencies=[Depends(authed), Depends(ssh_on)])
     def ssh_public_key():
         """Melli's SSH public key: add it to ~/.ssh/authorized_keys on a machine so Melli can open terminals and run setup there."""
         import asyncssh

@@ -26,7 +26,8 @@ def build_cmd(playbook, ip, user, port, keyfile, known_hosts, endpoint, tags, ch
 
 
 async def run(cfg, dev, playbook, tags, check, endpoint, sudo_password=None):
-    """async generator of output lines. Raises PermissionError if the SSH host key is not confirmed."""
+    """async generator of output lines. Raises PermissionError if the SSH host key is not confirmed, ssh.SshDisabled when SSH is off (F22.7)."""
+    ssh.require(cfg)
     host, port = dev["last_ip"], int(dev["ssh_port"] or 22)
     key, fp = await ssh.host_fingerprint(host, port)
     if not dev["ssh_host_key"] or dev["ssh_host_key"] != fp:

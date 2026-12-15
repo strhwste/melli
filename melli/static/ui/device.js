@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { html, Icon, api, toast, copy, fmtTime } from './core.js';
+import { html, Icon, api, toast, copy, fmtTime, useSsh } from './core.js';
 
 const Field = ({ label, hint, children }) => html`<label class="field"><span class="fl">${label}</span>${children}${hint ? html`<span class="dim fh">${hint}</span>` : ''}</label>`;
 
@@ -29,7 +29,8 @@ export function DeviceHardware({ d, patch }) {
 /* The Melli agent: installed over SSH, reports busy (games, listed programs, video), battery and GPU. */
 function DeviceAgent({ d }) {
   const [busy, setBusy] = useState(''), [res, setRes] = useState(null);
-  if (d.device_class === 'mobil' || d.device_class === 'iot') return null;
+  const sshOn = useSsh();
+  if (!sshOn || d.device_class === 'mobil' || d.device_class === 'iot') return null;   // F22.7: installed over SSH
   const inst = d.agent_installed, seen = d.agent_seen, ago = seen ? Math.round(Date.now() / 1000 - seen) : null;
   const run = async (method) => {
     if (method === 'DELETE' && !confirm(`Melli-Agent von ${d.display_name} entfernen?`)) return;
@@ -53,6 +54,7 @@ function DeviceAgent({ d }) {
 /* Plug from Home Assistant: live watts, how to wake, safe switch-off and what the machine needs for it. */
 const KIND = { wake: 'Aufgeweckt', 'auto-wake': 'Aufgeweckt für Anfrage', 'wake-failed': 'Aufwecken fehlgeschlagen', 'wake-no-server': 'Aufgeweckt, aber kein Server', 'auto-off': 'Ausschalten', 'auto-off-failed': 'Nicht ausgeschaltet' };
 function DevicePower({ d, patch }) {
+  const sshOn = useSsh();
   const pn = d.power_now || {}, plug = !!d.ha_switch_entity, via = d.wake_via || 'wol';
   if (!d.ha_power_entity && !plug) return html`<div class="dim" style="margin-top:12px;font-size:13px"><${Icon} name="plug" size=${14}/> Hängt dieser Rechner an einer Steckdose mit Strommessung? Zuordnen unter Einstellungen → Strom & Kosten. Dann kann Melli ihn auch über die Steckdose einschalten und sicher ausschalten.</div>`;
   const off = async () => { if (!confirm(`${d.display_name} jetzt herunterfahren und danach die Steckdose ausschalten?\n\nLäuft er, fährt Melli ihn herunter (Windows zeigt 1 Minute vorher eine Meldung) und schaltet den Strom erst ab, wenn er aus ist. Ist er schon aus oder im Standby, geht die Steckdose sofort aus.`)) return; try { toast((await api(`/api/devices/${d.id}/switch-off`, { method: 'POST' })).note); } catch (e) { toast(e.message); } };
@@ -72,7 +74,7 @@ function DevicePower({ d, patch }) {
       ${usesPlug ? html`<li><b>BIOS:</b> „Restore on AC Power Loss“ bzw. „Nach Stromausfall“ auf <b>Einschalten</b>. Sonst bleibt er nach „Steckdose an“ aus und nur Wake-on-LAN hilft.</li>` : ''}
       <li><b>Automatische Anmeldung</b> im Betriebssystem (Windows: <span class="mono">netplwiz</span>, Mac: Benutzer und Gruppen, Linux: Anmeldebildschirm). LM Studio startet sonst erst, wenn sich jemand anmeldet.</li>
       <li><b>LM Studio:</b> „Server beim Anmelden starten“ aktivieren (Ollama läuft unter Linux von selbst).</li>
-      ${d.sleep_after_min || d.switch_off_ok ? html`<li><b>Herunterfahren per SSH:</b> SSH-Nutzer ${d.ssh_user ? html`<span class="pill ok">${d.ssh_user}</span>` : html`<span class="pill busy">fehlt</span>`}. Windows braucht nichts weiter. Linux/Mac: Herunterfahren ohne Passwort erlauben, mit <span class="mono">sudo visudo -f /etc/sudoers.d/melli</span> diese Zeile eintragen:
+      ${sshOn && (d.sleep_after_min || d.switch_off_ok) ? html`<li><b>Herunterfahren per SSH:</b> SSH-Nutzer ${d.ssh_user ? html`<span class="pill ok">${d.ssh_user}</span>` : html`<span class="pill busy">fehlt</span>`}. Windows braucht nichts weiter. Linux/Mac: Herunterfahren ohne Passwort erlauben, mit <span class="mono">sudo visudo -f /etc/sudoers.d/melli</span> diese Zeile eintragen:
         <div class="row" style="gap:8px;margin-top:4px"><code class="mono" style="font-size:12px;overflow-wrap:anywhere">${sudo}</code><button class="btn sm" onClick=${() => copy(sudo)}><${Icon} name="copy" size=${12}/></button></div></li>` : ''}
       <li>Beim ersten Aufwecken prüft Melli, ob alles klappt. Hat der Rechner Strom, aber kein Server antwortet, steht das oben.</li></ol></details>` : ''}</div>`;
 }
@@ -80,6 +82,7 @@ function DevicePower({ d, patch }) {
 /* Read-only look at the machine (F14.1). */
 export function DeviceInventory({ d, onPick }) {
   const [r, setR] = useState(null), [busy, setBusy] = useState(false);
+  if (!useSsh()) return null;                                                          // F22.7: reads over SSH
   const run = async () => { setBusy(true); try { setR(await api(`/api/devices/${d.id}/inventory`, { method: 'POST' })); } catch (e) { toast(e.message); } setBusy(false); };
   return html`<div class="card sec"><div class="row"><div class="sp"><h3>Inventur</h3><p class="dim" style="margin:2px 0 0">Liest nur: Betriebssystem, Prozessor, Speicher, Grafikkarte und welche Werkzeuge installiert sind. Ändert nichts.</p></div>
     <button class="btn" disabled=${busy || !d.ssh_user} onClick=${run}><${Icon} name="search" size=${14}/>${busy ? 'Lese …' : 'Inventur lesen'}</button></div>
@@ -94,7 +97,9 @@ export function DeviceInventory({ d, onPick }) {
 /* One-click setup with Ansible: always a dry run first, applying needs the machine's name typed in (F14, N15). */
 export function DeviceSetup({ d }) {
   const [bs, setBs] = useState({}), [sel, setSel] = useState({ opencode_config: true }), [out, setOut] = useState(''), [busy, setBusy] = useState(false);
-  useEffect(() => { api('/api/setup/bausteine').then(setBs).catch(() => {}); }, []);
+  const sshOn = useSsh();
+  useEffect(() => { api('/api/setup/bausteine').then(setBs).catch(() => {}); }, [sshOn]);
+  if (!sshOn) return null;                                                             // F22.7: Ansible goes over SSH
   const chosen = Object.keys(sel).filter((k) => sel[k]);
   const ROOT = ['tmux', 'ollama', 'wol', 'firewall', 'sleep_sudo', 'tailscale'];
   const run = async (opts) => {
