@@ -50,6 +50,7 @@ class T(unittest.TestCase):
     def test_fingerprint_strata(self):
         def mk(state):   # recorded from a live Strata (shortened): /v1/models only, everything else 404
             return fake_server({"/v1/models": {"object": "list", "data": [{"id": "qwen4-35b-a3b-gsq-rco-iq3_xxs", "owned_by": "strata", "status": {"value": state},
+                                "architecture": {"input_modalities": ["text", "image"]},
                                 "context_length": 131072, "meta": {"n_ctx": 131072}}]}})
         up, sleeping = mk("loaded"), mk("unloaded")
         a = asyncio.run(plugins.fingerprint(self.e.http, "127.0.0.1", up.server_address[1]))
@@ -59,7 +60,17 @@ class T(unittest.TestCase):
         up.shutdown(); sleeping.shutdown(); docs.shutdown()
         self.assertEqual((a.server_type, a.models[0].loaded, a.models[0].context_length), ("strata", True, 131072))
         self.assertEqual((b.server_type, b.models[0].loaded), ("strata", False))
+        self.assertIs(a.models[0].vision, True)                     # live: Strata reports input_modalities
+        self.assertIsNone(plugins.Model("x").vision)
         self.assertEqual(c.server_type, "strata")
+
+    def test_vision_rows(self):
+        from melli import auto
+        rows = [{"m": "text", "vision": 0}, {"m": "unk", "vision": None}, {"m": "vlm", "vision": 1}]
+        self.assertEqual([r["m"] for r in auto.vision_rows(rows)[0]], ["vlm"])
+        self.assertEqual([r["m"] for r in auto.vision_rows(rows[:2])[0]], ["unk"])
+        out, note = auto.vision_rows(rows[:1])
+        self.assertEqual([r["m"] for r in out], ["text"]); self.assertIn("Achtung", note)
 
     def test_fingerprint_lmstudio(self):
         srv = fake_server(LMS)

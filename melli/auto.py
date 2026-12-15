@@ -94,7 +94,7 @@ CAT_LABEL = {"gross": "groß"}          # internal keys stay ASCII, people read 
 
 def available_rows(engine) -> list[dict]:
     rows = engine.db.q("""SELECT o.model_id m, o.loaded, o.size_bytes size, o.size_bytes size_bytes, o.context_length ctx, o.loaded_context lctx, d.priority, d.display_name dn, d.gpu_stats,
-                                 d.id did, d.hardware, d.mem_gb
+                                 d.id did, d.hardware, d.mem_gb, o.vision
                           FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                           WHERE d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus') AND COALESCE(o.kind,'')!='decision'""")
     out = []
@@ -106,6 +106,18 @@ def available_rows(engine) -> list[dict]:
         r["size"] = param_b(r["m"]) or ((r["size"] or 0) / 0.6e9 or None)
         out.append(r)
     return out
+
+
+def vision_rows(rows: list[dict]) -> tuple[list[dict], str]:
+    """A request with an image goes only to models that read images. Unknown (the server does not say) comes second: better a model that
+    may read it than one that surely cannot. None at all: everything stays, and the reason says so (the image would be dropped)."""
+    yes = [r for r in rows if r.get("vision") == 1]
+    if yes:
+        return yes, "Bild dabei: nur Modelle, die Bilder lesen"
+    maybe = [r for r in rows if r.get("vision") is None]
+    if maybe:
+        return maybe, "Bild dabei: kein Modell meldet Bildfähigkeit, nur unbekannte zur Wahl"
+    return rows, "Achtung: Bild dabei, aber kein Modell liest Bilder"
 
 
 def best_per_model(rows: list[dict]) -> list[dict]:
@@ -649,6 +661,9 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     rows_all = available_rows(engine)
     if candidates:
         rows_all = [a for a in rows_all if a["m"] in candidates]  # an alias with strategy "auto": only its own models are in the race
+    img_note = ""
+    if rows_all and features(req)["image"]:
+        rows_all, img_note = vision_rows(rows_all)
     avail = best_per_model(rows_all)
     names = [a["m"] for a in avail]
     key = convo_key(req.get("messages")) + ("|" + ",".join(sorted(candidates)) if candidates else "")
@@ -797,5 +812,7 @@ async def decide(engine, req: dict, http: httpx.AsyncClient | None = None, dry: 
     # loaded first, among them the bigger ones: a model too big for the task beats a failed request
     others = second_choices(engine, [r for r in rows_all if row_fits(r, f)] or rows_all, choice, infl)
     others += [x for x in ext[:1] if x != choice]                       # external as the very last resort, if allowed
+    if img_note and choice:
+        reason = f"{img_note} · {reason}"
     return {"model": choice, "reason": reason, "detail": detail, "fallbacks": others, "cat": cat_used, "loading": loading, "private": private is not False,
             "ms": int((time.time() - t0) * 1000)}
