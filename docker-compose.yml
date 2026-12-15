@@ -41,6 +41,9 @@ services:
       MELLI_PORT: "8770"
       MELLI_SUBNET: "${MELLI_SUBNET}"
       MELLI_ENDPOINT_URL: "${MELLI_ENDPOINT_URL}"
+      MELLI_PRESET: "${MELLI_PRESET:-}"            # F22.1: organisation preset, default /data/preset.yaml
+      MELLI_KEY_LOKAL: "${MELLI_KEY_LOKAL:-}"      # key values for the preset's keys (docs/preset.example.yaml)
+      MELLI_KEY_STANDARD: "${MELLI_KEY_STANDARD:-}"
     volumes: ["./data:/data", "/var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock"]
     mem_limit: 400m
     healthcheck: {test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8770/api/health')"], interval: 15s, timeout: 5s, retries: 3}

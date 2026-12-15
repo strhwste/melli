@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { html, Icon, api, toast, copy, shortModel, fmtTime } from './core.js';
-import { nf, Field, Section, errMsg, useLoad } from './set-common.js';
+import { nf, Field, Section, errMsg, useLoad, isLocked, LOCK_NOTE } from './set-common.js';
 
 /* ---------------------------------------------------------------- Modelle & Routing */
 const STRATS = [['schnell', 'Schnell'], ['sparsam', 'Sparsam'], ['qualitaet', 'Qualität'], ['fest', 'Feste Reihenfolge'], ['last', 'Lastverteilung'], ['auto', 'Automatisch (nach Anfrage)']];
@@ -28,14 +28,15 @@ export function ModelChoice({ models, openExplain, demo, setDemo }) {
   const names = (models || []).map((m) => m.model);
   return html`<div class="stack"><datalist id="modelnames">${names.map((n) => html`<option value=${n} key=${n}/>`)}</datalist>
     <${Section} title="Standard-Strategie" sub="Wie Melli unter mehreren passenden Maschinen wählt. Je Alias lässt sich das überschreiben." actions=${html`<button class="btn ghost" onClick=${openExplain}><${Icon} name="circle-help"/> Wie entscheidet Melli?</button>`}>
-      <div class="row"><select value=${s.strategy_default || 'schnell'} onChange=${async (e) => { try { await api('/api/settings', { method: 'PUT', body: { strategy_default: e.target.value } }); toast('Gespeichert'); loadS(); } catch (x) { errMsg(x); } }}>${STRATS.map(([k, l]) => html`<option value=${k} key=${k}>${l}</option>`)}</select></div><${StrategyPanel} strategy=${s.strategy_default || 'schnell'} models=""/>
+      <div class="row"><select disabled=${isLocked(s, 'strategy_default')} value=${s.strategy_default || 'schnell'} onChange=${async (e) => { try { await api('/api/settings', { method: 'PUT', body: { strategy_default: e.target.value } }); toast('Gespeichert'); loadS(); } catch (x) { errMsg(x); } }}>${STRATS.map(([k, l]) => html`<option value=${k} key=${k}>${l}</option>`)}</select>${isLocked(s, 'strategy_default') ? html`<span class="dim"><${Icon} name="lock" size=${12}/> ${LOCK_NOTE}</span>` : ''}</div><${StrategyPanel} strategy=${s.strategy_default || 'schnell'} models=""/>
       <label class="row dim" style="gap:8px;margin-top:6px;flex-wrap:nowrap;align-items:flex-start"><input type="checkbox" checked=${demo} onChange=${(e) => setDemo(e.target.checked)}/><span>Demo-Anfragen auf der Übersicht zeigen (nur zur Ansicht, belastet keine Maschine)</span></label><//>
     <${Section} title="Aliase" sub="Ein Name wie „coder“ verweist auf eine geordnete Liste echter Modelle auf verschiedenen Maschinen." actions=${html`<button class="btn" onClick=${() => setRows([...rows, { name: '', models: '', strategy: 'schnell' }])}><${Icon} name="plus"/> Alias</button>`}>
-      ${rows.map((r, i) => html`<div class="row" style="margin-bottom:8px" key=${i}><input placeholder="Name" value=${r.name} style="width:140px" onInput=${(e) => { const n = [...rows]; n[i] = { ...r, name: e.target.value }; setRows(n); }}/>
+      ${rows.map((r, i) => html`<div class="row" style="margin-bottom:8px" key=${i}><input placeholder="Name" value=${r.name} style="width:140px" readOnly=${r.always_local} title=${r.always_local ? 'Der Name ist von der Vorlage festgelegt' : ''} onInput=${(e) => { const n = [...rows]; n[i] = { ...r, name: e.target.value }; setRows(n); }}/>
         <input placeholder="Modell 1, Modell 2, …" value=${r.models} class="sp" style="min-width:200px" list="modelnames" onInput=${(e) => { const n = [...rows]; n[i] = { ...r, models: e.target.value }; setRows(n); }}/>
         <select value=${r.strategy || 'schnell'} onChange=${(e) => { const n = [...rows]; n[i] = { ...r, strategy: e.target.value }; setRows(n); }}>${STRATS.map(([k, l]) => html`<option value=${k} key=${k}>${l}</option>`)}</select>
         <button class="btn sm" onClick=${() => setOpen(open === i ? null : i)} aria-expanded=${open === i}>${open === i ? 'Erklärung zu' : 'Erklärung'}</button>
-        <button class="btn sm danger" onClick=${() => setRows(rows.filter((_, j) => j !== i))} aria-label="Alias entfernen"><${Icon} name="trash-2" size=${13}/></button></div>${open === i ? html`<${StrategyPanel} strategy=${r.strategy || 'schnell'} models=${r.models.split(',').map((x) => x.trim()).filter(Boolean).join(',')}/>` : ''}`)}
+        ${r.always_local ? html`<span class="pill ok" title="Anfragen an diesen Alias verlassen nie das eigene Netz. Nur die Vorlage kann das ändern."><${Icon} name="lock" size=${12}/> immer lokal (von der Vorlage festgelegt)</span>`
+          : html`<button class="btn sm danger" onClick=${() => setRows(rows.filter((_, j) => j !== i))} aria-label="Alias entfernen"><${Icon} name="trash-2" size=${13}/></button>`}</div>${open === i ? html`<${StrategyPanel} strategy=${r.strategy || 'schnell'} models=${r.models.split(',').map((x) => x.trim()).filter(Boolean).join(',')}/>` : ''}`)}
       ${rows.length ? '' : html`<div class="dim">Noch kein Alias.</div>`}<div class="row" style="margin-top:10px"><button class="btn pri" onClick=${saveAliases}><${Icon} name="save"/> Aliase speichern</button></div><//>
     <${AutoSection} s=${s} reload=${loadS} names=${names}/></div>`;
 }

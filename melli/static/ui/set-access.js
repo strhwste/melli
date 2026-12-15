@@ -41,6 +41,7 @@ export function Keys() {
         ${keys && !keys.length ? html`<tr><td colspan="5" class="empty">Keine Schlüssel.</td></tr>` : ''}</tbody></table></div>
       <div class="row" style="margin-top:12px"><input placeholder="Name, z. B. hermes-desktop" value=${alias} onInput=${(e) => setAlias(e.target.value)}/><label class="row" style="gap:6px"><input type="checkbox" checked=${local} onChange=${(e) => setLocal(e.target.checked)}/> nur lokal</label><button class="btn pri" onClick=${create}><${Icon} name="key-round"/> Schlüssel anlegen</button></div>
       ${newKey ? html`<div class="attn" style="margin:12px 0 0"><${Icon} name="key-round" size=${20}/><div class="sp"><b>Neuer Schlüssel, nur jetzt sichtbar</b><div class="mono" style="word-break:break-all">${newKey}</div></div><button class="btn" onClick=${() => copy(newKey, 'Schlüssel kopiert')}><${Icon} name="copy" size=${14}/> Kopieren</button></div>` : ''}
+      ${(s?.preset_warnings || []).map((w) => html`<div class="attn" style="margin:12px 0 0" key=${w}><${Icon} name="triangle-alert" size=${18}/><div class="sp">${w}</div></div>`)}
       <p class="dim" style="margin:10px 0 0">Schlüssel tauschen: neuen anlegen, im Tool eintragen, den alten löschen. Den Standard-Schlüssel erneuerst du unter „Zustand“. Ob ein Schlüssel die Werkzeuge vorfiltert, stellst du unter „Werkzeuge (MCP)“ ein.</p><//>
     <${KidAccess} keys=${keys} reloadKeys=${loadK}/>
     <${Section} title="Wer fragt" sub="Melli erkennt Absender an der IP-Adresse. Gib einer IP einen Namen, dann erscheint er in Fluss, Protokoll und Statistik.">
