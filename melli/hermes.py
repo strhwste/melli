@@ -5,12 +5,18 @@ Secrets travel over SSH stdin into an env file outside the Hermes data folder, n
 """
 import re
 
-IMAGE = "nousresearch/hermes-agent:stable"
+IMAGE = "nousresearch/hermes-agent:stable"        # upstream base
+DESKTOP_IMAGE = "melli-hermes:desktop"            # derived image: base + DESKTOP_PKGS, so recreating the container keeps the desktop stack
 CONTAINER = "melli-hermes"
 API_PORT, DASH_PORT = 8642, 9119
 MEMORY = "1400m"                    # 1g: its own tool processes got OOM-killed; 2g: more than HOAS has free, the whole host swapped to a halt
 DATA = "$HOME/melli-hermes"         # Hermes' own folder (memory, skills, config) -> /opt/data in the container
 ENVFILE = "$HOME/melli-hermes.env"  # secrets, readable only by the SSH user, not visible inside /opt/data
+
+# VNC + XFCE desktop Hermes can drive. Baked into DESKTOP_IMAGE, not installed into the running container:
+# Melli recreates the container on every start/update, and only the image survives that.
+DESKTOP_PKGS = ("tigervnc-standalone-server xfce4-panel xfwm4 xfdesktop4 xfce4-settings "
+                "xfce4-terminal dbus-x11 x11-xserver-utils x11-utils x11-xkb-utils xauth fonts-dejavu-core")
 
 USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 
@@ -47,11 +53,22 @@ def _heredoc(path: str, body: str) -> str:
     return f"cat > \"{path}\" <<'MELLI_EOF'\n{body}MELLI_EOF\n"
 
 
+def _desktop_image_cmd() -> str:
+    """Build DESKTOP_IMAGE from the freshly pulled base. Docker's build cache makes this a no-op when base and package list are unchanged."""
+    dockerfile = (f"FROM {IMAGE}\n"
+                  f"RUN apt-get update "
+                  f"&& apt-get install -y --no-install-recommends {DESKTOP_PKGS} "
+                  f"&& rm -rf /var/lib/apt/lists/*\n")
+    return (f"mkdir -p /tmp/melli-hermes-build\n"
+            + _heredoc("/tmp/melli-hermes-build/Dockerfile", dockerfile)
+            + f"docker build -q -t {DESKTOP_IMAGE} /tmp/melli-hermes-build >/dev/null\n")
+
+
 def _run_cmd() -> str:
     return (f"docker rm -f {CONTAINER} >/dev/null 2>&1 || true\n"
             f"docker run -d --name {CONTAINER} --restart unless-stopped --memory {MEMORY} --memory-swap {MEMORY} "
             f"-p {API_PORT}:{API_PORT} -p {DASH_PORT}:{DASH_PORT} --env-file \"{ENVFILE}\" "
-            f"-e HERMES_UID=\"$(id -u)\" -e HERMES_GID=\"$(id -g)\" -v \"{DATA}:/opt/data\" {IMAGE} gateway run\n")
+            f"-e HERMES_UID=\"$(id -u)\" -e HERMES_GID=\"$(id -g)\" -v \"{DATA}:/opt/data\" {DESKTOP_IMAGE} gateway run\n")
 
 
 def start_script(pool: str, env: dict) -> str:
@@ -61,13 +78,17 @@ def start_script(pool: str, env: dict) -> str:
             f"if [ ! -f \"{DATA}/config.yaml\" ]; then\n{_heredoc(DATA + '/config.yaml', config_yaml(pool))}fi\n"
             f"umask 077\n{_heredoc(ENVFILE, env_text(env))}"
             f"docker pull -q {IMAGE} >/dev/null\n"
+            + _desktop_image_cmd()
             + _run_cmd())
 
 
 def update_script() -> str:
-    """New image, same settings: the env file from the first start is reused, so no password is needed."""
+    """New upstream base, same settings: the env file from the first start is reused, so no password is needed.
+    The desktop image is rebuilt on top of the new base, so the desktop stack survives the update."""
     return (f"set -e\n[ -f \"{ENVFILE}\" ] || {{ echo 'Hermes ist hier nicht eingerichtet' >&2; exit 3; }}\n"
-            f"docker pull -q {IMAGE} >/dev/null\n" + _run_cmd())
+            f"docker pull -q {IMAGE} >/dev/null\n"
+            + _desktop_image_cmd()
+            + _run_cmd())
 
 
 def stop_cmd() -> str:
