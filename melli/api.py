@@ -1930,6 +1930,8 @@ def create_app(engine, sync: Sync) -> FastAPI:
     from . import mcp_server
     profiles.mount(app, db, sync, cfg, authed)
     skills.mount(app, db, sync, cfg, authed)
+    from . import status as _status
+    _status.mount(app, engine, sync, cfg, authed)
 
     async def _self_call(method: str, path: str, body=None):
         """Run one web UI route in-process with a short-lived session: the MCP tools get exactly the UI's checks."""
