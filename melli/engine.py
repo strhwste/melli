@@ -401,29 +401,44 @@ class Engine:
         return [{"model": k, "devices": v} for k, v in sorted(m.items())]
 
     def route_check(self, model, need=None):
-        """Used by the LiteLLM pre-call hook (F4.4/F5.2). -> dict(online:[...], offline:[...], wake:[...])"""
-        rows = self.db.q("""SELECT d.id did, d.display_name name, d.mac, d.auto_wake, d.wol_enabled, d.ha_switch_entity, d.wake_via, d.state, d.usage_state, e.status, o.loaded, o.loaded_context, o.context_length
-                            FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
-                            WHERE o.model_id=? AND d.state IN ('active','paused')""", (model,))
-        alias = self.db.one("SELECT * FROM aliases WHERE name=?", (model,))
+        """Used by the LiteLLM pre-call hook (F4.4/F5.2/F21/F22). `need` = estimated PROMPT tokens (without the answer length).
+        -> dict(online, offline, wake, have, context_short, always_local, ...)
+        have: the largest effective context among the online deployments (F21.4: unknown = 8000). The hook clamps the answer length
+        to it and then only sends to deployments that hold prompt + clamped answer, so the request lands where it fits best."""
+        from . import tokens
+        base = model[6:] if isinstance(model, str) and model.startswith("local/") else model     # twins: same devices as the plain name
+        sel = """SELECT d.id did, d.display_name name, d.mac, d.auto_wake, d.wol_enabled, d.ha_switch_entity, d.wake_via, d.state, d.usage_state, e.status,
+                        o.model_id, o.loaded, o.loaded_context, o.context_length
+                 FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
+                 WHERE o.model_id=? AND d.state IN ('active','paused')"""
+        rows = self.db.q(sel, (base,))
+        alias = self.db.one("SELECT * FROM aliases WHERE name=?", (base,))
         if alias:
-            for mid in json.loads(alias["models"]):
-                rows += self.db.q("""SELECT d.id did, d.display_name name, d.mac, d.auto_wake, d.wol_enabled, d.ha_switch_entity, d.wake_via, d.state, d.usage_state, e.status, o.loaded
-                            FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
-                            WHERE o.model_id=? AND d.state IN ('active','paused')""", (mid,))
-        ok = lambda r: r["status"] == "online" and r["state"] == "active" and r["usage_state"] in ("frei", "pool-modus") and not self.is_bad(r["name"], model)
-        ext = self.db.one("SELECT * FROM externals WHERE name=? AND enabled=1", (model,))
+            try:
+                mids = json.loads(alias["models"] or "[]")
+            except Exception:
+                mids = []
+            for mid in mids if isinstance(mids, list) else []:
+                rows += self.db.q(sel, (mid,))
+        ok = lambda r: r["status"] == "online" and r["state"] == "active" and r["usage_state"] in ("frei", "pool-modus") and not self.is_bad(r["name"], r["model_id"])
+        always_local = bool(alias and alias.get("always_local"))
+        ext = None if always_local else self.db.one("SELECT * FROM externals WHERE name=? AND enabled=1", (base,))     # F22.2: never external
         rule = ext["rule"] if ext else "lokal"
         online_rows = [r for r in rows if ok(r)]
         ctx = None
-        if need and online_rows:
-            have = max((r["loaded_context"] or r["context_length"] or 0) for r in online_rows) if any((r["loaded_context"] or r["context_length"]) for r in online_rows) else None
-            mx = max((r["context_length"] or 0) for r in online_rows) or None
-            if have is not None and have < need:
-                ctx = {"need": int(need), "have": int(have), "model_max": mx, "reload_possible": bool(mx and mx >= need)}
-        remote = any(model in ((p.get("grant_in") or {}).get("models", [])) for p in (self.db.get("stinson_partners", {}) or {}).values() if p.get("state") == "active")
-        al = self.db.one("SELECT strategy FROM aliases WHERE name=?", (model,))
-        return {"limits": self.s("request_limits") or {}, "alias_strategy": al["strategy"] if al else None, "has_remote": remote, "context_short": ctx, "online": [r["name"] for r in rows if ok(r)], "rule": rule, "has_external": bool(ext),
+        have = None
+        if online_rows:
+            effs = [tokens.effective_ctx(r["loaded"], r["loaded_context"], r["context_length"]) for r in online_rows]
+            have = max(effs)
+            if need:
+                mx = max((r["context_length"] or 0) for r in online_rows) or None
+                if not tokens.fits(int(need), have):
+                    ctx = {"need": int(need), "have": int(have), "min_out": tokens.MIN_OUT, "model_max": mx,
+                           "reload_possible": bool(mx and tokens.fits(int(need), mx))}
+        remote = any(base in ((p.get("grant_in") or {}).get("models", [])) for p in (self.db.get("stinson_partners", {}) or {}).values() if p.get("state") == "active")
+        return {"limits": self.s("request_limits") or {}, "alias_strategy": alias["strategy"] if alias else None, "has_remote": remote and not always_local,
+                "context_short": ctx, "have": have, "min_out": tokens.MIN_OUT, "always_local": always_local,
+                "online": [r["name"] for r in rows if ok(r)], "rule": rule, "has_external": bool(ext),
                 "known_external": bool(ext),
                 "offline": sorted({r["name"] for r in rows if not ok(r)}),
                 "wake": [r for r in rows if not ok(r) and r["auto_wake"] and can_wake(r) and r["state"] == "active"],

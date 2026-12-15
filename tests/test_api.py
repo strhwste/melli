@@ -9,7 +9,8 @@ CFG = {"admin_password": "pw-test", "internal_token": "tok", "data_dir": tempfil
 
 
 def real(w):
-    return {k: v for k, v in w.items() if not v['model_info'].get('placeholder')}
+    """deployments without the `auto` placeholder and without the `local/` twins every local deployment gets (F22.5)"""
+    return {k: v for k, v in w.items() if not v['model_info'].get('placeholder') and not v['model_name'].startswith('local/')}
 
 
 def make():
@@ -114,7 +115,8 @@ class T2(unittest.TestCase):
         self.assertEqual(c.put("/api/externals/m1", json={"litellm_model": "openai/gpt-x", "api_key": "SECRET123", "rule": "lokal-sonst-extern"}).status_code, 200)
         w = real(Sync(e).desired())
         kinds = sorted((v["model_name"], v["litellm_params"]["order"]) for v in w.values())
-        self.assertEqual(kinds, [("local/m1", 10 - 5), ("m1", 5), ("m1", 900)])   # local first, external last, local-only twin
+        self.assertEqual(kinds, [("m1", 5), ("m1", 900)])                          # local first, external last
+        self.assertEqual([v["model_name"] for v in Sync(e).desired().values()].count("local/m1"), 1)   # local-only twin (F9.6/F22.5)
         self.assertNotIn("SECRET123", json_dump(c.get("/api/externals").json()))     # keys are write-only
         c.put("/api/externals/m1", json={"litellm_model": "openai/gpt-x", "rule": "extern"})
         self.assertEqual([(v["model_name"]) for v in w.values()].count("m1"), 2)
@@ -247,7 +249,8 @@ class T6(unittest.TestCase):
         sys.modules["litellm.integrations.custom_logger"].CustomLogger = object
         spec = importlib.util.spec_from_file_location("hook", "litellm/custom_callbacks.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         n = m.estimate_tokens({"messages": [{"role": "user", "content": "x" * 3500}], "max_tokens": 100})
-        self.assertEqual(n, 1100)
+        self.assertEqual(n, 1000 + m.MSG_OVERHEAD + 100)                      # prompt (+ a few tokens per message) + answer length
+        self.assertEqual(m.estimate_prompt({"messages": [{"role": "user", "content": "x" * 3500}], "max_tokens": 100}), 1004)
 
 
 class T7(unittest.TestCase):
@@ -728,7 +731,7 @@ class T11(unittest.TestCase):
         self.assertEqual(v["litellm_params"]["extra_headers"]["X-Melli-Hops"], "1")                              # loop guard (F16.6)
         self.assertEqual(v["litellm_params"]["extra_headers"]["X-Melli-Origin"], stinson.instance(da)["id"])
         # B's side exports a local twin for the shared model, so partner requests can be pinned to local devices
-        twins = [x["model_name"] for x in real(Sync(eb).desired()).values()]
+        twins = [x["model_name"] for x in Sync(eb).desired().values()]
         self.assertIn("local/big", twins)
         self.assertEqual(ea.route_check("big")["has_remote"], True)
         # B's device goes busy -> capacity disappears -> A stops routing to B
@@ -1422,7 +1425,8 @@ class T35(unittest.TestCase):
         self.assertEqual(m.pick([small, big], need=1000)[0]["model_info"]["device"], "DESKTOP")               # small request: the better-ranked device is fine
         self.assertEqual(m.pick([small, big], need=500000)[0]["model_info"]["device"], "DESKTOP")               # nothing fits anywhere: normal ranking stays, nobody is hidden
         unknown = {"litellm_params": {"order": 5}, "model_info": {"id": "u", "device": "X"}}
-        self.assertEqual(m.pick([unknown, big], need=60000)[0]["model_info"]["device"], "X")                    # unknown context is not a reason to skip
+        self.assertEqual(m.pick([unknown, big], need=60000)[0]["model_info"]["device"], "Wohnzimmer")           # F21.4: unknown context counts as 8000, not as "fits"
+        self.assertEqual(m.pick([unknown, big], need=6000)[0]["model_info"]["device"], "X")
 
     def test_loaded_context_travels_with_the_deployment(self):
         c, e, db = make()
@@ -1673,7 +1677,8 @@ class T42(unittest.TestCase):
             eid = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], typ, port, f"http://10.0.0.7:{port}", "online"))
             db.x("INSERT INTO offers(endpoint_id,model_id,loaded) VALUES(?,?,1)", (eid, model))
         want = s.desired()
-        by = {(v["model_name"], v["model_info"].get("mode")) for v in want.values() if v["model_info"].get("mode")}
+        by = {(v["model_name"], v["model_info"].get("mode")) for v in real(want).values() if v["model_info"].get("mode")}
+        self.assertIn("local/whisper-1", {v["model_name"] for v in want.values()})                     # twins for local-only keys (F22.5)
         self.assertEqual(by, {("Systran/faster-whisper-small", "audio_transcription"), ("whisper-1", "audio_transcription"), ("kokoro", "audio_speech"), ("tts-1", "audio_speech")})
         w = next(v for v in want.values() if v["model_name"] == "whisper-1")
         self.assertEqual((w["litellm_params"]["model"], w["litellm_params"]["api_base"]), ("openai/Systran/faster-whisper-small", "http://10.0.0.7:8000/v1"))

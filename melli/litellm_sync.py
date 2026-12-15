@@ -1,6 +1,7 @@
 """Keeps LiteLLM's model list in sync with the pool (F4.5, API-Schicht). Our code never translates API formats."""
 import asyncio, hashlib, json, logging, os, time
 import httpx
+from . import tokens
 
 log = logging.getLogger("melli")
 NON_CHAT = {"whisper", "tts", "comfyui"}   # F17 services are not chat deployments
@@ -78,24 +79,33 @@ class Sync:
     def desired(self) -> dict[str, dict]:
         db = self.e.db
         want = {}
-        rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, o.kind, d.gpu_stats, e.id eid, e.status, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
+        rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, o.context_length mctx, o.kind, d.gpu_stats, e.id eid, e.status, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
                        FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                        WHERE d.state='active'""")
         # speech servers that start on demand stay registered while stopped: the hook starts them before the request goes out
         od = self.e.ondemand.ids() if getattr(self.e, "ondemand", None) else set()
         rows = [r for r in rows if r["status"] == "online" or (r["eid"] in od and r["server_type"] in AUDIO)]
         usable = [r for r in rows if r["usage_state"] in ("frei", "pool-modus") and (r["eid"] in od or not self.e.is_bad(r["display_name"], r["model_id"]))]
+        aliases = db.q("SELECT * FROM aliases")
+        alias_models = {}
+        for a in aliases:
+            try:
+                ms = json.loads(a["models"] or "[]")
+            except Exception:
+                ms = []
+            alias_models[a["name"]] = ms if isinstance(ms, list) else []
+        always_local = {a["name"] for a in aliases if a.get("always_local")}
         for r in usable:                          # speech-to-text / text-to-speech servers: /v1/audio/* through the same endpoint
             if r["server_type"] in AUDIO:
                 mode, default_name = AUDIO[r["server_type"]]
-                for name in dict.fromkeys([r["model_id"], default_name]):
+                # F22.3: an alias may hold speech models too (e.g. "digiwohl-stt" -> a whisper model)
+                for name in dict.fromkeys([r["model_id"], default_name] + [a for a, ms in alias_models.items() if r["model_id"] in ms]):
                     did = deployment_id(r["eid"], name, r["model_id"]); base = r["base_url"].rstrip("/") + "/v1"
                     want[did] = {"model_name": name, "litellm_params": {"model": "openai/" + r["model_id"], "api_base": base, "api_key": "melli-local", "order": 1},
                                  "model_info": {"id": did, "melli": True, "device": r["display_name"], "loaded": True, "server": r["server_type"], "mode": mode},
                                  "sig": json.dumps([name, base, r["model_id"], mode], sort_keys=True)}
         rows = [r for r in usable if r["server_type"] not in NON_CHAT and r.get("kind") != "decision" and fits_memory(r)]   # decision models cannot chat
-        aliases = db.q("SELECT * FROM aliases")
-        exts = [x for x in db.q("SELECT * FROM externals WHERE enabled=1")]
+        exts = [x for x in db.q("SELECT * FROM externals WHERE enabled=1") if x["name"] not in always_local]   # F22.2: never external
         rules = {x["name"]: x["rule"] for x in exts}
         for r in rows:
             base = r["base_url"].rstrip("/") + "/v1"
@@ -103,7 +113,7 @@ class Sync:
             order = order_for(dflt, 0, bool(r["loaded"]), r["priority"], r["size_bytes"])   # F4.1 default: loaded first, then priority
             names = [(r["model_id"], order)]
             for a in aliases:
-                ms = json.loads(a["models"])
+                ms = alias_models.get(a["name"]) or []
                 if r["model_id"] in ms:
                     names.append((a["name"], order_for(a["strategy"] or dflt, ms.index(r["model_id"]), bool(r["loaded"]), r["priority"], r["size_bytes"])))
             expanded = []
@@ -112,12 +122,11 @@ class Sync:
                 if rule == "extern":
                     continue                      # F9.2 "immer extern": never local
                 expanded.append((name, o))
-                if rule == "lokal-sonst-extern":
-                    expanded.append(("local/" + name, o))   # F9.6: target for "nur lokal" keys
+            ctx = tokens.effective_ctx(r["loaded"], r["lctx"], r.get("mctx"))     # F21.4: never "unknown", the hook's pick() compares with it
             for name, o in expanded:
                 did = deployment_id(r["eid"], name, r["model_id"])
                 params = {"model": "openai/" + r["model_id"], "api_base": base, "api_key": "melli-local", "order": o}
-                info = {"id": did, "melli": True, "device": r["display_name"], "loaded": bool(r["loaded"]), "server": r["server_type"], "ctx": int(r["lctx"]) if (r["loaded"] and r["lctx"]) else None}
+                info = {"id": did, "melli": True, "device": r["display_name"], "loaded": bool(r["loaded"]), "server": r["server_type"], "ctx": ctx}
                 want[did] = {"model_name": name, "litellm_params": params, "model_info": info,
                              "sig": json.dumps([name, base, r["model_id"], o, info["ctx"]], sort_keys=True)}
         # T23: `auto` must exist for LiteLLM's model check; the pre-call hook always rewrites it to the chosen model.
@@ -126,12 +135,12 @@ class Sync:
                                    "sig": json.dumps(["auto", "placeholder"])}
         from . import stinson
         me = stinson.instance(db)["id"]
-        want.update(stinson.deployments_for_grants(db, me))
-        # twins so "nur lokal" keys and partner-origin requests can be pinned to local deployments (F9.6/F16.5)
-        names_with_remote = {v["model_name"] for k, v in want.items() if k.startswith(PREFIX + "s-")}
-        granted_out = {m for p in stinson.partners(db).values() for m in (p.get("grant_out") or {}).get("models", [])}
+        want.update({k: v for k, v in stinson.deployments_for_grants(db, me).items() if v["model_name"] not in always_local})   # F22.2: never to a partner
+        # F22.5: EVERY local deployment gets a `local/<name>` twin. The hook pins "nur lokal" keys, children, partners, forwarded requests,
+        # always-local aliases and private `auto` choices to `local/…` (model and every fallback). A `local/` group only ever holds
+        # local devices, so a pinned request can fail but never go out. (Twins are hidden from /v1/models for normal keys by the hook.)
         for k, v in list(want.items()):
-            if k.startswith(PREFIX + "d-") and not v["model_name"].startswith("local/") and v["model_name"] != "auto" and (v["model_name"] in names_with_remote or v["model_name"] in granted_out):
+            if k.startswith(PREFIX + "d-") and not v["model_name"].startswith("local/") and v["model_name"] != "auto":
                 tid = k + "-t"
                 if tid not in want:
                     want[tid] = {**v, "model_name": "local/" + v["model_name"], "model_info": {**v["model_info"], "id": tid},
