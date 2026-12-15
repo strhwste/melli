@@ -1049,13 +1049,13 @@ def create_app(engine, sync: Sync) -> FastAPI:
     @app.get("/api/ondemand", dependencies=[Depends(authed)])
     def ondemand_list():
         od = engine.ondemand
-        auto = od.autostop_enabled()
         rows = db.q("""SELECT e.id, e.server_type, e.port, e.status, d.display_name, d.ssh_user FROM endpoints e JOIN devices d ON d.id=e.device_id
                        WHERE d.state='active' AND e.server_type IN ('whisper','tts') ORDER BY d.display_name, e.port""")
         now = time.time()
         out = []
         for r in rows:
             c = od.conf(r["id"])
+            auto = bool((c or {}).get("autostop", True))       # per service; on unless switched off for this one
             lu = od.last_used.get(r["id"])
             out.append({"endpoint_id": r["id"], "device": r["display_name"], "type": r["server_type"], "port": r["port"], "status": r["status"],
                         "ssh": bool(r["ssh_user"]), "enabled": bool(c), "container": (c or {}).get("container", ""),
@@ -1064,12 +1064,15 @@ def create_app(engine, sync: Sync) -> FastAPI:
                         "idle_left_s": max(0, int(c["idle_min"] * 60 - (now - lu))) if c and lu and r["status"] == "online" and auto else None})
         return out
 
-    @app.put("/api/ondemand/autostop", dependencies=[Depends(authed)])
-    async def ondemand_autostop(body: dict):
-        """The global switch: Melli only stops idle speech containers automatically when it is on."""
+    @app.put("/api/ondemand/{eid}/autostop", dependencies=[Depends(authed)])
+    async def ondemand_autostop(eid: int, body: dict):
+        """The per-service switch: Melli stops this speech container when idle only while it is on."""
         on = bool(body.get("enabled", True))
-        engine.ondemand.set_autostop(on)
-        log.info(json.dumps({"event": "ondemand_autostop", "enabled": on}))
+        try:
+            engine.ondemand.set_autostop(eid, on)
+        except ValueError as ex:
+            raise HTTPException(400, str(ex))
+        log.info(json.dumps({"event": "ondemand_autostop", "endpoint": eid, "enabled": on}))
         return {"ok": True, "autostop": on}
 
     @app.put("/api/ondemand/{eid}", dependencies=[Depends(authed)])
