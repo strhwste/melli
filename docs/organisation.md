@@ -11,7 +11,7 @@ On first start Melli reads a preset (`MELLI_PRESET`, default `data/preset.yaml`;
 | Part | What it does |
 | --- | --- |
 | `settings` | Initial values for settings (the same keys as in *Einstellungen*). |
-| `locked_settings` | Settings that are restored on **every** start, so the console cannot change them for long. Use this for rules that must hold, e.g. SSH off. |
+| `locked_settings` | Settings that are restored on **every** start and that the console refuses to change (HTTP 403). Use this for rules that must hold, e.g. SSH off. |
 | `aliases` | Named entry points (e.g. `chat`, `embed`, `stt`) with their member models and strategy. An alias may carry `always_local: true` (see below). Aliases work for chat, embeddings, speech-to-text and text-to-speech alike. |
 | `keys` | API keys to create, each with a name and properties such as `local_only`. The key **value** is never in the file: the preset names an environment variable (e.g. `env: MELLI_KEY_GATEWAY`) and Melli reads the value from there. If the variable is missing, the key is not created and the console shows a notice. |
 
@@ -39,7 +39,7 @@ The hook that enforces this lives inside LiteLLM and asks the Melli control plan
 Melli checks whether a request fits the context window of the machine it is sent to:
 
 - If the prompt fits but prompt plus requested answer length does not, Melli **reduces `max_tokens`** (also `max_completion_tokens` / `max_output_tokens`) to what is left, minus a small reserve.
-- If the prompt itself is too large (or too little room would be left for an answer), Melli answers **HTTP 400** in OpenAI format with a message containing `maximum context length` and the code `context_length_exceeded`. Clients such as OpenCode react to this by summarising the conversation themselves.
+- If the prompt itself is too large (or too little room would be left for an answer), Melli answers **HTTP 400** in OpenAI format with a message containing `maximum context length` and `context_length_exceeded` (LiteLLM puts the HTTP status into the `code` field, so the marker is in the message). Clients such as OpenCode react to this by summarising the conversation themselves.
 - Servers that do not report their context size (phones, some OpenAI-compatible servers) are treated as having a small context (8 000 tokens) until the real value is known.
 
 ## Status for other programs: `GET /api/status`
