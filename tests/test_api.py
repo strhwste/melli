@@ -1436,6 +1436,21 @@ class T35(unittest.TestCase):
         dep = [v for v in real(Sync(e).desired()).values() if v["model_name"] == "q"][0]
         self.assertEqual(dep["model_info"]["ctx"], 79872)
 
+    def test_auto_reports_the_biggest_context_and_vision_of_the_pool(self):
+        c, e, db = make()
+        d, _ = e.device_for("10.0.0.5", "dc:a6:32:aa:bb:cc"); db.update("devices", "id", d["id"], state="active", display_name="pc")
+        eid = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (d["id"], "lmstudio", 1234, "http://x", "online"))
+        auto = lambda: [v for v in Sync(e).desired().values() if v["model_name"] == "auto"][0]
+        self.assertNotIn("max_input_tokens", auto()["model_info"])              # empty pool: nothing to claim
+        db.x("INSERT INTO offers(endpoint_id,model_id,loaded,loaded_context,context_length,vision) VALUES(?,?,1,?,?,0)", (eid, "small", 8192, 32768))
+        db.x("INSERT INTO offers(endpoint_id,model_id,loaded,context_length,vision) VALUES(?,?,0,?,1)", (eid, "big", 524288))
+        a = auto()
+        self.assertEqual(a["model_info"]["max_input_tokens"], 524288)           # the ceiling of the pool, loaded or not
+        self.assertTrue(a["model_info"]["supports_vision"])
+        old_id = a["model_info"]["id"]
+        db.x("UPDATE offers SET context_length=1048576 WHERE model_id='big'")
+        self.assertNotEqual(auto()["model_info"]["id"], old_id)                  # a new value is a new deployment: the sync swaps it
+
 
 class T36(unittest.TestCase):
     def test_gpu_detection_from_lspci_macos_and_windows(self):

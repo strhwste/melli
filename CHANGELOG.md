@@ -6,6 +6,9 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+### `auto` reports what the pool can do
+- The `auto` entry in LiteLLM now carries the biggest context any model in the pool has (`max_input_tokens`, the maximum a model supports, not what happens to be loaded) and `supports_vision` if any model reads images. Melli's sync updates it whenever the pool changes (a new value gives `auto` a new deployment id, swapped like any other change), so clients that ask LiteLLM (`/model/info`) always see the current values. Covered by a test; clients with their own setting (OpenCode reads its config file) still need the limit there.
+
 ## [0.1.8] – 2026-12-15
 
 ### `auto` and images
