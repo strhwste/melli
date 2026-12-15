@@ -6,6 +6,9 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+### Hermes
+- The Hermes container runs on a derived image with a VNC + XFCE desktop baked in (TigerVNC, xfce4-panel, xfwm4, xfdesktop4, xfce4-terminal, D-Bus and X11 tools, fonts). Melli recreates the Hermes container on every start and update, so packages installed inside it were lost every time; the desktop stack is now built into the image and survives starts, updates, and reboots. The package list lives in `melli/hermes.py` (`DESKTOP_PKGS`). Measured: the packages are still present after a recreate via the update flow.
+
 ### Speech servers (STT and TTS)
 - Switch in Settings → Geräte → "Automatisch ausschalten bei Inaktivität": with it off, Melli still starts a speech server on demand but never stops it by itself; on (default) it stops it again after the idle time. Covered by tests; measured against the real pool.
 - Fixed: the liveness check only tried `/health`; servers that answer on `/healthz` (Talkies) counted as broken and were stopped right after they started. Both paths are tried now. Measured against a real Talkies container.
