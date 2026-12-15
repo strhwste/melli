@@ -94,5 +94,8 @@ class DB:
         self.x("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                (key, json.dumps(value)))
 
+    def delete(self, key):
+        self.x("DELETE FROM settings WHERE key=?", (key,))
+
     def log(self, device_id, kind, detail=""):
         self.x("INSERT INTO history(ts,device_id,kind,detail) VALUES(?,?,?,?)", (time.time(), device_id, kind, detail))

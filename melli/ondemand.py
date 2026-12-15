@@ -2,11 +2,11 @@
 
 A request for it arrives at the LiteLLM hook -> POST /internal/ondemand -> Melli starts the container over SSH, waits until
 /health (or /healthz) answers, and the request goes on. After `idle_min` minutes without a request (and none running) Melli
-stops it again — unless the automatic-stop switch (Settings) is off; it then starts on demand but never stops by itself.
-The LiteLLM deployment stays registered while the container is stopped (see litellm_sync.desired), otherwise LiteLLM would
-reject the request as "unknown model" before anything could start it.
+stops it again — unless the per-service switch "automatisch ausschalten" (Settings) is off; it then starts on demand but never
+stops by itself. The LiteLLM deployment stays registered while the container is stopped (see litellm_sync.desired), otherwise
+LiteLLM would reject the request as "unknown model" before anything could start it.
 
-Setting in the db under "ondemand": {"<endpoint id>": {"container": "melli-whisper", "idle_min": 10}}.
+Setting in the db under "ondemand": {"<endpoint id>": {"container": "melli-whisper", "idle_min": 10, "autostop": true}}.
 """
 import asyncio, json, logging, re, time
 import httpx
@@ -14,7 +14,8 @@ from . import ssh
 
 log = logging.getLogger("melli")
 KEY = "ondemand"
-AUTOSTOP_KEY = "ondemand_autostop"   # global switch: stop idle containers automatically?
+LEGACY_AUTOSTOP_KEY = "ondemand_autostop"   # the old global switch: migrated to the per-service setting once, then removed
+_MISSING = object()
 TYPES = ("whisper", "tts")
 DEFAULT_NAMES = {"whisper": "whisper-1", "tts": "tts-1"}    # the OpenAI default names litellm_sync points at these servers
 DEFAULT_IDLE_MIN = 10
@@ -31,6 +32,7 @@ class OnDemand:
         self.state: dict[int, str] = {}       # endpoint id -> "startet" / "läuft" / "aus" / "Fehler: …"
         self.active: dict[str, tuple] = {}    # request id -> (endpoint ids, t0)
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(3.0, connect=1.5))
+        self._migrate_autostop()
 
     # ---------- settings ----------
     def all(self) -> dict[int, dict]:
@@ -39,12 +41,28 @@ class OnDemand:
     def conf(self, eid):
         return self.all().get(int(eid))
 
-    # ---------- global switch: automatic stop when idle ----------
-    def autostop_enabled(self) -> bool:
-        return bool(self.e.db.get(AUTOSTOP_KEY, True))
+    def _migrate_autostop(self):
+        """The autostop switch used to be global; it is a per-service setting now.
+        Carry the old value over once, then remove the old key."""
+        old = self.e.db.get(LEGACY_AUTOSTOP_KEY, _MISSING)
+        if old is _MISSING:
+            return
+        raw = dict(self.e.db.get(KEY, {}) or {})
+        for eid, c in raw.items():
+            if isinstance(c, dict) and "autostop" not in c:
+                c["autostop"] = bool(old)
+        self.e.db.put(KEY, raw)
+        self.e.db.delete(LEGACY_AUTOSTOP_KEY)
+        log.info(json.dumps({"event": "ondemand_autostop_migrated", "value": bool(old)}))
 
-    def set_autostop(self, on: bool):
-        self.e.db.put(AUTOSTOP_KEY, bool(on))
+    # ---------- per-service switch: stop automatically when idle? ----------
+    def set_autostop(self, eid: int, on: bool):
+        raw = dict(self.e.db.get(KEY, {}) or {})
+        c = raw.get(str(eid)) or {}
+        if not c.get("container"):
+            raise ValueError("Dieser Dienst ist nicht eingeschaltet.")
+        raw[str(eid)] = {**c, "autostop": bool(on)}
+        self.e.db.put(KEY, raw)
 
     def ids(self) -> set[int]:
         return set(self.all())
@@ -53,17 +71,19 @@ class OnDemand:
         """container None/empty switches it off (the container is then left as it is).
         The name is kept in "last" so the settings can offer it again when it is switched back on."""
         raw = dict(self.e.db.get(KEY, {}) or {})
+        old = raw.get(str(eid)) or {}
         if not container:
-            old = raw.get(str(eid)) or {}
             raw[str(eid)] = {"container": "", "idle_min": int(old.get("idle_min", DEFAULT_IDLE_MIN)),
-                             "last": old.get("container") or old.get("last") or ""}
+                             "last": old.get("container") or old.get("last") or "",
+                             "autostop": bool(old.get("autostop", True))}
         else:
             if not CONTAINER_RE.match(container):
                 raise ValueError("Containername: nur Buchstaben, Ziffern, Punkt, Strich, Unterstrich")
             idle = int(idle_min)
             if not 1 <= idle <= 24 * 60:
                 raise ValueError("Ruhezeit: 1 bis 1440 Minuten")
-            raw[str(eid)] = {"container": container, "idle_min": idle, "last": container}
+            raw[str(eid)] = {"container": container, "idle_min": idle, "last": container,
+                             "autostop": bool(old.get("autostop", True))}
             self.last_used.setdefault(int(eid), time.time())
         self.e.db.put(KEY, raw)
 
@@ -178,10 +198,8 @@ class OnDemand:
 
     # ---------- stop when idle ----------
     def due_for_stop(self, eid: int, now: float) -> bool:
-        if not self.autostop_enabled():     # switch off: containers stay on
-            return False
         c = self.conf(eid)
-        if not c:
+        if not c or not c.get("autostop", True):     # switch off for this service: it stays on
             return False
         if any(eid in ids and now - t0 < ACTIVE_MAX_S for ids, t0 in self.active.values()):
             return False
