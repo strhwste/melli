@@ -79,7 +79,7 @@ class Sync:
     def desired(self) -> dict[str, dict]:
         db = self.e.db
         want = {}
-        rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, o.context_length mctx, o.kind, d.gpu_stats, e.id eid, e.status, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
+        rows = db.q("""SELECT o.model_id, o.loaded, o.size_bytes, o.loaded_context lctx, o.context_length mctx, o.kind, o.vision, d.gpu_stats, e.id eid, e.status, e.base_url, e.server_type, d.priority, d.display_name, d.usage_state
                        FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                        WHERE d.state='active'""")
         # speech servers that start on demand stay registered while stopped: the hook starts them before the request goes out
@@ -130,9 +130,18 @@ class Sync:
                 want[did] = {"model_name": name, "litellm_params": params, "model_info": info,
                              "sig": json.dumps([name, base, r["model_id"], o, info["ctx"]], sort_keys=True)}
         # T23: `auto` must exist for LiteLLM's model check; the pre-call hook always rewrites it to the chosen model.
+        # What `auto` can reach: the biggest context any model in the pool has (its maximum, not what happens to be loaded, so loading and unloading
+        # does not churn this) and whether any model reads images. Clients that ask LiteLLM (/model/info) see the pool's current values; the sig
+        # carries them, so a change gives `auto` a new deployment id and the sync swaps it (add first, then remove, as for every other change).
+        auto_info = {}
+        if rows:
+            auto_info["max_input_tokens"] = max(max(int(r["mctx"] or 0), tokens.effective_ctx(r["loaded"], r["lctx"], r.get("mctx"))) for r in rows)
+            vis = [r.get("vision") for r in rows]
+            if any(v == 1 for v in vis):
+                auto_info["supports_vision"] = True
         want[PREFIX + "d-auto"] = {"model_name": "auto", "litellm_params": {"model": "openai/auto", "api_base": "http://127.0.0.1:9/v1", "api_key": "unused", "order": 999},
-                                   "model_info": {"id": PREFIX + "d-auto", "melli": True, "device": "auto", "placeholder": True},
-                                   "sig": json.dumps(["auto", "placeholder"])}
+                                   "model_info": {"id": PREFIX + "d-auto", "melli": True, "device": "auto", "placeholder": True, **auto_info},
+                                   "sig": json.dumps(["auto", "placeholder", auto_info], sort_keys=True)}
         from . import stinson
         me = stinson.instance(db)["id"]
         want.update({k: v for k, v in stinson.deployments_for_grants(db, me).items() if v["model_name"] not in always_local})   # F22.2: never to a partner
