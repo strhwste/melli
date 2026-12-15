@@ -159,17 +159,28 @@ class T(unittest.TestCase):
         self.assertEqual(od.state[eid], "aus")
 
 
-    def test_autostop_switch_keeps_containers_running(self):
+    def test_switching_off_remembers_the_container_name(self):
+        db, e, eid = setup_pool()
+        od = e.ondemand
+        od.configure(eid, "melli-whisper", 10)
+        self.assertEqual(od.last_container(eid), "melli-whisper")
+        od.configure(eid, None)                                      # switch off
+        self.assertEqual(od.ids(), set())                            # no longer managed
+        self.assertEqual(od.last_container(eid), "melli-whisper")    # but the name is remembered
+        od.configure(eid, od.last_container(eid), 10)                # back on with the remembered name
+        self.assertEqual(od.conf(eid)["container"], "melli-whisper")
+
+    def test_autostop_switch_per_service_keeps_containers_running(self):
         db, e, eid = setup_pool("online")
         od = e.ondemand
         od.configure(eid, "melli-whisper", 1)
-        self.assertTrue(od.autostop_enabled())               # on by default
+        self.assertTrue(od.conf(eid)["autostop"])                         # on by default
         od.last_used[eid] = time.time() - 120
         self.assertTrue(od.due_for_stop(eid, time.time()))
 
-        od.set_autostop(False)
-        self.assertFalse(od.autostop_enabled())
-        self.assertFalse(od.due_for_stop(eid, time.time()))  # switch off: stays on
+        od.set_autostop(eid, False)
+        self.assertFalse(od.conf(eid)["autostop"])
+        self.assertFalse(od.due_for_stop(eid, time.time()))               # switch off: stays on
 
         calls = []
 
@@ -185,28 +196,43 @@ class T(unittest.TestCase):
                 await od.tick()
 
         asyncio.run(go())
-        self.assertEqual(calls, [])                          # the idle tick does not stop it either
+        self.assertEqual(calls, [])                                       # the idle tick does not stop it either
         self.assertEqual(db.one("SELECT status FROM endpoints WHERE id=?", (eid,))["status"], "online")
 
-        od.set_autostop(True)
-        self.assertTrue(od.due_for_stop(eid, time.time()))   # back on: the due stop fires again
+        od.set_autostop(eid, True)
+        self.assertTrue(od.due_for_stop(eid, time.time()))                # back on: the due stop fires again
 
-    def test_switching_off_remembers_the_container_name(self):
+    def test_autostop_setting_survives_disable_and_restart(self):
         db, e, eid = setup_pool()
         od = e.ondemand
         od.configure(eid, "melli-whisper", 10)
-        self.assertEqual(od.last_container(eid), "melli-whisper")
-        od.configure(eid, None)                                      # switch off
-        self.assertEqual(od.ids(), set())                            # no longer managed
-        self.assertEqual(od.last_container(eid), "melli-whisper")    # but the name is remembered
-        od.configure(eid, od.last_container(eid), 10)                # back on with the remembered name
-        self.assertEqual(od.conf(eid)["container"], "melli-whisper")
+        od.set_autostop(eid, False)
+        od.configure(eid, None)                                           # switch the service off
+        od.configure(eid, "melli-whisper", 10)                            # and back on
+        self.assertFalse(od.conf(eid)["autostop"])                        # the choice is kept
+        e2 = Engine(db, {"data_dir": tempfile.mkdtemp()})                 # a restart sees the same db
+        self.assertFalse(e2.ondemand.conf(eid)["autostop"])
 
-    def test_autostop_switch_survives_a_restart(self):
+    def test_global_autostop_switch_migrates_to_the_per_service_setting(self):
         db, e, eid = setup_pool()
-        e.ondemand.set_autostop(False)
-        e2 = Engine(db, {"data_dir": tempfile.mkdtemp()})    # a new engine sees the same db
-        self.assertFalse(e2.ondemand.autostop_enabled())
+        # an installation from before the per-service switch: no "autostop" in the config, global key present
+        db.put(od_mod.KEY, {str(eid): {"container": "melli-whisper", "idle_min": 10, "last": "melli-whisper"}})
+        db.put(od_mod.LEGACY_AUTOSTOP_KEY, False)
+        e2 = Engine(db, {"data_dir": tempfile.mkdtemp()})                 # restart: migration runs once
+        self.assertFalse(e2.ondemand.conf(eid)["autostop"])               # value carried over
+        self.assertIsNone(db.get(od_mod.LEGACY_AUTOSTOP_KEY))             # old key removed
+        e2.ondemand.set_autostop(eid, True)                               # per-service setting works afterwards
+        self.assertTrue(e2.ondemand.conf(eid)["autostop"])
+        e3 = Engine(db, {"data_dir": tempfile.mkdtemp()})                 # the migration does not run twice
+        self.assertTrue(e3.ondemand.conf(eid)["autostop"])
+
+    def test_set_autostop_needs_an_enabled_service(self):
+        db, e, eid = setup_pool()
+        with self.assertRaises(ValueError):
+            e.ondemand.set_autostop(eid, False)                           # not configured yet
+        e.ondemand.configure(eid, "melli-whisper", 10)
+        e.ondemand.set_autostop(eid, False)
+        self.assertFalse(e.ondemand.conf(eid)["autostop"])
 
 
 if __name__ == "__main__":
