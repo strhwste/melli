@@ -113,6 +113,8 @@ class OnDemand:
         async with lock:                                     # two requests at once -> one docker start
             if await self.healthy(e["base_url"]):
                 return {"ok": True}
+            if not ssh.ssh_enabled(self.e.cfg):                        # F22.7: Melli cannot start it, say so instead of an SSH error
+                return self._fail(eid, f"{e['dname']}: {c['container']} ist aus, und SSH ist abgeschaltet. Melli kann ihn nicht starten.")
             d = self.e.db.one("SELECT * FROM devices WHERE id=?", (e["device_id"],))
             name = c["container"]
             t0 = time.time()
@@ -172,6 +174,8 @@ class OnDemand:
         now = now or time.time()
         for rid in [k for k, (_, t0) in self.active.items() if now - t0 > ACTIVE_MAX_S]:
             self.active.pop(rid, None)
+        if not ssh.ssh_enabled(self.e.cfg):                            # F22.7: no stopping over SSH; the services just keep running
+            return
         for eid, c in self.all().items():
             if not self.due_for_stop(eid, now) or self.locks.get(eid, asyncio.Lock()).locked():
                 continue

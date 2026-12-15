@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { html, Icon, api, toast, shortModel, clientLabel, deviceKind, deviceState, fmtTime } from './core.js';
+import { html, Icon, api, toast, shortModel, clientLabel, deviceKind, deviceState, fmtTime, useSsh, SSH_OFF_NOTE } from './core.js';
 import { Flow } from './flow.js';
 import { DeviceHardware, DeviceInventory, DeviceSetup, DeviceModels } from './device.js';
 import { SshGuide } from './access.js';
@@ -143,6 +143,7 @@ function loadCss(href) { if (!document.querySelector(`link[href="${href}"]`)) { 
 export function DeviceDetail({ device: d, actions, back, reload }) {
   const term = useRef(null), ws = useRef(null), box = useRef(null);
   const [out, setOut] = useState('');
+  const sshOn = useSsh();
   useEffect(() => () => { try { ws.current && ws.current.close(); term.current && term.current.dispose(); } catch { /* gone */ } }, []);
   if (!d) return html`<div><button class="btn" onClick=${back}>← Zurück</button></div>`;
   const st = deviceState(d);
@@ -177,17 +178,17 @@ export function DeviceDetail({ device: d, actions, back, reload }) {
       <label class="dim">Name <input value=${d.display_name} onChange=${(e) => patch({ display_name: e.target.value })} style="margin-left:6px"/></label>
       <label class="dim">Priorität <select value=${d.priority} onChange=${(e) => patch({ priority: +e.target.value })} style="margin-left:6px">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => html`<option value=${n}>${n}</option>`)}</select></label>
       <label class="dim"><input type="checkbox" checked=${d.state === 'active'} onChange=${(e) => patch({ state: e.target.checked ? 'active' : 'paused' })}/> im Pool aktiv</label>
-      <label class="dim">SSH-Nutzer <input value=${d.ssh_user} onChange=${(e) => patch({ ssh_user: e.target.value })} style="width:120px;margin-left:6px"/></label>
+      ${sshOn ? html`<label class="dim">SSH-Nutzer <input value=${d.ssh_user} onChange=${(e) => patch({ ssh_user: e.target.value })} style="width:120px;margin-left:6px"/></label>` : ''}
     </div><div class="dim mono" style="font-size:12px;margin-top:10px">${d.last_ip} · ${d.mac || 'keine MAC'}${d.tailscale_name ? ' · ' + d.tailscale_name : ''}</div></div>
     <div style="margin-top:16px"><${DeviceHardware} d=${d} patch=${patch}/></div>
-    <h2>Schnellaktionen</h2>
+    ${sshOn ? html`<h2>Schnellaktionen</h2>
     <div class="row">${actions.map((a) => html`<button class="btn" key=${a.name} onClick=${() => run(a)}>${a.name}</button>`)}</div>
     ${out ? html`<pre class="card mono" style="white-space:pre-wrap;margin-top:10px;font-size:12px">${out}</pre>` : ''}
     <h2>Terminal</h2>
     <details class="card" style="margin-bottom:12px"><summary style="cursor:pointer"><b>SSH einrichten</b> <span class="dim">· Anleitung für macOS, Windows und Linux</span></summary><div style="margin-top:12px"><${SshGuide} device=${d}/></div></details>
     <div class="row" style="margin-bottom:10px"><button class="btn pri" onClick=${openTerm} disabled=${!d.ssh_user}><${Icon} name="terminal"/> Terminal öffnen</button>${!d.ssh_user ? html`<span class="dim">Erst oben einen SSH-Nutzer eintragen.</span>` : ''}</div>
-    <div id="term" ref=${box}></div>
-    <h2>Modelle, Einrichtung und Inventur</h2>
+    <div id="term" ref=${box}></div>` : html`<p class="dim" style="margin-top:16px">${SSH_OFF_NOTE}</p>`}
+    <h2>${sshOn ? 'Modelle, Einrichtung und Inventur' : 'Modelle'}</h2>
     <div class="stack"><${DeviceModels} d=${d}/><${DeviceSetup} d=${d}/><${DeviceInventory} d=${d} onPick=${(g) => patch({ hardware: g })}/></div>
   </div>`;
 }
