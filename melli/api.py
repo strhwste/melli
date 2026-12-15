@@ -1679,6 +1679,9 @@ def create_app(engine, sync: Sync) -> FastAPI:
         if not x or x["state"] != "active":
             raise HTTPException(400, "partner not active")
         models = [str(m) for m in body.get("models", [])]
+        locked = {a["name"] for a in db.q("SELECT name FROM aliases WHERE always_local=1")}
+        if set(models) & locked:                       # F22.2/F22.5: an always-local alias never leaves this network
+            raise HTTPException(403, "Aliase „immer lokal“ können nicht an Partner freigegeben werden: " + ", ".join(sorted(set(models) & locked)))
         x["trust"] = body.get("trust", x.get("trust", "fremd"))
         kb = {"key_alias": f"stinson-{pid}", "models": ["local/" + m for m in models] + models, "rpm_limit": int(body.get("rpm", 10)),
               "metadata": {"partner": pid, "window": body.get("window")}}
