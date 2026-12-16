@@ -139,6 +139,46 @@ class Pool(unittest.TestCase):
         big = [{"ts": 1, "app": "x" * 2000, "model": "m", "device": "d", "tin": 1, "tout": 1, "tps": 1, "ok": True, "external": False}] * 20
         self.assertLess(len(json.dumps({"recent": ha._fit(big)})), 16000)
 
+    def test_today_starts_at_midnight_in_berlin_not_utc(self):
+        from melli import status
+        from datetime import datetime, timezone
+        now = datetime(2026, 7, 1, 22, 30, tzinfo=timezone.utc).timestamp()   # 00:30 on 2 July in Berlin (summer time)
+        self.assertEqual(status._midnight(now), datetime(2026, 7, 1, 22, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(status._midnight(now, "UTC"), datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(status._midnight(now, "Nirgendwo/Falsch"), status._midnight(now))
+
+    def test_sleep_button_only_where_switch_off_is_safe(self):
+        from unittest import mock
+        from melli import ha
+        d = {"id": 3, "display_name": "pc-3090", "device_class": "rechner", "status": "online", "endpoints": []}
+        with mock.patch("melli.power.can_switch_off", return_value=(False, "nein")):
+            self.assertFalse(any("/button/" in t for t, _ in ha.discovery(d)))
+        with mock.patch("melli.power.can_switch_off", return_value=(True, "")):
+            b = next(p for t, p in ha.discovery(d) if "/button/" in t)
+        self.assertEqual(b["command_topic"], "melli/pc_3090_3/sleep/set")
+
+    def test_sleep_press_uses_the_safe_switch_off(self):
+        import asyncio
+        from unittest import mock
+        from melli import ha
+        c, e, db, seen = make()
+        did = db.one("SELECT id FROM devices WHERE display_name='pc-3090'")["id"]
+        called = []
+
+        class P:
+            busy = {}
+            async def switch_off(self, d, why="", manual=False):
+                called.append((d["id"], why, manual))
+        e.power = P()
+
+        async def go(ok):
+            with mock.patch("melli.power.can_switch_off", return_value=(ok, "")):
+                r = ha.handle_sleep(e, f"pc_3090_{did}")
+            await asyncio.sleep(0)
+            return r
+        self.assertFalse(asyncio.run(go(False))); self.assertEqual(called, [])
+        self.assertTrue(asyncio.run(go(True))); self.assertEqual(called, [(did, "Home Assistant", True)])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 """F12 Home Assistant via MQTT discovery (issue #21).
 
-Per device: status (text + connectivity binary_sensor), loaded models, req/min, memory, wake switch.
+Per device: status (text + connectivity binary_sensor), loaded models, req/min, memory, wake switch,
+and a "Sicher ausschalten" button where power.can_switch_off allows it (SSH shutdown, then plug off).
 One extra device "Melli" for the whole pool: online, machines online, req/min, tokens today, savings, energy cost,
 share local, last requests (names and numbers only, never contents), LiteLLM, version.
 Entities use has_entity_name with short names, so HA shows "pc-3090 Status" from device + entity name.
@@ -33,6 +34,10 @@ def discovery(d: dict) -> list[tuple[str, dict]]:
                     "state_topic": f"melli/{s}/{key}", **extra, **avail}))
     out.append((f"{BASE}/binary_sensor/melli_{s}/online/config", {"name": "Erreichbar", "unique_id": f"melli_{s}_online", "device_class": "connectivity",
                 "state_topic": f"melli/{s}/online", "payload_on": "ON", "payload_off": "OFF", **avail}))
+    from .power import can_switch_off
+    if can_switch_off(d)[0]:     # only where Melli can shut down over SSH and cut the plug safely (F12.3)
+        out.append((f"{BASE}/button/melli_{s}/sleep/config", {"name": "Sicher ausschalten", "unique_id": f"melli_{s}_sleep", "icon": "mdi:power-sleep",
+                    "command_topic": f"melli/{s}/sleep/set", "payload_press": "PRESS", **avail}))
     out.append((f"{BASE}/switch/melli_{s}/wake/config", {"name": "Aufwecken", "unique_id": f"melli_{s}_wake",
                 "command_topic": f"melli/{s}/wake/set", "state_topic": f"melli/{s}/status", "state_on": "online", "state_off": "offline", **avail}))
     return out
@@ -114,6 +119,19 @@ def pool_states(p: dict) -> dict:
     }
 
 
+def handle_sleep(engine, s: str) -> bool:
+    """HA pressed "Sicher ausschalten": same path and checks as the button in the app (power.switch_off). -> started?"""
+    from .power import can_switch_off
+    pw = getattr(engine, "power", None)
+    if not pw:
+        return False
+    for d in engine.db.q("SELECT * FROM devices WHERE state='active'"):
+        if f"{slug(d['display_name'])}_{d['id']}" == s and can_switch_off(d)[0] and d["id"] not in pw.busy:
+            asyncio.create_task(pw.switch_off(d, "Home Assistant", manual=True))
+            return True
+    return False
+
+
 async def run(engine, view, sync=None):
     import aiomqtt
     from . import status as _status
@@ -128,6 +146,7 @@ async def run(engine, view, sync=None):
                                       will=aiomqtt.Will("melli/status", "offline", retain=True)) as c:
                 await c.publish("melli/status", "online", retain=True)
                 await c.subscribe("melli/+/wake/set")
+                await c.subscribe("melli/+/sleep/set")
                 last = {}
 
                 async def put(t, p, as_json=False):
@@ -160,7 +179,10 @@ async def run(engine, view, sync=None):
                 task = asyncio.create_task(publish_loop())
                 async for m in c.messages:
                     mt = str(m.topic).split("/")
-                    if len(mt) == 4 and mt[3] == "set" and m.payload.decode().upper() in ("ON", "WAKE"):
+                    if len(mt) == 4 and mt[2] == "sleep" and mt[3] == "set":
+                        handle_sleep(engine, mt[1])
+                        continue
+                    if len(mt) == 4 and mt[2] == "wake" and mt[3] == "set" and m.payload.decode().upper() in ("ON", "WAKE"):
                         for d in engine.db.q("SELECT * FROM devices WHERE state='active'"):
                             if f"{slug(d['display_name'])}_{d['id']}" == mt[1] and d["device_class"] != "mobil":
                                 pw = getattr(engine, "power", None)

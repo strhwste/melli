@@ -75,15 +75,22 @@ RECENT_N = 15
 _POOL_CACHE: dict = {}      # id(engine) -> {"t", "v"}
 
 
-def _midnight(now: float) -> float:
-    lt = time.localtime(now)
-    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+def _midnight(now: float, tz: str = "Europe/Berlin") -> float:
+    """Start of today in the user's time zone (the container runs in UTC, so time.localtime would be wrong)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    try:
+        z = ZoneInfo(tz or "Europe/Berlin")
+    except Exception:
+        z = ZoneInfo("Europe/Berlin")
+    return datetime.fromtimestamp(now, z).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
-def pool(engine, sync=None, now=None, cache_s: float = 30) -> dict:
+def pool(engine, sync=None, now=None, cache_s: float = 300) -> dict:
     """Issue #21: the whole pool in numbers, for Home Assistant (MQTT) and GET /api/status.
     Device names and the last requests are in `devices` / `recent`; callers that must not show names drop them (see public_pool).
-    Never request contents. The 24 h / 30 day figures come from calllog.stats and are cached for `cache_s`."""
+    Never request contents. The 24 h / 30 day money figures come from calllog.stats (about 2 s on the live data) and are cached for `cache_s`;
+    everything else is counted fresh on each call."""
     from . import calllog
     from .version import info
     now = now or time.time()
@@ -100,7 +107,7 @@ def pool(engine, sync=None, now=None, cache_s: float = 30) -> dict:
     money = c["v"]
     db = engine.db
     devs = [{"name": d["display_name"], "status": d["status"]} for d in engine.devices_view() if d["state"] in ("active", "paused")]
-    day = _midnight(now)
+    day = _midnight(now, engine.s("timezone", "Europe/Berlin"))
     rows = db.q("SELECT ok, external, prompt_tokens tin, completion_tokens tout FROM calls WHERE ts>=?", (day,))
     ok = [r for r in rows if r["ok"]]
     tin, tout = sum(r["tin"] or 0 for r in ok), sum(r["tout"] or 0 for r in ok)
