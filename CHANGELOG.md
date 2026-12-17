@@ -6,6 +6,19 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+### Home Assistant (issue 21)
+- MQTT device "Melli" for the whole pool next to the machines: machines online, running requests, requests per minute, tokens today, savings today and over 30 days, energy cost today, share answered locally, the last 15 requests (names and numbers, never contents), LiteLLM, Hermes (if Melli runs it), version. Every pool entity carries an attribute `melli_key`, so the dashboard card finds them whatever they are called.
+- **Savings now use your OpenRouter comparison models**, the same calculation as the statistics page (`openrouter.savings`). Before, Home Assistant got a figure based on a made-up example price (3/15 per million tokens), about 25 times too high on real data. Without a price list, or if no used model has a price, the value is "unknown". Both paths give the same 30-day figure on a copy of the live database (measured).
+- A local model that is another quantisation of a catalog model (`qwen4-35b-a3b-…-iq3_xxs`) is matched to it automatically if the size is the same; your own choice still wins.
+- Settings → Strom & Kosten: exchange rate for the dollar prices.
+- For the dashboard card: tokens per hour (today, yesterday) and per day (14 days), tokens per app today, comparison with yesterday at the same time of day for tokens and savings, speed today (median tokens/s, time to first token), and the services of the pool (LLM, speech-to-text, text-to-speech, images: ready / on demand / off).
+- The running requests (app, model, machine, start time; never contents) reach Home Assistant within about 2 seconds instead of 30.
+- After a lost MQTT connection the old publishing loops are stopped before new ones start.
+- Three states per machine: a model server answers / on, but no model server / off. "Erreichbar" now means "the machine is on".
+- Button "Schlafen legen" (standby over SSH) for machines Wake-on-LAN can bring back. Covered by tests, not tried on a real machine.
+- Entities of removed or renamed machines are taken back.
+- `GET /api/status`: the new block `pool` (tokens, costs, savings) needs a key with the right "Status lesen" (tick it when creating the key). Version, aliases and machine count stay readable with any key.
+
 ## [0.1.9] – 2026-12-15
 
 ### `auto` reports what the pool can do

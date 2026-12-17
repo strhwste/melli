@@ -52,7 +52,7 @@ function DeviceAgent({ d }) {
 }
 
 /* Plug from Home Assistant: live watts, how to wake, safe switch-off and what the machine needs for it. */
-const KIND = { wake: 'Aufgeweckt', 'auto-wake': 'Aufgeweckt für Anfrage', 'wake-failed': 'Aufwecken fehlgeschlagen', 'wake-no-server': 'Aufgeweckt, aber kein Server', 'auto-off': 'Ausschalten', 'auto-off-failed': 'Nicht ausgeschaltet' };
+const KIND = { wake: 'Aufgeweckt', 'auto-wake': 'Aufgeweckt für Anfrage', 'wake-failed': 'Aufwecken fehlgeschlagen', 'wake-no-server': 'Aufgeweckt, aber kein Server', 'auto-off': 'Ausschalten', 'auto-off-failed': 'Nicht ausgeschaltet', suspend: 'Schlafen gelegt', 'suspend-failed': 'Nicht schlafen gelegt' };
 function DevicePower({ d, patch }) {
   const sshOn = useSsh();
   const pn = d.power_now || {}, plug = !!d.ha_switch_entity, via = d.wake_via || 'wol';

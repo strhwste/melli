@@ -1713,6 +1713,8 @@ def test_openrouter_match_and_compare():
     assert o.match("qwen3:30b", models)["id"] == "qwen/qwen3-30b-a3b"
     assert o.match("qwen3:8b", models)["id"] == "qwen/qwen3-8b"
     assert o.match("mistral:7b", models) is None
+    assert o.match("qwen3-30b-a3b-gsq-rco-iq3_xxs", models)["id"] == "qwen/qwen3-30b-a3b"      # the same model in another quantisation (#21)
+    assert o.match("qwen3-14b-iq3_xxs", models) is None and o.match("qwen3-tuned-iq3", models) is None      # other size / no size: no guess
     assert o.match("foo", models, {"foo": "qwen/qwen3-8b"})["id"] == "qwen/qwen3-8b"
     r = o.compare([{"model": "qwen3:8b", "tin": 1_000_000, "tout": 1_000_000}, {"model": "x", "tin": 5, "tout": 5}], models, energy_cost=1.0)
     assert r["openrouter_cost"] == 0.25 and r["cheaper"] == "openrouter" and r["unmatched"] == 1

@@ -63,6 +63,8 @@ curl -s -H "Authorization: Bearer $MELLI_KEY" http://melli.example:8770/api/stat
 }
 ```
 
+A key created with **"Status lesen"** ticked (Settings → Schlüssel & Personen) also gets a block `pool` with the numbers of the whole pool: tokens today, API price, electricity cost and savings (today and 30 days), running requests, share answered locally. It contains no machine names, senders or request contents.
+
 | Field | Meaning |
 | --- | --- |
 | `devices_online` | Machines that currently offer at least one model on a server that answers. Counted from current offers, not by MAC address (phones change theirs). |

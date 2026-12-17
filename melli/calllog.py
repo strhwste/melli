@@ -186,16 +186,17 @@ def online_seconds(db, dev: dict, since: float, until: float) -> float:
     return max(0.0, total)
 
 
-def stats(engine, range_key="24h", now=None) -> dict:
+def stats(engine, range_key="24h", now=None, start=None) -> dict:
+    """`start`: from this moment instead of a fixed range ("today" starts at midnight)."""
     db = engine.db
     now = now or time.time()
-    span = RANGES.get(range_key, 86400)
+    span = RANGES.get(range_key, 86400) if start is None else max(60.0, now - start)
     asked_since = now - span
     obs = db.one("SELECT MIN(t) t FROM (SELECT MIN(ts) t FROM history UNION ALL SELECT MIN(ts) FROM calls)")
     observed_since = (obs or {}).get("t") or (now - 60)
     since = max(asked_since, observed_since)         # nothing was recorded before this: do not invent idle hours for it
     span = max(60.0, now - since)
-    rows = db.q("SELECT * FROM calls WHERE ts>=? ORDER BY ts", (since,))
+    rows = db.q("SELECT * FROM calls WHERE ts>=? AND ts<=? ORDER BY ts", (since, now if start is not None else 1e12))     # with `start` the window may lie in the past
     s = lambda k, d=None: engine.s(k, d)
     ref = s("ref_price") or {"name": "Vergleichspreis (Beispielwert, bitte anpassen)", "in": 3.0, "out": 15.0}
     kwh_price = float(s("kwh_price", 0.35) or 0.35)
