@@ -112,7 +112,8 @@ class Pool(unittest.TestCase):
         self.assertEqual(p["devices_online"], 1); self.assertEqual(p["devices_total"], 1)
         for k in ("tokens_today", "calls_today", "local_pct", "saved_today", "saved_30d", "energy_cost_today", "currency", "running", "req_per_min"):
             self.assertIn(k, p)
-        self.assertNotIn("devices", p); self.assertNotIn("recent", p)
+        for k in ("devices", "recent", "live", "history"):                  # they hold names
+            self.assertNotIn(k, p)
         for secret in ("pc-3090", "10.0.0.5", "10.0.0.9"):
             self.assertNotIn(secret, r.text)
 
@@ -121,7 +122,7 @@ class Pool(unittest.TestCase):
         c, e, db, seen = make()
         db.x("UPDATE calls SET prompt_tokens=100, completion_tokens=20, tps=30.0 WHERE id='r0'")
         p = status.pool(e, None, cache_s=0)
-        self.assertEqual(p["devices"], [{"name": "pc-3090", "status": "online", "state": "ready", "paused": False, "running": 0, "loaded": ["qwen-27b"]}])
+        self.assertEqual(p["devices"], [{"name": "pc-3090", "status": "online", "state": "ready", "paused": False, "running": 0, "loaded": ["qwen-27b"], "wake": False}])
         st = ha.pool_states(p)
         self.assertEqual(st["melli/pool/devices_online"], "1")
         self.assertEqual(st["melli/pool/litellm"], "Fehler")      # no sync given: not "ok"
@@ -162,6 +163,82 @@ class Pool(unittest.TestCase):
         self.assertAlmostEqual(status.pool(e, None, now=now, cache_s=0, models=self.CATALOG)["api_cost_30d"], 2.0, places=2)
         p = status.pool(e, None, now=now, cache_s=0, models=None)                              # no price list: unknown, not a guess
         self.assertIsNone(p["saved_30d"]); self.assertIsNone(p["saved_today"]); self.assertIsNotNone(p["energy_cost_30d"])
+
+    def test_history_per_hour_day_and_app(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from melli import status
+        c, e, db, seen = make()
+        db.x("DELETE FROM calls")
+        B = ZoneInfo("Europe/Berlin")
+        at = lambda d, h, m=0: datetime(2026, 12, d, h, m, tzinfo=B).timestamp()
+        def call(i, ts, tok, app="OpenCode", ok=1, tps=None, ttft=None):
+            db.x("INSERT INTO calls(id,ts,client_ip,client_app,model_req,model_served,device,ok,external,loaded,prompt_tokens,completion_tokens,tps,ttft_ms) VALUES(?,?,?,?,'m','m','pc',?,0,0,?,0,?,?)",
+                 (str(i), ts, "10.0.0.9", app, ok, tok, tps, ttft))
+        call(1, at(17, 0, 10), 100, tps=40.0, ttft=800)       # 23:10 UTC the day before: today in Berlin
+        call(2, at(17, 14), 50, app="Unbekannt", tps=20.0, ttft=1200)
+        call(3, at(17, 14, 5), 999, ok=0)                     # failed: not counted
+        call(4, at(16, 10), 70); call(5, at(16, 20), 30)      # yesterday, before and after this time of day
+        call(6, at(4, 12), 7); call(7, at(3, 12), 5)          # first day of the window, one day too old
+        h = status.history(db, at(17, 15))
+        self.assertEqual((h["hour"], h["hours"][0], h["hours"][14], sum(h["hours"])), (15, 100, 50, 150))
+        self.assertEqual((h["hours_yesterday"][10], h["hours_yesterday"][20], h["yesterday_same_time"]), (70, 30, 70))
+        self.assertEqual((len(h["days"]), h["days"][0], h["days"][-2], h["days"][-1]), (14, 7, 100, 150))
+        self.assertEqual(h["apps"], [{"name": "OpenCode", "tokens": 100}, {"name": "10.0.0.9", "tokens": 50}])
+        self.assertEqual((h["tps"], h["ttft_ms"]), (30.0, 1200))
+        for i in range(6):
+            call(f"a{i}", at(17, 9), 10 + i, app=f"App {i}")
+        h = status.history(db, at(17, 15))
+        self.assertEqual(len(h["apps"]), 5); self.assertEqual(h["apps"][-1]["name"], "")         # the rest in one line
+        self.assertEqual(sum(a["tokens"] for a in h["apps"]), sum(h["hours"]))
+
+    def test_savings_trend_compares_with_the_same_time_yesterday(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from melli import status
+        c, e, db, seen = make()
+        now = datetime(2026, 12, 17, 15, tzinfo=ZoneInfo("Europe/Berlin")).timestamp()
+        db.x("DELETE FROM calls")
+        ins = lambda i, ts, tin: db.x("INSERT INTO calls(id,ts,client_ip,model_req,model_served,device,ok,external,loaded,prompt_tokens,completion_tokens) VALUES(?,?,'x','qwen-27b','qwen-27b','pc-3090',1,0,0,?,0)", (i, ts, tin))
+        ins("a", now - 3600, 5_000_000)
+        self.assertIsNone(status.pool(e, None, now=now, cache_s=0, models=self.CATALOG)["saved_yesterday"])      # nothing recorded yesterday: no arrow
+        ins("old", now - 3 * 86400, 1); ins("b", now - 86400 - 3600, 2_000_000); ins("c", now - 86400 + 3600, 9_000_000)
+        p = status.pool(e, None, now=now, cache_s=0, models=self.CATALOG)
+        self.assertAlmostEqual(p["saved_yesterday"], 2.0, places=1)      # only until 15:00, not the 9 million after
+        self.assertAlmostEqual(p["saved_today"], 5.0, places=1)
+
+    def test_services_ready_on_demand_off(self):
+        from melli import status
+        c, e, db, seen = make()
+        did = db.one("SELECT id FROM devices WHERE display_name='pc-3090'")["id"]
+        get = lambda: status.services(e, e.devices_view(), set())
+        self.assertEqual(get(), {"llm": "ready"})
+        w = db.x("INSERT INTO endpoints(device_id,server_type,port,base_url,status) VALUES(?,?,?,?,?)", (did, "whisper", 8001, "http://10.0.0.5:8001", "offline"))
+        self.assertEqual(get(), {"llm": "ready", "stt": "off"})
+        db.put("ondemand", {str(w): {"container": "melli-whisper", "idle_min": 10}})
+        self.assertEqual(get()["stt"], "on_demand")
+        db.x("UPDATE endpoints SET status='offline' WHERE server_type='lmstudio'"); db.update("devices", "id", did, present=0)
+        self.assertEqual(get(), {"llm": "off", "stt": "off"})             # the machine itself is off: nothing can start the container
+        db.update("devices", "id", did, auto_wake=1, wol_enabled=1, mac="dc:a6:32:aa:bb:cc")
+        self.assertEqual(get()["llm"], "on_demand")                      # Melli wakes the machine for a request
+        db.update("devices", "id", did, state="paused")
+        self.assertEqual(get(), {})
+
+    def test_live_requests_and_wake_attribute(self):
+        from melli import ha, status
+        c, e, db, seen = make()
+        e.flow.event({"id": "q", "kind": "start", "client": "OpenCode · Laptop", "model": "auto"}, now=time.time())
+        self.assertEqual(status.live(e), [])                             # not sent to a machine yet
+        e.flow.event({"id": "q", "kind": "dispatch", "device": "pc-3090", "served": "qwen-27b"})
+        l = status.live(e)
+        self.assertEqual([(x["app"], x["model"], x["device"]) for x in l], [("OpenCode", "qwen-27b", "pc-3090")])
+        self.assertEqual(ha.pool_states(status.pool(e, None, cache_s=0))["melli/pool/running"], "1")
+        e.flow.event({"id": "q", "kind": "end", "ok": True})
+        self.assertEqual(status.live(e), [])
+        d = next(x for x in e.devices_view() if x["display_name"] == "pc-3090")
+        topics = {t: p for t, p in ha.discovery(d) if "/switch/" in t}
+        attr = json.loads(ha.states(d)[next(iter(topics.values()))["json_attributes_topic"]])
+        self.assertEqual(attr, {"melli_key": "wake", "machine": "pc-3090"})
 
     def test_savings_unknown_when_no_used_model_has_a_price(self):
         from melli import status

@@ -86,9 +86,9 @@ async def catalog_or_stale(client=None):
         return _cache["models"] or None
 
 
-def savings(db, models, mapping=None, energy_cost=0.0, rate=1.0, since=0.0):
-    """compare() over the locally answered calls since `since`. The one place this is calculated: statistics page, MQTT and /api/status."""
-    rows = db.q("SELECT model_served model, SUM(prompt_tokens) tin, SUM(completion_tokens) tout FROM calls WHERE ts>=? AND ok=1 AND external=0 GROUP BY model_served", (since,))
+def savings(db, models, mapping=None, energy_cost=0.0, rate=1.0, since=0.0, until=1e12):
+    """compare() over the locally answered calls from `since` to `until`. The one place this is calculated: statistics page, MQTT and /api/status."""
+    rows = db.q("SELECT model_served model, SUM(prompt_tokens) tin, SUM(completion_tokens) tout FROM calls WHERE ts>=? AND ts<=? AND ok=1 AND external=0 GROUP BY model_served", (since, until))
     rows = [{"model": r["model"] or "", "tin": r["tin"] or 0, "tout": r["tout"] or 0} for r in rows]
     info = {r["m"]: {"size": r["size"], "ctx": r["ctx"]} for r in db.q("SELECT model_id m, MAX(size_bytes) size, MAX(context_length) ctx FROM offers GROUP BY model_id")}
     return compare(rows, models, mapping or {}, energy_cost, rate, info)

@@ -16,6 +16,7 @@ from .litellm_sync import load_secrets
 log = logging.getLogger("melli")
 BASE = "homeassistant"
 POOL_EVERY = 30          # seconds between pool snapshots (published only when something changed)
+LIVE_EVERY = 2           # seconds between looks at the running requests
 ATTR_MAX = 15000         # HA's recorder drops attributes above 16 KB
 
 
@@ -45,7 +46,8 @@ def discovery(d: dict) -> list[tuple[str, dict]]:
         out.append((f"{BASE}/button/melli_{s}/sleep/config", {"name": "Sicher ausschalten", "unique_id": f"melli_{s}_sleep", "icon": "mdi:power-sleep",
                     "command_topic": f"melli/{s}/sleep/set", "payload_press": "PRESS", **avail}))
     out.append((f"{BASE}/switch/melli_{s}/wake/config", {"name": "Aufwecken", "unique_id": f"melli_{s}_wake",
-                "command_topic": f"melli/{s}/wake/set", "state_topic": f"melli/{s}/status", "state_on": "online", "state_off": "offline", **avail}))
+                "command_topic": f"melli/{s}/wake/set", "state_topic": f"melli/{s}/status", "state_on": "online", "state_off": "offline",
+                "json_attributes_topic": f"melli/{s}/wake/attr", **avail}))
     return out
 
 
@@ -60,6 +62,7 @@ def states(d: dict) -> dict:
     if isinstance(g, dict) and g.get("mem_total"):
         mem = round(100 * g["mem_used"] / g["mem_total"], 1)
     out = {f"melli/{s}/status": d["status"], f"melli/{s}/online": "ON" if power_state(d) != "off" else "OFF",
+           f"melli/{s}/wake/attr": json.dumps({"melli_key": "wake", "machine": d["display_name"]}),      # the card's wake button finds its switch by this
            f"melli/{s}/models_loaded": loaded, f"melli/{s}/req_per_min": d.get("req_per_min", 0)}
     if mem is not None:
         out[f"melli/{s}/mem_used_pct"] = mem
@@ -86,6 +89,8 @@ def pool_discovery(currency: str = "€", hermes: bool = False) -> list[tuple[st
         ("saved_today", "Ersparnis heute", {"unit_of_measurement": currency, "icon": "mdi:piggy-bank"}),
         ("saved_30d", "Ersparnis 30 Tage", {"unit_of_measurement": currency, "icon": "mdi:piggy-bank"}),
         ("energy_cost_today", "Energiekosten heute", {"unit_of_measurement": currency, "icon": "mdi:flash"}),
+        ("speed", "Tempo heute", {"unit_of_measurement": "Tokens/s", "state_class": "measurement", "icon": "mdi:speedometer"}),
+        ("services", "Dienste bereit", {"icon": "mdi:creation"}),
         ("local_pct", "Anteil lokal heute", {"unit_of_measurement": "%", "state_class": "measurement"}),
         ("last_request", "Letzte Anfrage", {"unit_of_measurement": "Tokens", "icon": "mdi:message-text-clock"}),
         ("litellm", "LiteLLM", {"icon": "mdi:api"}),
@@ -105,6 +110,10 @@ def _fit(recent: list) -> list:
     return r
 
 
+def running_state(n: int, live: list) -> tuple[str, dict]:
+    return str(n), {"live": live}
+
+
 def pool_states(p: dict) -> dict:
     """pool snapshot (status.pool) -> {topic: payload}. Numbers as text, attributes as JSON. A missing number is sent as "None", which HA shows as unknown."""
     num = lambda v: "None" if v is None else str(v)
@@ -112,12 +121,15 @@ def pool_states(p: dict) -> dict:
     saved = lambda k: {"api_cost": p[f"api_cost_{k}"], "energy_cost": p[f"energy_cost_{k}"], "priced_pct": p[f"priced_pct_{k}"], "basis": "OpenRouter"}
     vals = {       # key -> (state, attributes)
         "devices_online": (str(p["devices_online"]), {"total": p["devices_total"], "on": p["devices_on"], "devices": p["devices"]}),
-        "running": (str(p["running"]), {}),
+        "running": running_state(p["running"], p["live"]),
         "req_per_min": (str(p["req_per_min"]), {}),
-        "tokens_today": (str(p["tokens_today"]), {"input": p["tokens_today_in"], "output": p["tokens_today_out"], "calls": p["calls_today"]}),
-        "saved_today": (num(p["saved_today"]), saved("today")),
+        "tokens_today": (str(p["tokens_today"]), {"input": p["tokens_today_in"], "output": p["tokens_today_out"], "calls": p["calls_today"],
+                                                   **{k: p["history"][k] for k in ("hour", "hours", "hours_yesterday", "days", "yesterday_same_time", "apps")}}),
+        "saved_today": (num(p["saved_today"]), {**saved("today"), "yesterday_same_time": p["saved_yesterday"]}),
         "saved_30d": (num(p["saved_30d"]), saved("30d")),
         "energy_cost_today": (num(p["energy_cost_today"]), {"energy_complete": p["energy_complete"]}),
+        "speed": (num(p["tps"]), {"ttft_ms": p["ttft_ms"]}),
+        "services": (str(sum(1 for v in p["services"].values() if v == "ready")), {"services": p["services"]}),
         "local_pct": (num(p["local_pct"]), {}),
         "last_request": (str((last["tin"] + last["tout"]) if last else 0), {"recent": _fit(p.get("recent") or [])}),
         "litellm": ("ok" if p["litellm_ok"] else "Fehler", {"error": (p.get("litellm_error") or "")[:300]}),
@@ -170,7 +182,7 @@ def handle_sleep(engine, s: str, kind: str = "sleep") -> bool:
 async def run(engine, view, sync=None):
     import aiomqtt
     from . import status as _status
-    cfg = engine.cfg
+    cfg, tasks = engine.cfg, []
     while True:
         host = engine.s("mqtt_host")
         if not host:
@@ -220,7 +232,15 @@ async def run(engine, view, sync=None):
                                 known.pop(t, None); last.pop(t, None)
                         await asyncio.sleep(10)
 
-                task = asyncio.create_task(publish_loop())
+                async def live_loop():
+                    """What runs right now would be stale in the 30 s round: look every LIVE_EVERY seconds, publish only changes."""
+                    while True:
+                        n, attr = running_state(sum(engine.flow.inflight().values()), _status.live(engine))
+                        await put("melli/pool/running", n)
+                        await put("melli/pool/running/attr", {"melli_key": "running", **attr}, True)
+                        await asyncio.sleep(LIVE_EVERY)
+
+                tasks = [asyncio.create_task(publish_loop()), asyncio.create_task(live_loop())]
                 async for m in c.messages:
                     mt = str(m.topic).split("/")
                     if mt[0] == BASE:
@@ -242,7 +262,10 @@ async def run(engine, view, sync=None):
                                     asyncio.create_task(pw.wake(d, "Home Assistant", force_wol=True))
                                 elif d["mac"]:
                                     net.wake_on_lan(d["mac"]); engine.db.log(d["id"], "wake", "home assistant")
-                task.cancel()
         except Exception as ex:
             log.warning("mqtt: %s", ex)
             await asyncio.sleep(15)
+        finally:
+            for t in tasks:                  # also after a lost connection: otherwise the old loops go on with a dead client
+                t.cancel()
+            tasks = []
