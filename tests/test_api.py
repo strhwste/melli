@@ -221,12 +221,17 @@ class T5(unittest.TestCase):
         d = {"id": 3, "display_name": "pc-3090", "device_class": "rechner", "status": "online", "req_per_min": 4,
              "gpu_stats": {"mem_used": 6000, "mem_total": 24000}, "endpoints": [{"models": [{"loaded": True}, {"loaded": False}]}]}
         topics = {t: p for t, p in ha.discovery(d)}
-        self.assertEqual(len(topics), 5)    # 4 sensors + wake switch
+        self.assertEqual(len(topics), 6)    # 4 sensors + connectivity + wake switch
+        self.assertTrue(all(p["has_entity_name"] for p in topics.values()))
+        self.assertEqual(topics["homeassistant/sensor/melli_pc_3090_3/status/config"]["name"], "Status")
+        bs = next(p for t, p in topics.items() if "/binary_sensor/" in t)
+        self.assertEqual(bs["device_class"], "connectivity")
         sw = next(p for t, p in topics.items() if "/switch/" in t)
         self.assertEqual(sw["command_topic"], "melli/pc_3090_3/wake/set")
         st = ha.states(d)
         self.assertEqual(st["melli/pc_3090_3/models_loaded"], 1)
         self.assertEqual(st["melli/pc_3090_3/mem_used_pct"], 25.0)
+        self.assertEqual(st["melli/pc_3090_3/online"], "ON")
         self.assertNotIn("content", str(topics).lower())
 
 

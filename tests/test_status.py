@@ -35,9 +35,9 @@ def make():
     db.x("INSERT INTO aliases(name,models) VALUES(?,?)", ("nowhere", json.dumps(["missing-model"])))
     now = time.time()
     for i, (ok, ms) in enumerate([(1, 1000), (1, 2000), (1, 3000), (0, None)]):
-        db.x("INSERT INTO calls(id,ts,client_ip,model_req,model_served,device,duration_ms,ok,external) VALUES(?,?,?,?,?,?,?,?,0)",
+        db.x("INSERT INTO calls(id,ts,client_ip,model_req,model_served,device,duration_ms,ok,external,prompt_tokens,completion_tokens) VALUES(?,?,?,?,?,?,?,?,0,10,5)",
              (f"r{i}", now - 60, "10.0.0.9", "coder", "qwen-27b", "pc-3090", ms, ok))
-    db.x("INSERT INTO calls(id,ts,client_ip,model_req,model_served,device,duration_ms,ok,external) VALUES(?,?,?,?,?,?,?,?,0)",
+    db.x("INSERT INTO calls(id,ts,client_ip,model_req,model_served,device,duration_ms,ok,external,prompt_tokens,completion_tokens) VALUES(?,?,?,?,?,?,?,?,0,10,5)",
          ("old", now - 7200, "10.0.0.9", "coder", "qwen-27b", "pc-3090", 9000, 1))
     return c, e, db, seen
 
@@ -97,6 +97,87 @@ class T(unittest.TestCase):
         from melli import status
         self.assertTrue(status._expired({"expires": "2000-01-01T00:00:00Z"}))
         self.assertFalse(status._expired({"expires": None}))
+
+
+class Pool(unittest.TestCase):
+    """Issue #21: pool numbers for Home Assistant and /api/status."""
+    def test_status_has_pool_numbers_without_names(self):
+        c, e, db, seen = make()
+        r = c.get("/api/status", headers={"Authorization": f"Bearer {GOOD}"})
+        p = r.json()["pool"]
+        self.assertEqual(p["devices_online"], 1); self.assertEqual(p["devices_total"], 1)
+        for k in ("tokens_today", "calls_today", "local_pct", "saved_24h", "saved_30d", "energy_cost_24h", "currency", "req_per_min"):
+            self.assertIn(k, p)
+        self.assertNotIn("devices", p); self.assertNotIn("recent", p)
+        for secret in ("pc-3090", "10.0.0.5", "10.0.0.9"):
+            self.assertNotIn(secret, r.text)
+
+    def test_mqtt_pool_entities_and_states(self):
+        from melli import ha, status
+        c, e, db, seen = make()
+        db.x("UPDATE calls SET prompt_tokens=100, completion_tokens=20, tps=30.0 WHERE id='r0'")
+        p = status.pool(e, None, cache_s=0)
+        self.assertEqual(p["devices"], [{"name": "pc-3090", "status": "online"}])
+        st = ha.pool_states(p)
+        self.assertEqual(st["melli/pool/devices_online"], "1")
+        self.assertEqual(st["melli/pool/litellm"], "Fehler")      # no sync given: not "ok"
+        self.assertIn(st["melli/pool/local_pct"], ("100.0", "None"))   # "None" only when today has no call yet (just after midnight)
+        recent = json.loads(st["melli/pool/last_request/attr"])["recent"]
+        self.assertLessEqual(len(recent), status.RECENT_N)
+        self.assertTrue(all(set(x) == {"ts", "app", "model", "device", "tin", "tout", "tps", "ok", "external"} for x in recent))
+        topics = dict(ha.pool_discovery("€"))
+        tok = topics["homeassistant/sensor/melli_pool/tokens_today/config"]
+        self.assertEqual(tok["state_class"], "total_increasing")
+        self.assertEqual(tok["device"]["identifiers"], ["melli_pool"])
+        online = topics["homeassistant/binary_sensor/melli_pool/online/config"]
+        self.assertEqual(online["state_topic"], "melli/status"); self.assertNotIn("availability_topic", online)
+        for t, v in st.items():
+            self.assertIsInstance(v, str, t)
+
+    def test_recent_attribute_stays_under_recorder_limit(self):
+        from melli import ha
+        big = [{"ts": 1, "app": "x" * 2000, "model": "m", "device": "d", "tin": 1, "tout": 1, "tps": 1, "ok": True, "external": False}] * 20
+        self.assertLess(len(json.dumps({"recent": ha._fit(big)})), 16000)
+
+    def test_today_starts_at_midnight_in_berlin_not_utc(self):
+        from melli import status
+        from datetime import datetime, timezone
+        now = datetime(2026, 7, 1, 22, 30, tzinfo=timezone.utc).timestamp()   # 00:30 on 2 July in Berlin (summer time)
+        self.assertEqual(status._midnight(now), datetime(2026, 7, 1, 22, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(status._midnight(now, "UTC"), datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(status._midnight(now, "Nirgendwo/Falsch"), status._midnight(now))
+
+    def test_sleep_button_only_where_switch_off_is_safe(self):
+        from unittest import mock
+        from melli import ha
+        d = {"id": 3, "display_name": "pc-3090", "device_class": "rechner", "status": "online", "endpoints": []}
+        with mock.patch("melli.power.can_switch_off", return_value=(False, "nein")):
+            self.assertFalse(any("/button/" in t for t, _ in ha.discovery(d)))
+        with mock.patch("melli.power.can_switch_off", return_value=(True, "")):
+            b = next(p for t, p in ha.discovery(d) if "/button/" in t)
+        self.assertEqual(b["command_topic"], "melli/pc_3090_3/sleep/set")
+
+    def test_sleep_press_uses_the_safe_switch_off(self):
+        import asyncio
+        from unittest import mock
+        from melli import ha
+        c, e, db, seen = make()
+        did = db.one("SELECT id FROM devices WHERE display_name='pc-3090'")["id"]
+        called = []
+
+        class P:
+            busy = {}
+            async def switch_off(self, d, why="", manual=False):
+                called.append((d["id"], why, manual))
+        e.power = P()
+
+        async def go(ok):
+            with mock.patch("melli.power.can_switch_off", return_value=(ok, "")):
+                r = ha.handle_sleep(e, f"pc_3090_{did}")
+            await asyncio.sleep(0)
+            return r
+        self.assertFalse(asyncio.run(go(False))); self.assertEqual(called, [])
+        self.assertTrue(asyncio.run(go(True))); self.assertEqual(called, [(did, "Home Assistant", True)])
 
 
 if __name__ == "__main__":

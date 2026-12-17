@@ -68,7 +68,7 @@ def build():
         asyncio.create_task(stinson_loop())
         from . import ha, jobs
         asyncio.create_task(jobs.run(engine))
-        asyncio.create_task(ha.run(engine, engine.devices_view))
+        asyncio.create_task(ha.run(engine, engine.devices_view, sync))
         asyncio.create_task(engine.hass.run())
         asyncio.create_task(engine.power.run())
         start_watchdog(asyncio.get_running_loop())
