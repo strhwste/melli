@@ -9,7 +9,8 @@ import time
 import httpx
 
 URL = "https://openrouter.ai/api/v1/models"
-_cache = {"t": 0.0, "models": []}
+_cache = {"t": 0.0, "models": [], "failed": 0.0}
+RETRY_S = 300             # after a failed download: do not ask again before this
 
 
 async def catalog(ttl=3600, client=None):
@@ -74,8 +75,38 @@ def _tokens(s: str) -> set[str]:
     return {t for t in re.findall(r"[a-z]+|\d+(?:\.\d+)?", s) if t not in {"instruct", "chat", "it", "gguf", "latest", "q4", "q8", "k", "m", "gb"}}
 
 
+async def catalog_or_stale(client=None):
+    """The catalog for background use (MQTT, /api/status): never raises. An old price list beats none; None = no prices known at all."""
+    if not _cache["models"] and time.time() - _cache["failed"] < RETRY_S:
+        return None
+    try:
+        return await catalog(client=client)
+    except Exception:
+        _cache["failed"] = time.time()
+        return _cache["models"] or None
+
+
+def savings(db, models, mapping=None, energy_cost=0.0, rate=1.0, since=0.0):
+    """compare() over the locally answered calls since `since`. The one place this is calculated: statistics page, MQTT and /api/status."""
+    rows = db.q("SELECT model_served model, SUM(prompt_tokens) tin, SUM(completion_tokens) tout FROM calls WHERE ts>=? AND ok=1 AND external=0 GROUP BY model_served", (since,))
+    rows = [{"model": r["model"] or "", "tin": r["tin"] or 0, "tout": r["tout"] or 0} for r in rows]
+    info = {r["m"]: {"size": r["size"], "ctx": r["ctx"]} for r in db.q("SELECT model_id m, MAX(size_bytes) size, MAX(context_length) ctx FROM offers GROUP BY model_id")}
+    return compare(rows, models, mapping or {}, energy_cost, rate, info)
+
+
+def _same_model_other_build(local: str, models: list[dict]):
+    """'qwen4-35b-a3b-gsq-rco-iq3_xxs' is 'qwen/qwen4-35b-a3b' in another quantisation: every word of the catalog name appears in the local one
+    and the size is the same. Only for names that carry a size, otherwise 'mistral' would match every Mistral."""
+    want, size = _tokens(local), params_b(local)
+    if not size:
+        return None
+    fits = [m for m in models if ":" not in m["id"] and params_b(m["id"]) == size and _tokens(m["id"]) <= want]
+    return max(fits, key=lambda m: len(_tokens(m["id"])), default=None)
+
+
 def match(local: str, models: list[dict], mapping: dict | None = None):
-    """Best OpenRouter entry for a local model name, or None. Needs every number/word of the local name to appear (so 30b != 8b)."""
+    """Best OpenRouter entry for a local model name, or None. Needs every number/word of the local name to appear (so 30b != 8b),
+    else the catalog entry the local name is a quantised build of."""
     if mapping and local in mapping:
         return next((m for m in models if m["id"] == mapping[local]), None)
     want = _tokens(local)
@@ -89,7 +120,7 @@ def match(local: str, models: list[dict], mapping: dict | None = None):
         sc = len(want) / len(have)                        # prefer the entry with the fewest extra words (plain model over variants)
         if sc > score or (sc == score and best and m["id"].count(":") < best["id"].count(":")):
             best, score = m, sc
-    return best
+    return best or _same_model_other_build(local, models)
 
 
 def compare(rows, models, mapping=None, energy_cost=0.0, rate=1.0, info=None):
@@ -99,17 +130,19 @@ def compare(rows, models, mapping=None, energy_cost=0.0, rate=1.0, info=None):
     for r in rows:
         p = per.setdefault(r["model"], {"model": r["model"], "tin": 0, "tout": 0})
         p["tin"] += r["tin"]; p["tout"] += r["tout"]
-    out, total, unmatched = [], 0.0, 0
+    out, total, unmatched, tok, tok_priced = [], 0.0, 0, 0, 0
     for p in sorted(per.values(), key=lambda p: -(p["tin"] + p["tout"])):
         m = match(p["model"], models, mapping)
         i = info.get(p["model"], {})
         pb = local_params_b(p["model"], i.get("size"))
         how = "manual" if mapping and p["model"] in mapping and m else "auto" if m else "none"
         cost = None if not m else (p["tin"] * m["in"] + p["tout"] * m["out"]) / 1e6 * rate
+        tok += p["tin"] + p["tout"]; tok_priced += p["tin"] + p["tout"] if m else 0
         if cost is None:
             unmatched += 1
         else:
             total += cost
         out.append({**p, "match": how, "params_b": pb, "ctx": i.get("ctx"), "suggestions": suggest(pb, i.get("ctx"), models), "openrouter_id": m and m["id"], "in_per_m": m and round(m["in"] * rate, 4), "out_per_m": m and round(m["out"] * rate, 4), "cost": cost and round(cost, 4)})
     return {"models": out, "openrouter_cost": round(total, 4), "local_energy_cost": round(energy_cost, 4),
-            "cheaper": "local" if energy_cost <= total else "openrouter", "unmatched": unmatched}
+            "cheaper": "local" if energy_cost <= total else "openrouter", "unmatched": unmatched,
+            "priced_pct": round(100 * tok_priced / tok, 1) if tok else None}

@@ -132,7 +132,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         po = getattr(engine, "power", None)
         def pwr(d):
             ok, why = can_switch_off(d)
-            last = db.one("SELECT ts, kind, detail FROM history WHERE device_id=? AND kind IN ('wake','auto-wake','wake-failed','wake-no-server','auto-off','auto-off-failed') ORDER BY ts DESC LIMIT 1", (d["id"],))
+            last = db.one("SELECT ts, kind, detail FROM history WHERE device_id=? AND kind IN ('wake','auto-wake','wake-failed','wake-no-server','auto-off','auto-off-failed','suspend','suspend-failed') ORDER BY ts DESC LIMIT 1", (d["id"],))
             from .power import agent_fresh
             return {"power_now": pw.now.get(d["id"]) if pw else None, "switch_off_ok": ok, "switch_off_why": why, "agent_fresh": agent_fresh(db, d["id"]),
                     "agent_seen": db.get(f"report_at:{d['id']}"), "agent_installed": db.get(f"agent_installed:{d['id']}"),
@@ -466,12 +466,10 @@ def create_app(engine, sync: Sync) -> FastAPI:
         except Exception as e:
             raise HTTPException(502, f"OpenRouter catalog unavailable: {e}")
         st = calllog.stats(engine, rng)
-        rows = db.q("SELECT model_served model, SUM(prompt_tokens) tin, SUM(completion_tokens) tout FROM calls WHERE ts>=? AND ok=1 AND external=0 GROUP BY model_served", (st["since"],))
-        info = {r["m"]: {"size": r["size"], "ctx": r["ctx"]} for r in db.q("SELECT model_id m, MAX(size_bytes) size, MAX(context_length) ctx FROM offers GROUP BY model_id")}
-        res = openrouter.compare(rows, models, engine.s("openrouter_map") or {}, st["kpi"]["energy_cost"], float(engine.s("usd_rate", 1.0) or 1.0), info)
         rate = float(engine.s("usd_rate", 1.0) or 1.0)
         mapping = engine.s("openrouter_map") or {}
-        price = {r["model"]: openrouter.match(r["model"], models, mapping) for r in rows}
+        res = openrouter.savings(db, models, mapping, st["kpi"]["energy_cost"], rate, st["since"])
+        price = {m["model"]: openrouter.match(m["model"], models, mapping) for m in res["models"]}
         who: dict = {}
         for r in db.q("SELECT client_ip ip, model_served model, COUNT(*) n, SUM(prompt_tokens) tin, SUM(completion_tokens) tout FROM calls WHERE ts>=? AND ok=1 AND external=0 GROUP BY client_ip, model_served", (st["since"],)):
             w = who.setdefault(calllog.resolve_name(db, r["ip"]), {"name": None, "calls": 0, "tin": 0, "tout": 0, "cost": 0.0})
@@ -1753,7 +1751,7 @@ def create_app(engine, sync: Sync) -> FastAPI:
         out = []
         for k in await litellm_keys():
             md = k.get("metadata") or {}
-            out.append({"id": k["token"], "alias": k.get("key_alias") or "", "token": k.get("key_name") or "", "local_only": bool(md.get("local_only")), "partner": bool(md.get("partner")),
+            out.append({"id": k["token"], "alias": k.get("key_alias") or "", "token": k.get("key_name") or "", "local_only": bool(md.get("local_only")), "status": bool(md.get("melli_status")), "partner": bool(md.get("partner")),
                         "default": k.get("key_alias") == DEFAULT_ALIAS, "created": k.get("created_at"), "spend": k.get("spend") or 0, **profiles.describe(md)})
         return sorted(out, key=lambda k: (not k["default"], k["alias"]))
 

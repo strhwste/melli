@@ -40,8 +40,18 @@ def own_ips() -> set[str]:
     return out
 
 
+_own = {"t": 0.0, "v": set()}
+
+
+def _own_ips_cached() -> set[str]:
+    """The MQTT loop asks for every machine every 10 s; the addresses of this host do not change that fast."""
+    if time.time() - _own["t"] > 60:
+        _own.update(t=time.time(), v=own_ips())
+    return _own["v"]
+
+
 def is_pool_host(d: dict, ips: set[str] | None = None) -> bool:
-    ips = own_ips() if ips is None else ips
+    ips = _own_ips_cached() if ips is None else ips
     for a in (d.get("last_ip"), d.get("tailscale_ip")):
         if not a:
             continue
@@ -61,6 +71,38 @@ def can_wake(d: dict) -> bool:
     wol = bool(d.get("mac")) and bool(d.get("wol_enabled")) and via in ("wol", "both")
     plug = bool(d.get("ha_switch_entity")) and via in ("plug", "both")
     return wol or plug
+
+
+SEEN_RECENTLY_S = 300      # "present" alone can be stale: after a restart of Melli it stays set until the machine is seen and lost again
+
+
+def power_state(d: dict, now: float | None = None, ips: set[str] | None = None) -> str:
+    """"ready": a model server answers. "on": the machine is in the network, but no model server answers. "off": not seen."""
+    if d.get("status") in ("online", "degraded"):
+        return "ready"
+    if is_pool_host(d, ips):
+        return "on"
+    recent = (now or time.time()) - float(d.get("last_seen") or 0) <= SEEN_RECENTLY_S
+    return "on" if d.get("present") and recent else "off"
+
+
+def can_suspend(d: dict) -> tuple[bool, str]:
+    """(ok, reason why not) for "Schlafen legen" (standby over SSH). Only machines Wake-on-LAN can bring back."""
+    if d.get("device_class") == "mobil":
+        return False, "Handys werden nie geschaltet"
+    if is_pool_host(d):
+        return False, "Das ist der Rechner, auf dem Melli und Home Assistant laufen"
+    if not d.get("ssh_user"):
+        return False, "Kein SSH-Nutzer eingetragen, Melli kann den Rechner nicht schlafen legen"
+    if not ssh.ssh_enabled():
+        return False, "SSH ist abgeschaltet"
+    if not (d.get("mac") and d.get("wol_enabled") and (d.get("wake_via") or "wol") in ("wol", "both")):
+        return False, "Wake-on-LAN ist nicht eingerichtet, Melli könnte den Rechner nicht wieder aufwecken"
+    return True, ""
+
+
+SUSPEND_CMD = {"Linux": "sudo -n systemctl suspend", "Darwin": "pmset sleepnow"}
+SUSPEND_WIN = "rundll32.exe powrprof.dll,SetSuspendState 0,1,0"
 
 
 def can_switch_off(d: dict) -> tuple[bool, str]:
@@ -183,6 +225,35 @@ class Power:
         if r.get("exit") not in (0, None, -1):
             return {"ok": False, "why": f"Herunterfahren abgelehnt: {err.strip()[:160]}", "os": os_}
         return {"ok": True, "os": os_}
+
+    async def suspend(self, d: dict, why: str = "") -> dict:
+        """Standby over SSH; the plug stays on, Wake-on-LAN brings the machine back. -> {ok, note}"""
+        ok, reason = can_suspend(d)
+        if ok and self.engine.flow.inflight().get(d["display_name"], 0):
+            ok, reason = False, "Gerade läuft eine Anfrage auf diesem Rechner"
+        if not ok:
+            self.engine.db.log(d["id"], "suspend-failed", reason)
+            return {"ok": False, "note": reason}
+        cfg, note = self.engine.cfg, ""
+        try:
+            u = await ssh.run(cfg, d, "uname -s", timeout=15)
+        except Exception as ex:
+            note = f"SSH geht nicht: {ex}"
+        else:
+            os_ = (u.get("stdout") or "").strip() if u.get("exit") == 0 else "Windows"
+            try:
+                r = await ssh.run(cfg, d, SUSPEND_CMD.get(os_, SUSPEND_WIN), timeout=20)
+            except Exception:
+                r = {"exit": None}             # the connection dropping is what falling asleep looks like
+            if r.get("exit") not in (0, None, -1):
+                err = ((r.get("stderr") or "") + (r.get("stdout") or "")).strip()
+                note = ("Schlafen legen braucht ein Recht ohne Passwort. Einrichten: Rechnerseite → Einrichtung → „Auto-Schlaf“."
+                        if "password" in err.lower() or "sudo" in err.lower() else f"Schlafen legen abgelehnt: {err[:160]}")
+        if note:
+            self.engine.db.log(d["id"], "suspend-failed", note)
+            return {"ok": False, "note": note}
+        self.engine.db.log(d["id"], "suspend", "Schlafen gelegt" + (f" ({why})" if why else "")); self._pub()
+        return {"ok": True, "note": "Schlafen gelegt"}
 
     async def switch_off(self, d: dict, why: str = "", manual: bool = False) -> dict:
         """Shut down over SSH, wait until the meter says off, then cut the plug. -> {ok, note}"""

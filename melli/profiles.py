@@ -75,7 +75,10 @@ def key_body(body: dict) -> dict:
         md = {"local_only": True, "profile": "kind", "melli_toolfilter": bool(body.get("toolfilter")), "melli_guardrails": guards, "melli_hint": KID_HINT if body.get("hint", True) else "",
               "melli_tools": kid_permission(body.get("tools") or {})["mcp_tool_permissions"]}
         return {"key_alias": alias, "metadata": md, "object_permission": kid_permission(body.get("tools") or {})}
-    return {"key_alias": alias, "metadata": {"local_only": bool(body.get("local_only")), "melli_toolfilter": bool(body.get("toolfilter"))}, "object_permission": dict(FULL)}
+    md = {"local_only": bool(body.get("local_only")), "melli_toolfilter": bool(body.get("toolfilter"))}
+    if body.get("status"):
+        md["melli_status"] = True          # may read the pool numbers (costs, tokens) in GET /api/status (#21)
+    return {"key_alias": alias, "metadata": md, "object_permission": dict(FULL)}
 
 
 def describe(md: dict) -> dict:

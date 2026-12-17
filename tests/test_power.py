@@ -1,6 +1,7 @@
 """Waking over a plug and the careful switch-off: never cut power on a running machine."""
 import asyncio, json, os, tempfile, threading, time, unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from types import SimpleNamespace
 from unittest import mock
 from fastapi.testclient import TestClient
 from melli.db import DB
@@ -178,6 +179,41 @@ class T(unittest.TestCase):
         self.assertIn("hat Strom (85 W)", n); self.assertIn("automatische Anmeldung", n)
         ha.set_w(0.5)
         self.assertIn("nicht angegangen", asyncio.run(e.power.diagnose_no_server(dev(db, did))))
+
+    def test_suspend_only_where_wake_on_lan_can_bring_it_back(self):
+        from melli.power import can_suspend
+        ok = {"ssh_user": "u", "mac": "aa:bb:cc:dd:ee:ff", "wol_enabled": 1, "wake_via": "wol", "device_class": "rechner", "last_ip": "10.9.9.9"}
+        with mock.patch("melli.power._own_ips_cached", return_value={"10.9.9.1"}), mock.patch("melli.ssh.ssh_enabled", return_value=True):
+            self.assertTrue(can_suspend(ok)[0])
+            for bad in ({"mac": ""}, {"wol_enabled": 0}, {"wake_via": "plug"}, {"ssh_user": ""}, {"device_class": "mobil"}, {"last_ip": "10.9.9.1"}):
+                self.assertFalse(can_suspend({**ok, **bad})[0], bad)
+
+    def test_suspend_command_per_system_and_errors(self):
+        from melli import power as pwm
+        logged = []
+        eng = SimpleNamespace(flow=SimpleNamespace(inflight=lambda: busy), cfg={}, db=SimpleNamespace(log=lambda *a: logged.append(a)), bus=None)
+        busy, d, p = {}, {"id": 1, "display_name": "pc"}, pwm.Power(eng)
+        sent = []
+
+        def fake(os_, result):
+            async def run(cfg, dev, cmd, timeout=30, input=None):
+                if cmd == "uname -s":
+                    return {"exit": 0, "stdout": os_} if os_ else {"exit": 1, "stdout": ""}
+                sent.append(cmd)
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return run
+        with mock.patch("melli.power.can_suspend", return_value=(True, "")):
+            for os_, want in (("Linux", "systemctl suspend"), ("Darwin", "pmset sleepnow"), ("", "SetSuspendState")):
+                with mock.patch("melli.ssh.run", fake(os_, ConnectionError("weg"))):       # the line drops: that is the machine falling asleep
+                    self.assertTrue(asyncio.run(p.suspend(d, "Test"))["ok"])
+                self.assertIn(want, sent[-1])
+            with mock.patch("melli.ssh.run", fake("Linux", {"exit": 1, "stdout": "", "stderr": "sudo: a password is required"})):
+                r = asyncio.run(p.suspend(d))
+            self.assertFalse(r["ok"]); self.assertIn("Auto-Schlaf", r["note"])
+            busy["pc"] = 1; n = len(sent)
+            self.assertFalse(asyncio.run(p.suspend(d))["ok"]); self.assertEqual(len(sent), n)   # never while a request runs
 
     def test_switch_off_api_explains_why_not(self):
         c, e, db, ha, did = make()

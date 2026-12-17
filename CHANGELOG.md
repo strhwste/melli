@@ -6,6 +6,16 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+### Home Assistant (issue 21)
+- MQTT device "Melli" for the whole pool next to the machines: machines online, running requests, requests per minute, tokens today, savings today and over 30 days, energy cost today, share answered locally, the last 15 requests (names and numbers, never contents), LiteLLM, Hermes (if Melli runs it), version. Every pool entity carries an attribute `melli_key`, so the dashboard card finds them whatever they are called.
+- **Savings now use your OpenRouter comparison models**, the same calculation as the statistics page (`openrouter.savings`). Before, Home Assistant got a figure based on a made-up example price (3/15 per million tokens), about 25 times too high on real data. Without a price list, or if no used model has a price, the value is "unknown". Both paths give the same 30-day figure on a copy of the live database (measured).
+- A local model that is another quantisation of a catalog model (`qwen4-35b-a3b-…-iq3_xxs`) is matched to it automatically if the size is the same; your own choice still wins.
+- Settings → Strom & Kosten: exchange rate for the dollar prices.
+- Three states per machine: a model server answers / on, but no model server / off. "Erreichbar" now means "the machine is on".
+- Button "Schlafen legen" (standby over SSH) for machines Wake-on-LAN can bring back. Covered by tests, not tried on a real machine.
+- Entities of removed or renamed machines are taken back.
+- `GET /api/status`: the new block `pool` (tokens, costs, savings) needs a key with the right "Status lesen" (tick it when creating the key). Version, aliases and machine count stay readable with any key.
+
 ## [0.1.9] – 2026-12-15
 
 ### `auto` reports what the pool can do

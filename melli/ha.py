@@ -2,8 +2,11 @@
 
 Per device: status (text + connectivity binary_sensor), loaded models, req/min, memory, wake switch,
 and a "Sicher ausschalten" button where power.can_switch_off allows it (SSH shutdown, then plug off).
-One extra device "Melli" for the whole pool: online, machines online, req/min, tokens today, savings, energy cost,
-share local, last requests (names and numbers only, never contents), LiteLLM, version.
+A "Schlafen legen" button (standby over SSH) where Wake-on-LAN can bring the machine back.
+One extra device "Melli" for the whole pool: online, machines online, running requests, req/min, tokens today, savings against the user's
+comparison models, energy cost, share local, last requests (names and numbers only, never contents), LiteLLM, Hermes, version.
+Every pool entity carries the attribute `melli_key`, so the dashboard card (strhwste/ha-melli-card) finds them whatever they are called.
+Entities of machines that were removed or renamed are taken back: Melli reads its own retained discovery topics and empties the outdated ones.
 Entities use has_entity_name with short names, so HA shows "pc-3090 Status" from device + entity name.
 Credentials come from settings (mqtt_host/mqtt_user) and secrets.json (mqtt password)."""
 import asyncio, json, logging, re
@@ -34,7 +37,10 @@ def discovery(d: dict) -> list[tuple[str, dict]]:
                     "state_topic": f"melli/{s}/{key}", **extra, **avail}))
     out.append((f"{BASE}/binary_sensor/melli_{s}/online/config", {"name": "Erreichbar", "unique_id": f"melli_{s}_online", "device_class": "connectivity",
                 "state_topic": f"melli/{s}/online", "payload_on": "ON", "payload_off": "OFF", **avail}))
-    from .power import can_switch_off
+    from .power import can_suspend, can_switch_off
+    if can_suspend(d)[0]:
+        out.append((f"{BASE}/button/melli_{s}/suspend/config", {"name": "Schlafen legen", "unique_id": f"melli_{s}_suspend", "icon": "mdi:sleep",
+                    "command_topic": f"melli/{s}/suspend/set", "payload_press": "PRESS", **avail}))
     if can_switch_off(d)[0]:     # only where Melli can shut down over SSH and cut the plug safely (F12.3)
         out.append((f"{BASE}/button/melli_{s}/sleep/config", {"name": "Sicher ausschalten", "unique_id": f"melli_{s}_sleep", "icon": "mdi:power-sleep",
                     "command_topic": f"melli/{s}/sleep/set", "payload_press": "PRESS", **avail}))
@@ -44,6 +50,8 @@ def discovery(d: dict) -> list[tuple[str, dict]]:
 
 
 def states(d: dict) -> dict:
+    """"Erreichbar" = the machine is on (also without a model server), "Status" = a model server answers."""
+    from .power import power_state
     eps = d.get("endpoints", [])
     loaded = sum(1 for e in eps for m in e.get("models", []) if m["loaded"])
     s = slug(d["display_name"]) + f"_{d['id']}"
@@ -51,7 +59,7 @@ def states(d: dict) -> dict:
     g = d.get("gpu_stats")
     if isinstance(g, dict) and g.get("mem_total"):
         mem = round(100 * g["mem_used"] / g["mem_total"], 1)
-    out = {f"melli/{s}/status": d["status"], f"melli/{s}/online": "ON" if d["status"] == "online" else "OFF",
+    out = {f"melli/{s}/status": d["status"], f"melli/{s}/online": "ON" if power_state(d) != "off" else "OFF",
            f"melli/{s}/models_loaded": loaded, f"melli/{s}/req_per_min": d.get("req_per_min", 0)}
     if mem is not None:
         out[f"melli/{s}/mem_used_pct"] = mem
@@ -61,28 +69,30 @@ def states(d: dict) -> dict:
 POOL_DEV = {"identifiers": ["melli_pool"], "name": "Melli", "manufacturer": "Melli", "model": "Pool"}
 
 
-def pool_discovery(currency: str = "€") -> list[tuple[str, dict]]:
+def pool_discovery(currency: str = "€", hermes: bool = False) -> list[tuple[str, dict]]:
     """The pool device. Its "online" entity is the LWT topic itself; all others become unavailable when Melli is gone."""
     base = {"device": POOL_DEV, "has_entity_name": True}
     avail = {**base, "availability_topic": "melli/status"}
     out = [(f"{BASE}/binary_sensor/melli_pool/online/config", {"name": "Online", "unique_id": "melli_pool_online", "device_class": "connectivity",
-            "state_topic": "melli/status", "payload_on": "online", "payload_off": "offline", **base})]
+            "state_topic": "melli/status", "payload_on": "online", "payload_off": "offline", "json_attributes_topic": "melli/pool/online/attr", **base})]
+    if hermes:
+        out.append((f"{BASE}/binary_sensor/melli_pool/hermes/config", {"name": "Hermes läuft", "unique_id": "melli_pool_hermes", "device_class": "running",
+                    "state_topic": "melli/pool/hermes", "payload_on": "ON", "payload_off": "OFF", "json_attributes_topic": "melli/pool/hermes/attr", **avail}))
     sensors = (
-        ("devices_online", "Rechner online", {"state_class": "measurement", "icon": "mdi:server-network"}, True),
-        ("req_per_min", "Anfragen pro Minute", {"state_class": "measurement"}, False),
-        ("tokens_today", "Tokens heute", {"state_class": "total_increasing", "unit_of_measurement": "Tokens"}, True),
-        ("saved_24h", "Ersparnis 24 Stunden", {"unit_of_measurement": currency, "icon": "mdi:piggy-bank"}, False),
-        ("saved_30d", "Ersparnis 30 Tage", {"unit_of_measurement": currency, "icon": "mdi:piggy-bank"}, False),
-        ("energy_cost_24h", "Energiekosten 24 Stunden", {"unit_of_measurement": currency, "icon": "mdi:flash"}, True),
-        ("local_pct", "Anteil lokal heute", {"unit_of_measurement": "%", "state_class": "measurement"}, False),
-        ("last_request", "Letzte Anfrage", {"unit_of_measurement": "Tokens", "icon": "mdi:message-text-clock"}, True),
-        ("litellm", "LiteLLM", {"icon": "mdi:api"}, True),
-        ("version", "Version", {"entity_category": "diagnostic"}, True),
+        ("devices_online", "Rechner online", {"state_class": "measurement", "icon": "mdi:server-network"}),
+        ("running", "Laufende Anfragen", {"state_class": "measurement", "icon": "mdi:progress-clock"}),
+        ("req_per_min", "Anfragen pro Minute", {"state_class": "measurement"}),
+        ("tokens_today", "Tokens heute", {"state_class": "total_increasing", "unit_of_measurement": "Tokens"}),
+        ("saved_today", "Ersparnis heute", {"unit_of_measurement": currency, "icon": "mdi:piggy-bank"}),
+        ("saved_30d", "Ersparnis 30 Tage", {"unit_of_measurement": currency, "icon": "mdi:piggy-bank"}),
+        ("energy_cost_today", "Energiekosten heute", {"unit_of_measurement": currency, "icon": "mdi:flash"}),
+        ("local_pct", "Anteil lokal heute", {"unit_of_measurement": "%", "state_class": "measurement"}),
+        ("last_request", "Letzte Anfrage", {"unit_of_measurement": "Tokens", "icon": "mdi:message-text-clock"}),
+        ("litellm", "LiteLLM", {"icon": "mdi:api"}),
+        ("version", "Version", {"entity_category": "diagnostic"}),
     )
-    for key, name, extra, attrs in sensors:
-        p = {"name": name, "unique_id": f"melli_pool_{key}", "state_topic": f"melli/pool/{key}", **extra, **avail}
-        if attrs:
-            p["json_attributes_topic"] = f"melli/pool/{key}/attr"
+    for key, name, extra in sensors:
+        p = {"name": name, "unique_id": f"melli_pool_{key}", "state_topic": f"melli/pool/{key}", "json_attributes_topic": f"melli/pool/{key}/attr", **extra, **avail}
         out.append((f"{BASE}/sensor/melli_pool/{key}/config", p))
     return out
 
@@ -99,37 +109,62 @@ def pool_states(p: dict) -> dict:
     """pool snapshot (status.pool) -> {topic: payload}. Numbers as text, attributes as JSON. A missing number is sent as "None", which HA shows as unknown."""
     num = lambda v: "None" if v is None else str(v)
     last = p["recent"][0] if p.get("recent") else None
-    return {
-        "melli/pool/devices_online": str(p["devices_online"]),
-        "melli/pool/devices_online/attr": json.dumps({"total": p["devices_total"], "devices": p["devices"]}),
-        "melli/pool/req_per_min": str(p["req_per_min"]),
-        "melli/pool/tokens_today": str(p["tokens_today"]),
-        "melli/pool/tokens_today/attr": json.dumps({"input": p["tokens_today_in"], "output": p["tokens_today_out"], "calls": p["calls_today"]}),
-        "melli/pool/saved_24h": num(p["saved_24h"]),
-        "melli/pool/saved_30d": num(p["saved_30d"]),
-        "melli/pool/energy_cost_24h": num(p["energy_cost_24h"]),
-        "melli/pool/energy_cost_24h/attr": json.dumps({"energy_complete": p["energy_complete"]}),
-        "melli/pool/local_pct": num(p["local_pct"]),
-        "melli/pool/last_request": str((last["tin"] + last["tout"]) if last else 0),
-        "melli/pool/last_request/attr": json.dumps({"recent": _fit(p.get("recent") or [])}),
-        "melli/pool/litellm": "ok" if p["litellm_ok"] else "Fehler",
-        "melli/pool/litellm/attr": json.dumps({"error": (p.get("litellm_error") or "")[:300]}),
-        "melli/pool/version": p["version"],
-        "melli/pool/version/attr": json.dumps({"ahead": p["ahead"]}),
+    saved = lambda k: {"api_cost": p[f"api_cost_{k}"], "energy_cost": p[f"energy_cost_{k}"], "priced_pct": p[f"priced_pct_{k}"], "basis": "OpenRouter"}
+    vals = {       # key -> (state, attributes)
+        "devices_online": (str(p["devices_online"]), {"total": p["devices_total"], "on": p["devices_on"], "devices": p["devices"]}),
+        "running": (str(p["running"]), {}),
+        "req_per_min": (str(p["req_per_min"]), {}),
+        "tokens_today": (str(p["tokens_today"]), {"input": p["tokens_today_in"], "output": p["tokens_today_out"], "calls": p["calls_today"]}),
+        "saved_today": (num(p["saved_today"]), saved("today")),
+        "saved_30d": (num(p["saved_30d"]), saved("30d")),
+        "energy_cost_today": (num(p["energy_cost_today"]), {"energy_complete": p["energy_complete"]}),
+        "local_pct": (num(p["local_pct"]), {}),
+        "last_request": (str((last["tin"] + last["tout"]) if last else 0), {"recent": _fit(p.get("recent") or [])}),
+        "litellm": ("ok" if p["litellm_ok"] else "Fehler", {"error": (p.get("litellm_error") or "")[:300]}),
+        "version": (p["version"], {"ahead": p["ahead"]}),
     }
+    if p.get("hermes") is not None:
+        vals["hermes"] = ("ON" if p["hermes"] else "OFF", {})
+    out = {"melli/pool/online/attr": json.dumps({"melli_key": "online"})}        # its state is the LWT topic melli/status
+    for k, (v, attr) in vals.items():
+        out[f"melli/pool/{k}"] = v
+        out[f"melli/pool/{k}/attr"] = json.dumps({"melli_key": k, **attr})
+    return out
 
 
-def handle_sleep(engine, s: str) -> bool:
-    """HA pressed "Sicher ausschalten": same path and checks as the button in the app (power.switch_off). -> started?"""
-    from .power import can_switch_off
-    pw = getattr(engine, "power", None)
-    if not pw:
+def is_ours(topic: str) -> bool:
+    t = topic.split("/")
+    return len(t) == 5 and t[0] == BASE and t[2].startswith("melli_") and t[4] == "config"
+
+
+def outdated(known: dict, wanted: set, live: set) -> list[str]:
+    """known: {our retained discovery topic: payload on the broker}; wanted: discovery topics of now; live: every topic published now.
+    -> topics to empty: discovery of machines/entities that no longer exist, and their values."""
+    out = []
+    for t, p in known.items():
+        if t in wanted:
+            continue
+        out.append(t)
+        for k in ("state_topic", "json_attributes_topic"):
+            v = p.get(k) or ""
+            if v.startswith("melli/") and v != "melli/status" and v not in live and v not in out:
+                out.append(v)
+    return out
+
+
+def _device(engine, s: str) -> dict | None:
+    """The active machine behind a topic name."""
+    return next((d for d in engine.db.q("SELECT * FROM devices WHERE state='active'") if f"{slug(d['display_name'])}_{d['id']}" == s), None)
+
+
+def handle_sleep(engine, s: str, kind: str = "sleep") -> bool:
+    """HA pressed "Sicher ausschalten" (sleep) or "Schlafen legen" (suspend): same checks as in the app. -> started?"""
+    from .power import can_suspend, can_switch_off
+    pw, d = getattr(engine, "power", None), _device(engine, s)
+    if not pw or not d or d["id"] in pw.busy or not (can_suspend if kind == "suspend" else can_switch_off)(d)[0]:
         return False
-    for d in engine.db.q("SELECT * FROM devices WHERE state='active'"):
-        if f"{slug(d['display_name'])}_{d['id']}" == s and can_switch_off(d)[0] and d["id"] not in pw.busy:
-            asyncio.create_task(pw.switch_off(d, "Home Assistant", manual=True))
-            return True
-    return False
+    asyncio.create_task(pw.suspend(d, "Home Assistant") if kind == "suspend" else pw.switch_off(d, "Home Assistant", manual=True))
+    return True
 
 
 async def run(engine, view, sync=None):
@@ -147,7 +182,9 @@ async def run(engine, view, sync=None):
                 await c.publish("melli/status", "online", retain=True)
                 await c.subscribe("melli/+/wake/set")
                 await c.subscribe("melli/+/sleep/set")
-                last = {}
+                await c.subscribe("melli/+/suspend/set")
+                await c.subscribe(f"{BASE}/+/+/+/config")     # our own retained discovery from earlier, to take back what is gone
+                last, known = {}, {}
 
                 async def put(t, p, as_json=False):
                     v = json.dumps(p) if as_json else str(p)
@@ -155,32 +192,47 @@ async def run(engine, view, sync=None):
                         await c.publish(t, v, retain=True); last[t] = v
 
                 async def publish_loop():
-                    tick = 0
+                    tick, pool_topics = 0, None
                     while True:
                         if tick % (POOL_EVERY // 10) == 0:
                             try:
-                                p = await asyncio.to_thread(_status.pool, engine, sync)
-                                for t, d in pool_discovery(p.get("currency") or "€"):
+                                p = await _status.snapshot(engine, sync)
+                                disc, vals = pool_discovery(p.get("currency") or "€", p.get("hermes") is not None), pool_states(p)
+                                pool_topics = ({t for t, _ in disc}, set(vals))
+                                for t, d in disc:
                                     await put(t, d, True)
-                                for t, v in pool_states(p).items():
+                                for t, v in vals.items():
                                     await put(t, v)
                             except Exception:
                                 log.exception("mqtt pool")
                         tick += 1
+                        wanted, live = set(), set()
                         for d in view():
                             if d["state"] not in ("active", "paused"):
                                 continue
                             for t, p in discovery(d):
-                                await put(t, p, True)
+                                wanted.add(t); await put(t, p, True)
                             for t, v in states(d).items():
-                                await put(t, v)
+                                live.add(t); await put(t, v)
+                        if pool_topics and tick > 1:          # the first round is too early: the broker may still be sending what it has
+                            for t in outdated(known, wanted | pool_topics[0], live | pool_topics[1]):
+                                await c.publish(t, "", retain=True)
+                                known.pop(t, None); last.pop(t, None)
                         await asyncio.sleep(10)
 
                 task = asyncio.create_task(publish_loop())
                 async for m in c.messages:
                     mt = str(m.topic).split("/")
-                    if len(mt) == 4 and mt[2] == "sleep" and mt[3] == "set":
-                        handle_sleep(engine, mt[1])
+                    if mt[0] == BASE:
+                        if is_ours(str(m.topic)) and m.payload:
+                            try:
+                                known[str(m.topic)] = json.loads(m.payload)
+                            except ValueError:
+                                known[str(m.topic)] = {}
+                        continue
+                    if len(mt) == 4 and mt[2] in ("sleep", "suspend") and mt[3] == "set":
+                        if not m.retain:                     # a retained press would switch the machine off again after every restart
+                            handle_sleep(engine, mt[1], mt[2])
                         continue
                     if len(mt) == 4 and mt[2] == "wake" and mt[3] == "set" and m.payload.decode().upper() in ("ON", "WAKE"):
                         for d in engine.db.q("SELECT * FROM devices WHERE state='active'"):
