@@ -36,6 +36,7 @@ def estimate_size(model_id: str, quant: str | None) -> int | None:
 class ServerPlugin:
     type = "openai"
     default_port = 0
+    max_request_bytes: int | None = None     # largest request body the server takes, where it is known
 
     async def probe(self, c: httpx.AsyncClient, base: str) -> bool:
         raise NotImplementedError
@@ -139,6 +140,9 @@ class Strata(ServerPlugin):
     """Strata (github.com/Niko1221/Strata). Default port 47832 in a live check: no /health, /props, /v1/status there (404), but
     /v1/models says owned_by "strata", status.value "loaded"/"unloaded", context_length. The docs also name :8080 with /health {"loaded": ...} - both are accepted."""
     type, default_port = "strata", 47832
+    # its network share reads at most 12 MiB per request (app/host/server/local-share.mjs, readBody(req, 12*1024*1024)); above that it
+    # answers 500 "Request failed" or drops the connection, and the engine never sees the request. Measured 18.12.: 11 MiB ok, 13 MiB cut off.
+    max_request_bytes = 12 * 1024 * 1024
 
     async def _models(self, c, base):
         r = await c.get(f"{base}/v1/models")

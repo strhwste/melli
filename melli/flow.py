@@ -7,6 +7,7 @@ import time
 from .calllog import umlaute
 
 KEEP_DONE_S = 12
+KEEP_RETRIED_S = 300      # ended, then retried by LiteLLM: kept (not counted as running) so a late success still finds its entry
 ADMIT_HOLD_S = 30         # an admitted slot without dispatch is given back after this
 STALE_S = 900
 
@@ -25,6 +26,11 @@ class Flow:
             self.reqs[rid] = {"id": rid, "client": e.get("client") or "unbekannt", "model": e.get("model", ""), "state": "routing", "t0": now,
                               "device": None, "reason": "", "stream": bool(e.get("stream")),
                               **{k: e.get(k) for k in ("ip", "ua", "tag", "key_alias", "tools", "max_tokens", "msgs", "chars")}, **keep}
+        elif kind == "dispatch" and r and r["state"] in ("done", "failed"):
+            # LiteLLM's own retry after a failure: it reports "sent" again but its failure only ONCE per request (has_logged_async_failure),
+            # so a revived entry never ended and held the machine for 15 min (live 18.12.: three dead requests, every new one waited 120 s).
+            # It stays ended; it is kept a while so a retry that does succeed can still be recorded.
+            r.update(retried=True, t2=now)
         elif kind == "dispatch" and r:
             r.update(state="running", device=e.get("device"), served=e.get("served"), loaded=e.get("loaded"), deployment=e.get("deployment"), t1=now,
                      reason=umlaute(e.get("reason")) or r["reason"], external=bool(e.get("external")), decision=umlaute(e.get("decision") or ""), why=e.get("why") or "")
@@ -58,7 +64,8 @@ class Flow:
 
     def gc(self, now=None):
         now = now or time.time()
-        for rid in [k for k, r in self.reqs.items() if (r["state"] in ("done", "failed") and now - r.get("t2", now) > KEEP_DONE_S) or now - r["t0"] > STALE_S]:
+        for rid in [k for k, r in self.reqs.items() if (r["state"] in ("done", "failed") and now - r.get("t2", now) > (KEEP_RETRIED_S if r.get("retried") else KEEP_DONE_S))
+                    or now - r["t0"] > STALE_S]:
             del self.reqs[rid]
 
     def inflight(self, now=None) -> dict[str, int]:

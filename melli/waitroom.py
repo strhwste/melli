@@ -34,23 +34,42 @@ class WaitRoom:
         a = self.e.db.one("SELECT models FROM aliases WHERE name=?", (name,))
         return set(json.loads(a["models"])) if a else {name}
 
+    def _gone(self, model: str) -> bool:
+        """A pool model (or alias) the sync has taken out of LiteLLM, or not brought back yet: sent now, it gets 400 "Invalid model name".
+        Names LiteLLM knows from elsewhere (its own config, partners) are never held: only names the pool registers."""
+        served = getattr(self.e, "litellm_models", None)
+        if served is None or not model or model in served:
+            return False
+        name = model[6:] if model.startswith("local/") else model
+        a = self.e.db.one("SELECT models FROM aliases WHERE name=?", (name,))
+        ids = set(json.loads(a["models"] or "[]")) if a else {name}
+        # only what the sync WOULD register now: a model on a machine that is off, paused or busy, a broken one or one that does not fit
+        # is out of LiteLLM on purpose, waiting for it is pointless (the normal path wakes, loads or refuses at once)
+        from .litellm_sync import fits_memory
+        rows = self.e.db.q("""SELECT o.model_id, o.loaded, o.size_bytes, d.gpu_stats, d.display_name FROM offers o JOIN endpoints e ON e.id=o.endpoint_id
+                              JOIN devices d ON d.id=e.device_id WHERE d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus')""")
+        return any(r["model_id"] in ids and fits_memory(r) and not self.e.is_bad(r["display_name"], r["model_id"]) for r in rows)
+
     def admit(self, body: dict, now: float | None = None) -> dict:
         now = now or time.time()
         cfg = settings(self.e)
-        if not cfg["enabled"]:
-            return {"go": True}
         rid = str(body.get("id") or "")
         if not rid:
+            return {"go": True}
+        gone = self._gone(body.get("model") or "")
+        if not cfg["enabled"] and not gone:                    # switched off, the waiting room still holds what would surely fail
             return {"go": True}
         w = self.w.get(rid)
         if not w:
             w = self.w[rid] = {"id": rid, "t0": now, "model": body.get("model") or "", "auto": bool(body.get("auto")), "cat": body.get("cat"),
                                "cands": set(body.get("cands") or []) or (self._targets(body["alias"]) if body.get("alias") else set()), "need": int(body.get("need") or 0)}
-        w["seen"] = now
+        w["seen"], w["gone"] = now, gone
         for k in [k for k, x in self.w.items() if now - x["seen"] > STALE_S]:
             self.w.pop(k, None); self.e.flow.gone(k)
+        local = w["model"].startswith("local/")
+        named = lambda m: "local/" + m if local and not m.startswith("local/") else m     # a request pinned to local devices stays pinned
 
-        rows = auto.available_rows(self.e)
+        rows = auto.available_rows(self.e)                       # only what LiteLLM really serves (see auto.available_rows)
         loaded = [r for r in rows if r["loaded"]]
         tier = auto.tier_index(loaded)
         maxq = int(auto.opts(self.e)["max_queue"])
@@ -65,23 +84,40 @@ class WaitRoom:
             if not x["auto"]:
                 return own
             ci = auto.CAT_IDX.get(x["cat"]) if x["cat"] else None
-            base = sizes.get(x["model"])
+            base = sizes.get(x["model"][6:] if x["model"].startswith("local/") else x["model"])
 
             def big_enough(r):
                 if ci is not None:
                     return tier.get(r["m"], 1) >= ci
+                if x.get("gone"):
+                    return True                                  # its model is not in LiteLLM: any model that holds it beats a sure 400
                 return bool(base) and bool(r.get("size")) and r["size"] >= base      # task size unknown: never smaller than the model chosen first
             alts = [r for r in loaded if r["m"] not in tg and fits(r) and (not x["cands"] or r["m"] in x["cands"]) and big_enough(r)]
-            alts.sort(key=lambda r: (abs(tier.get(r["m"], 1) - (ci if ci is not None else tier.get(r["m"], 1))), busy.get(r["dn"], 0), -r["priority"]))
+            alts.sort(key=lambda r: (abs(tier.get(r["m"], 1) - (ci if ci is not None else tier.get(r["m"], 1))), -(r.get("size") or 0) if x.get("gone") else 0,
+                                     busy.get(r["dn"], 0), -r["priority"]))
             return own + alts
 
         mine = options(w)
-        if not any(r["m"] in self._targets(w["model"]) for r in loaded):
+        waited = now - w["t0"]
+        if gone:
+            # live 18.12.: a request waited 70 s here, its model was taken out of LiteLLM meanwhile (a flapping health check), it went anyway -> 400
+            if waited >= cfg["max_wait_s"]:
+                self.w.pop(rid, None)
+                return {"go": True, "note": f"Wartezimmer: {w['model']} ist seit {int(waited)} s nicht in LiteLLM eingetragen, trotzdem gesendet"}
+            if not mine:
+                self.e.flow.queued(rid, "", 1, w["model"], note=f"wartet, bis {w['model']} wieder eingetragen ist", now=now)
+                return {"go": False, "pos": 1, "target": "", "waited_s": round(waited, 1)}
+            if not cfg["enabled"]:                               # no slots to keep: just do not send it into the 400
+                got = mine[0]
+                self.w.pop(rid, None)
+                return {"go": True, "device": got["dn"], "model": named(got["m"]),
+                        "note": f"{w['model']} ist gerade nicht in LiteLLM eingetragen, weiche auf {got['m']} auf {got['dn']} aus"}
+        elif not any(r["m"] in self._targets(w["model"]) for r in loaded):
             self.w.pop(rid, None)
             return {"go": True}                                  # not loaded anywhere / external / partner: the normal path decides (wake, load, extern)
-        if now - w["t0"] >= cfg["max_wait_s"]:
+        if waited >= cfg["max_wait_s"]:
             self.w.pop(rid, None)
-            return {"go": True, "note": f"Wartezimmer: nach {int(now - w['t0'])} s ohne freien Platz trotzdem gesendet"}
+            return {"go": True, "note": f"Wartezimmer: nach {int(waited)} s ohne freien Platz trotzdem gesendet"}
 
         for x in sorted(self.w.values(), key=lambda x: x["t0"]):      # oldest first; a blocked one takes nothing
             got = next((r for r in (mine if x is w else options(x)) if busy.get(r["dn"], 0) < maxq), None)
@@ -91,14 +127,15 @@ class WaitRoom:
             if x is w:
                 self.w.pop(rid, None)
                 self.e.flow.admitted(rid, got["dn"], now)
-                waited = now - w["t0"]
                 switched = got["m"] not in self._targets(w["model"])
                 note = ""
-                if switched:
+                if switched and gone:
+                    note = f"Wartezimmer: {w['model']} ist gerade nicht in LiteLLM eingetragen, weiche auf {got['m']} auf {got['dn']} aus"
+                elif switched:
                     note = f"Wartezimmer: {w['model']} war belegt, weiche auf {got['m']} auf {got['dn']} aus (mindestens so groß wie nötig)"
                 elif waited >= 1:
                     note = f"Wartezimmer: {waited:.0f} s gewartet, bis auf {got['dn']} Platz frei war"
-                return {"go": True, "device": got["dn"], "model": got["m"] if switched else None, "note": note}
+                return {"go": True, "device": got["dn"], "model": named(got["m"]) if switched else None, "note": note}
 
         target = mine[0]["dn"] if mine else ""
         ahead = sum(1 for x in self.w.values() if x["t0"] < w["t0"] and any(r["dn"] == target for r in options(x)))
