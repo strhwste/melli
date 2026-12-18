@@ -7,6 +7,12 @@ log = logging.getLogger("melli")
 NON_CHAT = {"whisper", "tts", "comfyui"}   # F17 services are not chat deployments
 AUDIO = {"whisper": ("audio_transcription", "whisper-1"), "tts": ("audio_speech", "tts-1")}   # exported with their own mode; the OpenAI default names point at them
 PREFIX = "melli-"   # local: melli-d-…, external: melli-x-…
+TIMEOUT = httpx.Timeout(30.0, connect=5.0)   # model changes: LiteLLM on a busy HOAS took more than 10 s (live 18.12.), and a timed-out add often still went through
+
+
+def group(did: str) -> str:
+    """The deployment without its content hash: the old and the new version of one deployment share it."""
+    return did.rsplit("-", 1)[0]
 
 
 def deployment_id(eid, model_name, model_id):
@@ -176,7 +182,7 @@ class Sync:
         return rekeyed
 
     async def current(self) -> dict[str, dict]:
-        r = await self.http.get(f"{self.cfg['litellm_url']}/model/info", headers=self.headers())
+        r = await self.http.get(f"{self.cfg['litellm_url']}/model/info", headers=self.headers(), timeout=TIMEOUT)
         r.raise_for_status()
         out = {}
         for m in r.json().get("data", []):
@@ -184,25 +190,50 @@ class Sync:
             if mid.startswith(PREFIX):
                 p = m.get("litellm_params", {})
                 sig = json.dumps([m["model_name"], p.get("api_base"), (p.get("model") or "").replace("openai/", "", 1), p.get("order")], sort_keys=True)
-                out[mid] = {"sig": sig}
+                out[mid] = {"sig": sig, "name": m["model_name"]}
         return out
+
+    def publish(self, served: dict[str, str]):
+        """What LiteLLM serves, for `auto` (deployment id -> model name)."""
+        self.e.litellm_models = set(served.values())
 
     async def sync_once(self):
         want, have = self.desired(), await self.current()
+        served = {k: v["name"] for k, v in have.items()}
+        self.publish(served)
         add = [k for k in want if k not in have]
         remove = [k for k in have if k not in want]
+        errors, held = [], set()
         for k in add:                       # add first: a failure here leaves the old, working deployments in place
             body = {kk: vv for kk, vv in want[k].items() if kk != "sig"}
-            r = await self.http.post(f"{self.cfg['litellm_url']}/model/new", headers=self.headers(), json=body)
-            if r.status_code >= 300:
-                raise RuntimeError(f"model/new {k}: {r.status_code} {r.text[:300]}")
+            try:
+                r = await self.http.post(f"{self.cfg['litellm_url']}/model/new", headers=self.headers(), json=body, timeout=TIMEOUT)
+                ok, why = r.status_code < 300, f"{r.status_code} {r.text[:300]}"
+            except httpx.HTTPError as ex:
+                ok, why = False, f"{type(ex).__name__}: {ex}"[:300]
+            if ok:
+                served[k] = want[k]["model_name"]
+            else:
+                # Go on with the rest: live 18.12., one add that kept failing (LiteLLM slow, a timed-out add already half done) held back every
+                # other change for a quarter of an hour. Only the old deployment this one replaces stays, so its model group never runs empty.
+                errors.append(f"model/new {k}: {why}"); held.add(group(k))
         for k in remove:
-            r = await self.http.post(f"{self.cfg['litellm_url']}/model/delete", headers=self.headers(), json={"id": k})
-            if r.status_code >= 300:
+            if group(k) in held:
+                continue
+            try:
+                r = await self.http.post(f"{self.cfg['litellm_url']}/model/delete", headers=self.headers(), json={"id": k}, timeout=TIMEOUT)
+            except httpx.HTTPError as ex:
+                errors.append(f"model/delete {k}: {type(ex).__name__}"); continue
+            if r.status_code < 300 or "not found" in r.text.lower():           # already gone (an earlier, timed-out delete went through after all)
+                served.pop(k, None)
+            else:
                 log.warning("model/delete %s -> %s %s", k, r.status_code, r.text[:200])
-        self.last_ok, self.last_error = time.time(), ""
+        self.publish(served)
         if add or remove:
-            log.info(json.dumps({"event": "litellm_sync", "added": len(add), "removed": len(remove)}))
+            log.info(json.dumps({"event": "litellm_sync", "added": len(add), "removed": len(remove), "failed": len(errors)}))
+        if errors:
+            raise RuntimeError("; ".join(errors[:3]) + (f" (+{len(errors) - 3})" if len(errors) > 3 else ""))
+        self.last_ok, self.last_error = time.time(), ""
         return {"added": len(add), "removed": len(remove)}
 
     async def run(self):

@@ -97,12 +97,18 @@ def available_rows(engine) -> list[dict]:
                                  d.id did, d.hardware, d.mem_gb, o.vision
                           FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
                           WHERE d.state='active' AND e.status='online' AND d.usage_state IN ('frei','pool-modus') AND COALESCE(o.kind,'')!='decision'""")
+    from .litellm_sync import fits_memory
+    served = getattr(engine, "litellm_models", None)
     out = []
     for r in rows:
         if NOT_CHAT.search(r["m"]):
             continue                                        # embeddings, speech, image servers are never an `auto` target
         if engine.is_bad(r["dn"], r["m"]):
             continue                                        # a model that just failed on that machine is not offered again
+        if served is not None and fits_memory(r) and not (r["m"] in served and "local/" + r["m"] in served):
+            continue                                        # the sync has not brought it to LiteLLM (yet): choosing it would only give a 400.
+                                                            # Both names: a private request goes to the `local/` twin. A model that does not fit in
+                                                            # memory as it stands is never in LiteLLM; make_room may still pick it (frees memory first).
         r["size"] = param_b(r["m"]) or ((r["size"] or 0) / 0.6e9 or None)
         out.append(r)
     return out

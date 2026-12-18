@@ -43,6 +43,9 @@ class Engine:
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=1.0))
         self.last_present: set[str] = set()   # device keys present last round
         self.on_pool_change = None             # callback -> LiteLLM sync
+        # model names LiteLLM really serves right now (kept by the sync; None = not read yet). The pool view in our DB can run ahead of it:
+        # live 18.12., a model came back from "broken" while LiteLLM, slow on a busy HOAS, did not have it yet, and `auto` sent requests into a 400.
+        self.litellm_models: set[str] | None = None
         self.probing: set[int] = set()
         self.scan_stats = {"rounds": 0, "probes": 0, "last_round": 0.0}
         self.notifier = None
