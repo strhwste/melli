@@ -1,7 +1,7 @@
 """Live 18.12., HOAS short of memory: Melli and LiteLLM stalled for seconds. Servers that answered in 2 ms counted as offline, every flip took
 their models out of LiteLLM and back, a request that waited meanwhile got 400. LiteLLM's retry left dead requests "running" for 15 min
 (every new one waited 120 s), and one OpenCode conversation bigger than Strata's 12 MiB locked the model for everyone."""
-import asyncio, time, unittest
+import asyncio, json, time, unittest
 import httpx
 from melli import plugins
 from tests.test_api import make
@@ -149,6 +149,29 @@ class TimedOutDelete(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             asyncio.run(s.sync_once())
         self.assertNotIn("weg", e.litellm_models)
+
+
+class GoneWhileDeleting(unittest.TestCase):
+    def test_auto_does_not_see_a_model_while_its_delete_runs(self):
+        """Live 19.12. 08:00: the delete took over 30 s on a stalled HOAS, Hermes was routed to the model meanwhile and got 400."""
+        from melli.litellm_sync import Sync
+        c, e, db = make()
+        s = Sync(e)
+        state = {"melli-d-9-old-abc123": {"model_name": "weg", "litellm_params": {}}, "melli-d-9-old-t-abc123": {"model_name": "local/weg", "litellm_params": {}}}
+        seen = []
+
+        def handler(req):
+            if req.url.path == "/model/info":
+                return httpx.Response(200, json={"data": [{"model_name": v["model_name"], "model_info": {"id": k}, "litellm_params": v["litellm_params"]}
+                                                          for k, v in state.items()]})
+            if req.url.path == "/model/delete":
+                seen.append(set(e.litellm_models))                                  # what `auto` sees while LiteLLM is still deleting
+                state.pop(json.loads(req.content)["id"], None)
+            return httpx.Response(200, json={})
+        s.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        asyncio.run(s.sync_once())
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(all("weg" not in x and "local/weg" not in x for x in seen))
 
 
 class RetryIsNotRunning(unittest.TestCase):

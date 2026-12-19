@@ -217,9 +217,11 @@ class Sync:
                 # Go on with the rest: live 18.12., one add that kept failing (LiteLLM slow, a timed-out add already half done) held back every
                 # other change for a quarter of an hour. Only the old deployment this one replaces stays, so its model group never runs empty.
                 errors.append(f"model/new {k}: {why}"); held.add(group(k))
-        for k in remove:
-            if group(k) in held:
-                continue
+        gone = [k for k in remove if group(k) not in held]
+        for k in gone:                      # gone for `auto` from the moment the delete starts: on a slow LiteLLM it took 30 s and more, and a
+            served.pop(k, None)             # request chosen meanwhile went to a model LiteLLM had already dropped (live 19.12. 08:00, Hermes: 400)
+        self.publish(served)
+        for k in gone:
             try:
                 r = await self.http.post(f"{self.cfg['litellm_url']}/model/delete", headers=self.headers(), json={"id": k}, timeout=TIMEOUT)
             except httpx.HTTPError as ex:
