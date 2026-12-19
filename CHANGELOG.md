@@ -6,6 +6,19 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+## [0.2.0] – 2026-12-19
+
+### Steadier on a busy pool host
+Measured on 18 and 19 December: the pool host ran out of memory and swapped (load 30–35 on 4 cores, up to 60 % of the time waiting for the disk, while Jellyfin built trickplay images and SABnzbd unpacked downloads). LiteLLM then took 30 s and more for every model change, Melli itself stalled, and requests failed with 400 "Invalid model name" or 503.
+- `auto` only picks models LiteLLM really serves right now (name and `local/` twin). Before, a model whose lock had just ended, or that the sync was still bringing back, was chosen and answered 400.
+- The sync carries on after a failed change instead of stopping the whole round, keeps the old deployment if its replacement fails (a model group never runs empty), counts "not found" on delete as done and waits 30 s instead of 10 s. A model counts as gone for `auto` from the moment its delete starts.
+- A model server counts as offline only after two missed health checks in a row (setting `offline_after`), so a short stall no longer takes its models out of LiteLLM and back.
+- Waiting room: a request whose model is not in LiteLLM at the moment waits until it is back (at most `max_wait_s`); `auto` moves it to a model that is there. Also with the waiting room switched off. When it moves a request, a request pinned to local machines (`local/…`) now stays pinned; before, it lost the pin.
+- LiteLLM's own retry no longer keeps a failed request "running" for 15 minutes (LiteLLM reports the failure only once per request, but the retry reports "sent" again). Before, every new request waited 120 s for a machine that was in fact free.
+- Strata takes at most 12 MiB per request on its network port (measured: 11 MiB answered, 13 MiB cut off). A failed request of about two thirds of that or more no longer locks the model for everyone; the error names the size. Every failed request over 1 MB is logged with its size (`big_request_failed`). That the conversation which triggered this was really over the limit is not measured yet.
+- Covered by tests; on the live pool so far only the normal path is measured (a small `auto` request through LiteLLM, 200 in 2 s, counted correctly).
+- Still open: the hook inside LiteLLM keeps its own count of running requests, and LiteLLM's retry leaks it the same way. It only affects the choice between several machines for one model; the fix needs a LiteLLM restart.
+
 ### Home Assistant (issue 21)
 - MQTT device "Melli" for the whole pool next to the machines: machines online, running requests, requests per minute, tokens today, savings today and over 30 days, energy cost today, share answered locally, the last 15 requests (names and numbers, never contents), LiteLLM, Hermes (if Melli runs it), version. Every pool entity carries an attribute `melli_key`, so the dashboard card finds them whatever they are called.
 - **Savings now use your OpenRouter comparison models**, the same calculation as the statistics page (`openrouter.savings`). Before, Home Assistant got a figure based on a made-up example price (3/15 per million tokens), about 25 times too high on real data. Without a price list, or if no used model has a price, the value is "unknown". Both paths give the same 30-day figure on a copy of the live database (measured).
