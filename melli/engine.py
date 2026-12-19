@@ -47,6 +47,7 @@ class Engine:
         # live 18.12., a model came back from "broken" while LiteLLM, slow on a busy HOAS, did not have it yet, and `auto` sent requests into a 400.
         self.litellm_models: set[str] | None = None
         self.probing: set[int] = set()
+        self.misses: dict[int, int] = {}       # endpoint id -> failed health checks in a row while still counted online
         self.scan_stats = {"rounds": 0, "probes": 0, "last_round": 0.0}
         self.notifier = None
         self.bad: dict[tuple, dict] = {}      # (device name, model) -> {"fails": [ts], "until": ts, "err": str}
@@ -284,6 +285,14 @@ class Engine:
             status, err = "offline", type(ex).__name__
         except Exception as ex:
             status, err = "degraded", f"{type(ex).__name__}: {ex}"[:200]
+        if status == "offline" and e["status"] == "online":
+            # One missed check is not "offline" yet: live 18.12., a HOAS short of memory stalled Melli itself, servers that answered in 2 ms
+            # counted as offline, and every flip took their models out of LiteLLM and back (requests in between got 400).
+            n = self.misses[e["id"]] = self.misses.get(e["id"], 0) + 1
+            if n < int(self.s("offline_after", 2)):
+                self.db.update("endpoints", "id", e["id"], last_check=time.time())
+                return False
+        self.misses.pop(e["id"], None)
         changed = status != e["status"]
         sig_before = self.models_sig(e["id"])
         if models is not None:
@@ -350,6 +359,23 @@ class Engine:
             self.db.log(d["id"] if d else None, "model-broken", f"{model}: {e['err']}")
             self.fire("server_degraded", f"{device}:{model}", f"{model} antwortet auf {device} nicht", e["err"])
             self.changed(); self.bus.publish("devices")
+
+    TOO_BIG_SHARE = 2 / 3         # `chars` counts the messages only (pictures as base64 included), not tools and JSON: two thirds of the limit already counts
+
+    def too_big(self, device: str, model: str, chars) -> str:
+        """A failed request that was probably too big for its server: a note for the person, '' otherwise. Such a failure says nothing
+        about the model (live 18.12.: one 12-MiB-plus OpenCode conversation locked Strata's model for everyone, Hermes got 503)."""
+        if not device or not model or not chars:
+            return ""
+        mid = model.split("/", 1)[1] if model.startswith(("local/", "openai/")) else model
+        row = self.db.one("""SELECT e.server_type FROM offers o JOIN endpoints e ON e.id=o.endpoint_id JOIN devices d ON d.id=e.device_id
+                             WHERE d.display_name=? AND o.model_id=? LIMIT 1""", (device, mid))
+        limit = plugins.by_type(row["server_type"]).max_request_bytes if row else None
+        if not limit or int(chars) < limit * self.TOO_BIG_SHARE:
+            return ""
+        mb = lambda n, d: f"{n / 1024 ** 2:.{d}f}".replace(".", ",")
+        return (f"Anfrage vermutlich zu groß für {row['server_type'].capitalize()} auf {device} (etwa {mb(int(chars), 1)} MB, "
+                f"angenommen werden höchstens {mb(limit, 0)} MB): Unterhaltung neu beginnen oder Bilder weglassen")
 
     def is_bad(self, device: str, model: str, now=None) -> bool:
         e = self.bad.get((device, model))

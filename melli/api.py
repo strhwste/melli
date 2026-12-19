@@ -1044,7 +1044,14 @@ def create_app(engine, sync: Sync) -> FastAPI:
         engine.flow.event(body)
         if body.get("kind") == "end":
             engine.ondemand.end(str(body.get("id") or ""))
-            engine.report_result(body.get("device", ""), body.get("model", ""), bool(body.get("ok")), body.get("error", ""))
+            req = engine.flow.reqs.get(str(body.get("id") or "")) or {}
+            big = "" if body.get("ok") else engine.too_big(body.get("device", ""), body.get("model", ""), req.get("chars"))
+            if not body.get("ok") and int(req.get("chars") or 0) > 1_000_000:
+                log.info(json.dumps({"event": "big_request_failed", "device": body.get("device", ""), "model": body.get("model", ""), "chars": req.get("chars"), "too_big": bool(big)}))
+            if big:
+                body["error"] = f"{(body.get('error') or '').strip()} · {big}"          # shown in the statistics, the model is not locked
+            else:
+                engine.report_result(body.get("device", ""), body.get("model", ""), bool(body.get("ok")), body.get("error", ""))
             if not body.get("ok") and "failed to load" in str(body.get("error") or "").lower() and body.get("device") and engine.s("load_retry", True) is not False:
                 import asyncio
                 from . import auto

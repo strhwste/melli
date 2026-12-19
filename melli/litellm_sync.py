@@ -223,7 +223,8 @@ class Sync:
             try:
                 r = await self.http.post(f"{self.cfg['litellm_url']}/model/delete", headers=self.headers(), json={"id": k}, timeout=TIMEOUT)
             except httpx.HTTPError as ex:
-                errors.append(f"model/delete {k}: {type(ex).__name__}"); continue
+                # counted as gone: a timed-out delete on a slow LiteLLM often went through (live 18.12.), and `auto` must not rely on it
+                errors.append(f"model/delete {k}: {type(ex).__name__}"); served.pop(k, None); continue
             if r.status_code < 300 or "not found" in r.text.lower():           # already gone (an earlier, timed-out delete went through after all)
                 served.pop(k, None)
             else:
