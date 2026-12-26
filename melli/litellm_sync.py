@@ -203,20 +203,38 @@ class Sync:
         self.publish(served)
         add = [k for k in want if k not in have]
         remove = [k for k in have if k not in want]
-        errors, held = [], set()
+        # Models LiteLLM does not have at all come first, each next to its local/ twin (`auto` needs both); mere replacements can wait.
+        plain = lambda k: want[k]["model_name"].removeprefix("local/")
+        there = set(served.values())
+        add.sort(key=lambda k: (want[k]["model_name"] in there, plain(k)))
+        failed: dict[str, str] = {}
         for k in add:                       # add first: a failure here leaves the old, working deployments in place
             body = {kk: vv for kk, vv in want[k].items() if kk != "sig"}
             try:
                 r = await self.http.post(f"{self.cfg['litellm_url']}/model/new", headers=self.headers(), json=body, timeout=TIMEOUT)
                 ok, why = r.status_code < 300, f"{r.status_code} {r.text[:300]}"
+            except httpx.TimeoutException as ex:
+                # LiteLLM adds the model first and then waits for its MCP servers (30 s for each one that hangs), so a timed-out add mostly
+                # went through. Look, instead of calling it missing until the next round (live 26.12.: 503 for minutes).
+                ok, why = False, f"{type(ex).__name__}: {ex}"[:300]
+                try:
+                    now = await self.current()
+                except Exception:
+                    now = {}
+                ok = k in now
+                for x in [x for x in failed if x in now]:
+                    del failed[x]; served[x] = want[x]["model_name"]
+                self.publish(served)
             except httpx.HTTPError as ex:
                 ok, why = False, f"{type(ex).__name__}: {ex}"[:300]
             if ok:
                 served[k] = want[k]["model_name"]
+                self.publish(served)            # usable from now on, not only when the whole round is through
             else:
                 # Go on with the rest: live 18.12., one add that kept failing (LiteLLM slow, a timed-out add already half done) held back every
                 # other change for a quarter of an hour. Only the old deployment this one replaces stays, so its model group never runs empty.
-                errors.append(f"model/new {k}: {why}"); held.add(group(k))
+                failed[k] = f"model/new {k}: {why}"
+        errors, held = list(failed.values()), {group(k) for k in failed}
         gone = [k for k in remove if group(k) not in held]
         for k in gone:                      # gone for `auto` from the moment the delete starts: on a slow LiteLLM it took 30 s and more, and a
             served.pop(k, None)             # request chosen meanwhile went to a model LiteLLM had already dropped (live 19.12. 08:00, Hermes: 400)
