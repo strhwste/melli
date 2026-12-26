@@ -46,6 +46,7 @@ class Engine:
         # model names LiteLLM really serves right now (kept by the sync; None = not read yet). The pool view in our DB can run ahead of it:
         # live 18.12., a model came back from "broken" while LiteLLM, slow on a busy HOAS, did not have it yet, and `auto` sent requests into a 400.
         self.litellm_models: set[str] | None = None
+        self.retyped: dict[int, float] = {}          # endpoint id -> when an "openai" server was last asked for its real type
         self.probing: set[int] = set()
         self.misses: dict[int, int] = {}       # endpoint id -> failed health checks in a row while still counted online
         self.scan_stats = {"rounds": 0, "probes": 0, "last_round": 0.0}
@@ -191,8 +192,9 @@ class Engine:
         try:
             mobile = d["device_class"] == "mobil"
             ports = {int(p): "openai" for p in only_ports} if only_ports else self.ports(mobile)
-            for e in self.db.q("SELECT port FROM endpoints WHERE device_id=?", (d["id"],)):
-                ports.setdefault(int(e["port"]), "openai")        # where a server was found before (a phone's app on 8000), on any address
+            known = {int(e["port"]): e["server_type"] for e in self.db.q("SELECT port, server_type FROM endpoints WHERE device_id=?", (d["id"],))}
+            for p in known:
+                ports.setdefault(p, "openai")        # where a server was found before (a phone's app on 8000), on any address
             self.scan_stats["probes"] += len(ports)
             sem = asyncio.Semaphore(int(self.s("parallel", 64)))
             found = []
@@ -205,6 +207,8 @@ class Engine:
                     except Exception:
                         return
                     fp = await plugins.fingerprint(self.http, ip, port)
+                    if fp and fp.server_type == "openai" and known.get(port, "openai") != "openai":
+                        fp = await plugins.fingerprint(self.http, ip, port) or fp      # one slow answer is enough to miss the real type: ask again
                     if fp:
                         found.append((port, fp))
 
@@ -270,6 +274,24 @@ class Engine:
             self.changed()
             self.bus.publish("devices")
 
+    RETYPE_S = 300                # how often an unidentified server is asked again what it is
+
+    async def retype(self, e, models):
+        """A server stored as plain "openai" may only have been unrecognised: live 26.12., Strata was found while it had no model yet (it is
+        told apart by its model list), stayed "openai" and thus at 8000 tokens of context, and every larger request got 400. So ask again when
+        its models change, and now and then. -> ProbeResult of the real type, or None."""
+        ids = {m.id for m in models}
+        changed = ids != {o["model_id"] for o in self.db.q("SELECT model_id FROM offers WHERE endpoint_id=?", (e["id"],))}
+        if not ids or (not changed and time.time() - self.retyped.get(e["id"], 0) < self.RETYPE_S):
+            return None
+        self.retyped[e["id"]] = time.time()
+        u = httpx.URL(e["base_url"])
+        try:
+            fp = await asyncio.wait_for(plugins.fingerprint(self.http, u.host, u.port or e["port"]), 10)
+        except Exception:
+            return None
+        return fp if fp and fp.server_type != "openai" else None
+
     async def check_endpoint(self, e) -> bool:
         """returns True if routing-relevant state changed"""
         plugin = plugins.by_type(e["server_type"])
@@ -281,6 +303,12 @@ class Engine:
                 status, err = "degraded", "health check failed"
             else:
                 models = await plugin.list_models(self.http, base)
+                fp = await self.retype(e, models) if e["server_type"] == "openai" else None
+                if fp:
+                    models = fp.models
+                    self.db.update("endpoints", "id", e["id"], server_type=fp.server_type)
+                    self.db.log(e["device_id"], "retyped", f"Port {e['port']}: {fp.server_type} statt openai")
+                    log.info(json.dumps({"event": "retyped", "device": e["dname"], "port": e["port"], "to": fp.server_type}))
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, OSError) as ex:
             status, err = "offline", type(ex).__name__
         except Exception as ex:

@@ -6,6 +6,9 @@ All notable changes to Melli. Versions follow [Semantic Versioning](https://semv
 
 ## [Unreleased]
 
+- A model server stored as a plain "openai" server is asked again what it is: whenever its models change and every 5 minutes. Before, Strata found while it had no model loaded stayed unrecognised, counted with 8,000 tokens of context instead of its real 1,048,576, and every larger request was refused with 400 (seen on the live pool on 26 December).
+- The sync releases each model as soon as LiteLLM has it, not at the end of the round, and starts with the models LiteLLM lacks. After a timeout it looks whether the model arrived anyway. Before, two hanging MCP servers (30 s each per model change) kept a running machine out of the pool for about four minutes (503).
+
 ## [0.2.0] – 2026-12-19
 
 ### Steadier on a busy pool host
