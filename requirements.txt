@@ -1,5 +1,5 @@
 # Python packages of the control plane (Dockerfile and CI install from here)
-fastapi>=0.115,<0.160      # 0.165 + opentelemetry-api 1.46: get_logger() TypeError on every request
+fastapi>=0.170.1,<0.171      # 0.165 + opentelemetry-api 1.46: get_logger() TypeError on every request
 opentelemetry-api<1.46
 uvicorn[standard]
 httpx
